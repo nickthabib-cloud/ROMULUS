@@ -513,19 +513,24 @@ def test_a_restore_refuses_a_listed_file_that_leads_outside_the_backup(taken, tm
     out, _source = taken
     outside = tmp_path / "outside.txt"
     outside.write_text("outside the backup\n", encoding="utf-8")
+    sums = _sums(out)
     try:
         (out / "reports" / "h1" / "link.json").symlink_to(outside)
-        (out / "site").rename(tmp_path / "moved-site")
-        (out / "site").symlink_to(tmp_path / "moved-site", target_is_directory=True)
     except OSError:
         pytest.skip("symbolic links cannot be created here")
-    sums = _sums(out)
-    for name in ("reports/h1/link.json", "site/collection.yaml"):
-        listed = {**sums, name: hashlib.sha256((out / name).read_bytes()).hexdigest()}
-        _write_sums(out, listed)
-        with pytest.raises(backup.BackupRefused, match="leads outside the backup directory"):
-            backup.restore_backup(out, tmp_path / "new")
-        assert not (tmp_path / "new").exists()
+    # a listed file that is a link to a file outside
+    _write_sums(out, {**sums, "reports/h1/link.json": hashlib.sha256(outside.read_bytes()).hexdigest()})
+    with pytest.raises(backup.BackupRefused, match=r"'reports/h1/link\.json', which leads outside the backup"):
+        backup.restore_backup(out, tmp_path / "new")
+    assert not (tmp_path / "new").exists()
+    # a listed file reached through a directory that is a link to one outside
+    (out / "reports" / "h1" / "link.json").unlink()
+    (out / "site").rename(tmp_path / "moved-site")
+    (out / "site").symlink_to(tmp_path / "moved-site", target_is_directory=True)
+    _write_sums(out, sums)
+    with pytest.raises(backup.BackupRefused, match=r"'site/collection\.yaml', which leads outside the backup"):
+        backup.restore_backup(out, tmp_path / "new")
+    assert not (tmp_path / "new").exists()
 
 
 def test_a_restore_refuses_what_is_not_a_finished_backup(taken, tmp_path):

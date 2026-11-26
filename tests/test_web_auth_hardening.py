@@ -484,9 +484,15 @@ def test_doctor_warns_on_an_open_home(tmp_path):
         os.chmod(path, 0o700)
     assert doctor.check_home_modes(s).status == "ok"
     os.chmod(s.logs_dir, 0o755)
-    result = doctor.check_home_modes(s)
-    assert result.status == "warn" and str(s.logs_dir) in result.detail
-    assert stat.S_IMODE(s.logs_dir.stat().st_mode) == 0o755
+    # inside a home that is private to its owner, a directory's own mode lets nobody in
+    assert doctor.check_home_modes(s).status == "ok"
+    os.chmod(s.home, 0o755)
+    try:
+        result = doctor.check_home_modes(s)
+    finally:
+        os.chmod(s.home, 0o700)
+    assert result.status == "warn" and str(s.logs_dir) in result.detail and f"{s.home} (open to" in result.detail
+    assert stat.S_IMODE(s.logs_dir.stat().st_mode) == 0o755          # doctor reports, it never changes a mode
 
 
 def test_doctor_runs_the_web_tls_check(tmp_path):
