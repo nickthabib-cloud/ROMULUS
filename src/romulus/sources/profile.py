@@ -736,6 +736,7 @@ def contract_from_types(
     if ecar:
         mappings = {**ECAR_FIELD_MAPPINGS, **mappings}
     relay = not ecar and not windows and relay_mapping(field_types)
+    relay_aliases: set[str] = set()
     if relay:
         # the envelope's host name and address under the names host queries and the site-network check read; never
         # over a field the mapping holds under that name itself
@@ -743,6 +744,7 @@ def contract_from_types(
             exact = relay_exact_field(field_types, native)
             if exact is not None and typed not in field_types and typed not in mappings:
                 mappings[typed] = (exact,)
+                relay_aliases.add(typed)
     if evtx:
         for typed, natives in EVTX_JSON_FIELD_MAPPINGS.items():
             existing = mappings.get(typed, ())
@@ -799,6 +801,11 @@ def contract_from_types(
             common_ops &= {"exists", "missing"}  # UUID accepts more source spellings than a canonical value can select
         if ecar and typed in {"source.ip", "destination.ip"} and any(kind != "ip" for _native, kind in available):
             common_ops &= {"exists", "missing"}  # normalized IPv6 spelling need not equal a keyword's source spelling
+        if typed == "host.ip" and typed in relay_aliases and any(kind != "ip" for _native, kind in available):
+            # the relay wrote the address as a string: it is counted and listed as written (the site-network check
+            # judges each value itself), but an equality on it could miss another spelling of the same address,
+            # so no lookup by address reads this target as searched
+            common_ops &= {"exists", "missing"}
         if ecar and typed in {"source.port", "destination.port", "source.pid", "target.pid", "source.thread.id",
                               "thread.id", "process.access.mask", "auth.logon_type"} and any(
             kind not in {"long", "integer", "short"} for _native, kind in available

@@ -179,6 +179,8 @@ def run_sweep(stage_dir, docs: dict[str, list[dict]], contracts: dict, *, profil
         before(sweep)
     for target in targets:
         sweep.run_target(target)
+        # the records outside the target's selection, read for the mention scan only (as a hunt does)
+        sweep.mention_residue(target)
     sweep.finalize()
 
     def table(name, order):

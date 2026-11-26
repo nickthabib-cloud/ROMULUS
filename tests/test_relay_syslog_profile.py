@@ -179,6 +179,9 @@ def test_a_relay_contract_names_the_envelopes_host_and_address_by_their_exact_fi
     assert (host.native, host.type, host.aggregatable) == ("logsource.keyword", "keyword", True)
     assert (address.native, address.type, address.aggregatable) == ("host.keyword", "keyword", True)
     assert contract.supports("host.name", "eq") and contract.supports("message", "exists")
+    # an address the relay wrote as a string is counted and listed, never matched by equality: another spelling of
+    # the same address would be missed, and a lookup by address must not read this target as searched
+    assert address.ops == ["exists", "missing"] and not contract.supports("host.ip", "eq")
     assert _pred(Predicate(field="host.name", op="eq", value="host1"), contract) == {
         "term": {"logsource.keyword": "host1"}}
     # a mapping that types the envelope's fields as keywords, or its address as an ip, is read as it is
@@ -186,7 +189,7 @@ def test_a_relay_contract_names_the_envelopes_host_and_address_by_their_exact_fi
                  "logsource": "keyword", "program": "keyword", "host": "ip"}
     contract = contract_from_types("k", keyworded)
     assert (contract.spec("host.name").native, contract.spec("host.ip").native) == ("logsource", "host")
-    assert contract.spec("host.ip").type == "ip"
+    assert contract.spec("host.ip").type == "ip" and contract.supports("host.ip", "eq")
     # and never over a field the mapping holds under that name itself
     own = contract_from_types("o", {**{k: v for k, v in rf.relay_types().items() if not k.startswith("host")},
                                     "host.name": "keyword", "host.ip": "ip"})
@@ -370,6 +373,9 @@ def test_a_mixed_target_delivers_its_dataset_records_and_its_relayed_lines(tmp_p
     found = {row["rule_id"] for row in result["candidates"]}
     assert {"host.ssh_password_spraying", "net.suricata_alert_stack"} <= found
     assert "dataset_reconciliation" not in stats                     # nothing selected went unread
+    # every record was in the selection: the pass over the records outside it offers the scan nothing again
+    scanner = result["sweep"].mentions
+    assert scanner.stats["records_offered"] == 0 and scanner.stats["residue_offered"] == 0
 
 
 def test_a_relay_only_target_is_read_whole_and_other_documents_stay_counted(tmp_path):
@@ -397,4 +403,7 @@ def test_a_relay_only_target_is_read_whole_and_other_documents_stay_counted(tmp_
     assert {"net.suricata_alert_stack"} <= {row["rule_id"] for row in result["candidates"]}
     # the unread lines reached the mention scan, each once, under their host
     scanner = result["sweep"].mentions
-    assert scanner.stats["records_offered"] == 16
+    # (tests load no mention patterns: each offered record reaches the matcher once and is counted there)
+    assert scanner.stats["records_offered"] == 16 and scanner.stats["no_patterns"] == 16
+    assert scanner.stats["residue_offered"] == 0                     # nothing is outside an unrestricted selection
+    assert not scanner.not_scanned and not scanner.in_part and not scanner.no_free_text

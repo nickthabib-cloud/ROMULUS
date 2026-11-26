@@ -340,6 +340,22 @@ def test_the_alert_rules_fire_once_on_relayed_alerts_indexed_twice(tmp_path, mon
     assert {"host.ssh_password_spraying"} <= {row["rule_id"] for row in result["candidates"]}
     stored = [row for row in result["events"] if row["family"] == "net_alert"]
     assert stored and all(row["normalizer"] == RELAY_ALERT_NORMALIZER for row in stored)
+    # What a sweep does with the second copy: the two indices are read as separate partitions, so the copy is
+    # recognized by the id store and counted. A cited alert names the document of the index read first; the copy's
+    # document joins a citation only when its alert was already stored (a rule that publishes at once).
+    first = rf.SYSLOG_INDEX if order == "syslog_first" else rf.ALERT_INDEX
+    second = rf.ALERT_INDEX if order == "syslog_first" else rf.SYSLOG_INDEX
+    records = {row["id"]: row["target"] for row in result["raw"]}
+    assert all(len(row["raw_ids"]) == 1 for row in stored)
+    assert {records[row["raw_ids"][0]] for row in stored} == {first}
+    states: dict[str, set[str]] = {first: set(), second: set()}
+    for row in result["cells"]:
+        if row["rule_id"] == "net.suricata_alert_stack" and row["target"] in states:
+            states[row["target"]].add(row["state"])
+    # the alert rule evaluated the alerts where they were read first; in the other index every alert line was a
+    # copy, so its partitions held no alert event of their own
+    assert "evaluated_complete" in states[first]
+    assert states[second] - {"split"} == {"not_applicable_no_events"}
 
 
 def test_a_window_boundary_alert_is_inside_at_the_start_and_outside_at_the_end(tmp_path):

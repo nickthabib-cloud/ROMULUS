@@ -285,7 +285,9 @@ target that names no dataset anywhere every record is read and recognized by its
 shape is counted as not normalized); on a target that also holds other shippers' documents the dataset selection
 gains the envelope's own clause (a program and a source host are present). The field contract names the envelope's
 host and address by their exact fields under `host.name` and `host.ip`, which is what host queries and the
-site-network check read.
+site-network check read. An address the relay indexed as a string is counted and listed as written and is never
+matched by equality (another spelling of the same address would be missed), so a lookup of a host by its address
+does not count such a target as searched.
 
 ## Windows host source shapes
 
