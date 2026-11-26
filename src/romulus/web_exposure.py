@@ -157,8 +157,8 @@ def server_config(app, s: Settings, **options):
 
 
 def run(config) -> bool:
-    """Serve until the process is told to stop. False when the server never started (the address is in use, for
-    example)."""
+    """Serve until the process is told to stop. False when the server ended without having started. (When it cannot
+    bind its address, uvicorn logs the error and exits the process itself.)"""
     import uvicorn
     server = uvicorn.Server(config)
     try:

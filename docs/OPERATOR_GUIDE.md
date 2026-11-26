@@ -317,7 +317,7 @@ Open `https://<romulus-host>:8443/login` (or the proxy's address) and log in wit
 - `romulus web: ROMULUS_SECRET_KEY ...` ("is empty" or "must be a random value of 32+ characters without spaces"): set it (section 2). `doctor` reports the same as `web.secret_key`.
 - `ROMULUS_WEB_TLS_KEY ... is readable by every local user`: `chmod 600` the key. A key its group can read is accepted; one every local user can read is not.
 - `ROMULUS_WEB_TLS_CERT` or `ROMULUS_WEB_TLS_KEY ... cannot be read`, or `the TLS certificate or key could not be loaded`: the service account must be able to read both files, and they must be a PEM certificate and its own key. `doctor` reports the first two as `web.tls`.
-- Exit status 3 with no refusal message: the server could not start serving, usually because the port is in use.
+- `address already in use` at the end of the log: another process holds the port, usually a web UI that is already running.
 
 **`doctor` warns about the database.**
 
@@ -399,4 +399,5 @@ What to expect:
 - **Reports** published before the backup are there to download. `romulus report <hunt-id>` publishes a new revision from the restored database.
 - **Not restored:** web and hunt logs, the stage directory, and everything recorded after the backup was taken (hunts, findings, dispositions, audit records and reports).
 - **A hunt that was running when the backup was taken comes back unfinished**, as its last committed step left it and without its working files. Do not rely on resuming it: start a new hunt over the same window. Restore names these hunts. One may still hold its worker lease for a few minutes; commands that need the store idle refuse until that has run out.
+- **A hunt that had stopped or ended partial before the backup** comes back with its findings and reports, and also without working files. Its results are all there to read and report on. Do not count on `hunt resume` for it in a restored home: start a new hunt over the window if it needs finishing.
 - **A backup from an earlier build** is migrated by the first command that opens the store for work, e.g. `romulus hunt status`.

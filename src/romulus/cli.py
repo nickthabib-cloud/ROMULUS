@@ -10,7 +10,8 @@ from pathlib import Path
 from romulus.config import load_settings, session_secret_problem, triage_model, with_agent_model
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
-# the web server could not start serving (its address is in use, for example): not a refusal of the configuration
+# the web server ended without ever having started serving (the status uvicorn itself uses for that): not a refusal
+# of the configuration
 EXIT_NOT_STARTED = 3
 
 
@@ -692,7 +693,9 @@ def _db_restore(args) -> int:
     print("  2. Put the TLS certificate and key back, if the web UI serves built-in TLS.")
     print(f"  3. Run `romulus --env-file {env} doctor`.")
     print("  4. Start the web UI.")
-    print("Hunt logs, the stage directory and everything recorded after the backup are not restored.")
+    print("Hunt logs, the stage directory and everything recorded after the backup are not restored. A hunt that "
+          "had stopped or ended partial has no working files here either: start a new hunt over its window rather "
+          "than resuming it.")
     return EXIT_OK
 
 

@@ -265,6 +265,7 @@ def test_a_backup_during_a_running_hunt_says_what_it_does_not_hold(home, tmp_pat
     assert "integrity_check" in printed and "Next steps:" in printed and "doctor" in printed
     assert "h1" in printed and "do not rely on resuming" in printed and "still hold the worker lease" in printed
     assert "ROMULUS_SECRET_KEY" in printed and "not restored" in printed
+    assert "stopped or ended partial" in printed and "rather than resuming it" in printed
 
 
 def test_json_output_of_a_backup_and_a_restore_is_one_document(home, tmp_path, monkeypatch, capsys):
