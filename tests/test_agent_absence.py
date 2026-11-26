@@ -21,7 +21,7 @@ from romulus.evidence.typed import Outcome, TypedEvent, fv
 from romulus.report.manifest import build_manifest
 from tests.test_agent_admission import T, _fixture
 
-# The four shapes a scored run produced inside otherwise true findings, with made-up subjects.
+# Four shapes of absence statement a model writes inside an otherwise true finding, with made-up subjects.
 SEEN = "No successful session to that host was seen."
 FOUND = "No typed process record was found for these log lines, so this stays a mention."
 LINK = "No recorded link ties the upload to the service."
@@ -29,9 +29,13 @@ ANALYSIS = "The stream analysis found no shell indicators."
 SHAPES = (SEEN, FOUND, LINK, ANALYSIS)
 
 ABSENCE = SHAPES + (
-    "no egress flow seen.",
-    "No lineage from the web account to root was observed;",
+    "no outbound flow seen.",
+    "No lineage from the service account to the admin shell was observed;",
     "No login from that address has been identified.",
+    "No successful session to the cited address was seen.",
+    "The cited record shows the upload and no outbound connection was seen.",
+    "The lines are plain text only, with no typed process record found.",
+    "The host had no outbound connections recorded.",
     "None were found.",
     "Nothing was logged for the account.",
     "The search found nothing.",
@@ -50,7 +54,8 @@ ABSENCE = SHAPES + (
     "The search could not find a parent process.",
     "The lookup didn't find any session.",
     "No observed link joins the two hosts.",
-    "no typed link ties the two, and the parent was not resolved.",
+    "no typed link joins the two events, and the parent stayed unresolved.",
+    "The file kept its owner, but no content change was observed.",
     "NO SESSION WAS SEEN.",
     "No\u00a0session was seen.",
 )
@@ -66,38 +71,42 @@ NOT_ABSENCE = (
     "No deterministic finding cites this record",
     "Agent output, not a deterministic finding",
     "Agent-proposed, not deterministic",
-    "No finding covers the exec recorded at 11:04.",
-    "A second exec occurs a minute later with no finding citing it.",
+    "No finding covers the exec recorded at 09:15.",
+    "Another exec follows a minute later with no finding citing it.",
     "No rule was found for this pattern.",
     "None of the cited records is cited by any finding.",
-    "No technique is asserted.",
-    "The link is inferred from address, port and time, not observed.",
-    "Inferred, not recorded: the web server started the shell.",
-    "Completion is not recorded.",
-    "The connection outcome is not recorded.",
-    "The cited request logs no query string.",
-    "The cited record does not include the destination address.",
-    "The record has no path entry, so the file read is unknown.",
+    "No technique is claimed for it.",
+    "The link is inferred from timing and the shared address, not observed.",
+    "Inferred, not recorded: the service started the shell.",
+    "Whether it completed is not recorded.",
+    "Its outcome is not recorded.",
+    "The outcome of the connection is not recorded.",
+    "The cited request logs no referrer.",
+    "The cited record does not carry the target address.",
+    "The event has no path entry, so which file was read is unknown.",
     "The lookup returned no records.",
-    "No parent link was returned (the lookup returned 0 records), so causation is unproven.",
-    "The pivots returned nothing because the query budget ran out.",
-    "no other hosts searched (query budget exhausted).",
+    "No parent link was returned (the tree lookup gave 0 records), so the cause is unproven.",
+    "The lookups returned nothing because the budget was spent.",
+    "no further hosts searched (the budget ran out).",
     "No log content was read, although the exec was recorded.",
-    "Whether the request led to the exec is not established.",
-    "Retained records are partial, so absence of other connects is not established.",
-    "Zero results are unresolved, not absence.",
-    "Missing records do not show the activity did not occur.",
+    "Whether the upload led to the shell is not established.",
+    "The records kept are partial, so the absence of other connections is not established.",
+    "A search with zero results is unresolved, not an absence.",
+    "A gap in the records does not show that the login did not occur.",
     "It is unknown whether no session was seen.",
     "The rule was no longer loaded after the change.",
-    "The connection carried no identified protocol.",
-    "It ran without an observed broker.",
+    "The flow had no identified protocol.",
+    "It ran without an observed parent.",
     "The parent was not resolved because the lookup was refused.",
-    "The failed open does not show content access.",
+    "The failed read does not show what the file held.",
+    "A request with no user agent was logged at 14:00.",
+    "A request with no referrer logged at 14:00 came from the same address.",
+    "A session that returned no data was recorded a minute later.",
     "The shell printed `nc: command not found` and exited.",
     'The record text reads "no session was found for user" and nothing else.',
     "The reply body was 'No such user was found' with status 404.",
-    "A syscall record with success=no was observed for pid 872.",
-    "The record (uid 33, tty none) was logged at 14:00.",
+    "A syscall record with success=no was observed for pid 4242.",
+    "The record (uid 1001, tty none) was logged at 14:00.",
     "The server answered 404 Not Found and the request was logged.",
     "The account ran the id command on web01 at 14:00:01.250 from 10.1.2.3.",
     "The request was seen at 14:00 and the exec was recorded a second later.",
@@ -169,6 +178,8 @@ PATHOLOGICAL = {
     "late_predicate": "no x " * 20_000 + "seen", "there_run": "there is no " * 10_000,
     "found_no_run": "found no " * 12_000, "apostrophes": "'" * 100_000, "double_quotes": '"' * 100_000,
     "backticks": "`" * 100_000, "open_quotes": "' no session was seen " * 5_000, "full_stops": "." * 100_000,
+    "stops_then_word": "." * 100_000 + "x", "marks_then_word": "?!." * 30_000 + "x no login was seen",
+    "equals_and_spaces": ("=" + " " * 50) * 2_000, "none_and_spaces": ("none" + " " * 50) * 2_000,
     "spaced_stops": ". " * 50_000, "semicolons": ";" * 100_000, "line_breaks": "\n" * 100_000,
     "one_letter_words": "a." * 50_000, "abbreviations": "e.g. " * 20_000, "contractions": "n't" * 30_000,
     "long_word": "no" + "x" * 100_000 + " was seen", "one_word": "x" * 100_000,
@@ -326,11 +337,11 @@ def test_notes_hypotheses_links_and_summaries_are_kept_without_their_absence_sta
     assert updated["data"]["text_changes"]["changed"][0]["field"] == "note"
     # a note that is nothing but an absence statement is kept and labelled, never refused as blank
     only = toolbox.execute("update_hypothesis", {"hypothesis": opened["data"]["hypothesis"],
-                                                 "note": "No contradiction seen."})
+                                                 "note": "No opposing record was seen."})
     assert only["status"] == "complete", only
     history = [event["payload"].get("note") for event in repo.agent_hypothesis_events(hypothesis["id"])]
     assert sorted(note for note in history if note) == sorted([
-        f"The cited exec supports it. {MARKER}", f"{LABEL} No contradiction seen."])
+        f"The cited exec supports it. {MARKER}", f"{LABEL} No opposing record was seen."])
 
     def note_text(result: dict) -> str:
         return next(row["text"] for row in repo.agent_notes("h1") if row["id"] == result["data"]["note_id"])

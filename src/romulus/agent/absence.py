@@ -35,7 +35,7 @@ WHY = ("a sentence stating that something was absent from the telemetry is not p
 
 # A sentence ends at ., ! or ? before whitespace or the end, at a semicolon, or at a line break. A full stop inside
 # an address, a time or a file name is followed by no whitespace, so it ends nothing.
-_BOUNDARY = re.compile(r"[.!?]+(?=\s|$)|;|\n")
+_BOUNDARY = re.compile(r"(?<![.!?])[.!?]+(?=\s|$)|;|\n")
 # A full stop after one of these does not end a sentence. The list is short on purpose: a missed sentence end joins
 # two sentences, and an absence statement then takes its neighbour with it.
 _ABBREVIATIONS = frozenset({"e.g", "i.e", "vs", "approx"})
@@ -79,10 +79,18 @@ _LINK_WORDS = frozenset({"link", "links", "record", "records", "relationship", "
 _LINK_VERBS = frozenset({"ties", "tie", "tied", "links", "linked", "connects", "connect", "connected", "joins",
                          "join", "joined", "relates", "relate", "related"})
 _QUALITY_WORDS = frozenset({"malicious", "suspicious", "unusual", "anomalous"})
-# Words about the hunt's own output: "no finding cites this record" is not a statement about the telemetry.
+# Words about the hunt's own output: "no finding cites this record" is not a statement about the telemetry. They
+# count in the first words after the quantifier, where its noun is ("no session to the cited address" is not one).
 _HUNT_WORDS = frozenset({"finding", "findings", "hypothesis", "hypotheses", "rule", "rules", "technique",
                          "techniques", "normalizer", "normaliser", "cite", "cites", "cited", "citing", "citation",
                          "citations", "alias", "aliases"})
+HUNT_REACH = 3
+# "a request with no user agent was logged": after one of these the quantified thing is an object, so a later
+# auxiliary or verb belongs to the sentence's subject, not to it. Only "with no record found" still counts.
+_OBJECT_WORDS = frozenset({"with", "of", "by", "for", "to", "from", "in", "on", "at", "has", "have", "had",
+                           "having", "returned", "returns", "returning", "carries", "carried", "carrying",
+                           "contains", "contained", "containing", "includes", "included", "including", "gave",
+                           "gives", "logs", "names", "named"})
 # A new clause: what follows is no longer about the quantified thing.
 _CLAUSE_WORDS = frozenset({"and", "but", "so", "because", "although", "though", "while", "which", "when", "since",
                            "whether", "if", "unless", "until", "does", "do", "did"})
@@ -93,12 +101,15 @@ _AFTER_PARTICIPLE = frozenset({"in", "on", "at", "after", "before", "for", "from
                                "anywhere", "elsewhere", "but", "and", "or", "since", "until", "with", "though"})
 _DETERMINERS = frozenset({"the", "a", "an", "this", "that", "these", "those", "its", "their", "any", "each",
                           "every", "of"})
-# "this does not show that no login occurred", "whether no session was seen": the negative is inside a clause that
-# is itself denied or left open, so the sentence states no absence.
-_EMBEDDING_WORDS = frozenset({"whether", "if", "show", "shows", "mean", "means", "prove", "proves", "imply",
-                              "implies"})
+# "whether no session was seen", "this does not show that no login occurred": the negative is inside a clause that
+# is left open, or one that is itself denied, so the sentence states no absence.
+_OPEN_WORDS = frozenset({"whether", "if"})
+_DENIED_VERBS = frozenset({"show", "shows", "mean", "means", "prove", "proves", "imply", "implies", "establish",
+                           "establishes", "confirm", "confirms"})
 EMBEDDING_REACH = 5
 _NEGATIONS = frozenset({"not", "never"})
+# "the outcome of the connection is not recorded": the activity word is not the subject after one of these.
+_PREPOSITIONS = frozenset({"of", "for", "from", "to", "in", "on", "by", "with", "about", "behind"})
 # "has not yet been seen": words allowed between the negation and the participle.
 _FILLERS = frozenset({"been", "be", "yet", "ever", "being"})
 # "the login was not seen": the negated predicate needs an auxiliary before the negation and an activity word as
@@ -148,8 +159,10 @@ def _quantified(tokens: list[str], index: int) -> bool:
             return True
     elif word == "nothing" and following and following[0] in _QUALITY_WORDS:
         return True
+    if _HUNT_WORDS.intersection(following[:HUNT_REACH]):
+        return False
     before = tokens[max(0, index - 2):index]
-    if before and not _HUNT_WORDS.intersection(following[:3]):
+    if before:
         if before[-1] in _FINDER_VERBS:
             return True
         if before[-1] in _SHOW_VERBS and (word != "no" or _ACTIVITY_WORDS.intersection(following[:3])):
@@ -157,20 +170,22 @@ def _quantified(tokens: list[str], index: int) -> bool:
         if (word == "no" and len(before) == 2 and before[0] == "there" and before[1] in _AUXILIARIES
                 and _THERE_WORDS.intersection(following[:6])):
             return True
+    subject = not before or before[-1] not in _OBJECT_WORDS
     for offset, token in enumerate(following):
-        if token in _HUNT_WORDS or token in _CLAUSE_WORDS:
+        if token in _CLAUSE_WORDS:
             return False
-        if token in _EXISTENCE_VERBS:
+        if subject and token in _EXISTENCE_VERBS:
             return True
-        if token in _LINK_VERBS and offset and following[offset - 1] in _LINK_WORDS:
+        if subject and token in _LINK_VERBS and offset and following[offset - 1] in _LINK_WORDS:
             return True
         if token in _AUXILIARIES or token in _PERFECT_AUXILIARIES:
             # the first auxiliary after the quantifier is its predicate's: "no content was read" ends the search
             rest = [item for item in following[offset + 1:offset + 3] if item not in _FILLERS]
-            return bool(rest) and rest[0] in _EXISTENCE_PARTICIPLES
+            return subject and bool(rest) and rest[0] in _EXISTENCE_PARTICIPLES
         if (token in _EXISTENCE_PARTICIPLES and (offset or word != "no")
                 and (not offset or following[offset - 1] not in _DETERMINERS)
-                and (index + offset + 2 == len(tokens) or tokens[index + offset + 2] in _AFTER_PARTICIPLE)):
+                and (index + offset + 2 == len(tokens)
+                     or (subject and tokens[index + offset + 2] in _AFTER_PARTICIPLE))):
             return True
     return False
 
@@ -183,11 +198,23 @@ def _negated(tokens: list[str], index: int) -> bool:
     before = tokens[index - 1]
     subject = tokens[index - 2] if index > 1 else ""
     if following[0] in _NEGATED and before in _NEGATED_AUXILIARIES and subject in _ACTIVITY_WORDS:
-        return True
+        lead = [item for item in tokens[max(0, index - 4):index - 2] if item not in _DETERMINERS or item == "of"]
+        return not lead or lead[-1] not in _PREPOSITIONS
     if before in _DO_WORDS and (following[0] in _EXISTENCE_VERBS or following[:2] == ["take", "place"]):
         return True
     return (before in _CAN_WORDS and following[0] in _SEARCH_VERBS
             and not _HUNT_WORDS.intersection(following[1:5]))
+
+
+def _embedded(tokens: list[str], index: int) -> bool:
+    """Whether the negative at `index` sits in a clause left open ("whether", "if") or under a denied verb ("does
+    not show that ...") within the few words before it."""
+    for position in range(max(0, index - EMBEDDING_REACH), index):
+        if tokens[position] in _OPEN_WORDS:
+            return True
+        if tokens[position] in _DENIED_VERBS and position and tokens[position - 1] in _NEGATIONS:
+            return True
+    return False
 
 
 def states_absence(sentence: str) -> bool:
@@ -196,9 +223,7 @@ def states_absence(sentence: str) -> bool:
     for index, token in enumerate(tokens):
         if token not in _NEGATIVE_QUANTIFIERS and token not in _NEGATIONS:
             continue
-        # right before the negative, "shows" is its verb ("the log shows no logins"), not a clause around it
-        if _EMBEDDING_WORDS.intersection(tokens[max(0, index - EMBEDDING_REACH):max(0, index - 1)]) or (
-                index and tokens[index - 1] in _EMBEDDING_WORDS - _SHOW_VERBS):
+        if _embedded(tokens, index):
             continue
         if _quantified(tokens, index) if token in _NEGATIVE_QUANTIFIERS else _negated(tokens, index):
             return True
