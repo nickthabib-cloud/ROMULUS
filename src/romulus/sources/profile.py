@@ -27,6 +27,9 @@ HOST_INVENTORY_PAGE_SIZE = 500
 HOST_INVENTORY_PAGE_LIMIT = 100
 HOST_INVENTORY_BYTE_BUDGET = 8 * 1024 * 1024
 TEXT_SAMPLE_LIMIT = 1000
+# Programs of a syslog relay target listed with their counts; past it the inventory is stated as incomplete.
+RELAY_PROGRAM_LIMIT = 200
+RELAY_NAME_CHARS = 256
 
 # Which predicate ops each native mapping type supports *with a retrieval-superset guarantee*.
 # `text` fields are analyzed: phrase matching can miss qualifying records (tokenization), so no
@@ -141,6 +144,9 @@ class FieldContract(BaseModel):
     windows_shapes: tuple[str, ...] = ()
     # None means the bounded text-source count was unavailable, never a complete negative.
     linux_text_mixed: bool | None = False
+    # The mapping holds the flat envelope of relayed syslog lines (relay_mapping): such documents name no dataset
+    # and are selected and read by their shape.
+    relay_syslog: bool = False
     # Whole-target preflight count; None includes old contracts and failed/incomplete counts.
     text_missing_host_records: int | None = None
     ecar: bool = False
@@ -179,6 +185,8 @@ class FieldContract(BaseModel):
             data.pop("windows_shapes", None)
         if self.linux_text_mixed is False:
             data.pop("linux_text_mixed", None)
+        if not self.relay_syslog:
+            data.pop("relay_syslog", None)
         if self.text_missing_host_records is None:
             data.pop("text_missing_host_records", None)
         if not self.ecar:
@@ -571,6 +579,47 @@ def schema_of(field_types: dict[str, str]) -> str:
     return "lab_ecs"
 
 
+# The numeric fields a relay writes the syslog header's priority in: Logstash's syslog input (priority, or facility
+# and severity) and its syslog_pri filter (syslog_pri, or the two codes). One complete group marks the envelope.
+_RELAY_PRIORITY_FIELDS = (("priority",), ("facility", "severity"), ("syslog_pri",),
+                          ("syslog_facility_code", "syslog_severity_code"))
+_RELAY_NUMERIC = frozenset({"long", "integer", "short", "byte", "keyword", "text"})
+RELAY_ALIASES = (("host.name", "logsource"), ("host.ip", "host"))
+
+
+def relay_mapping(field_types: dict[str, str]) -> bool:
+    """Whether a mapping holds the flat envelope of relayed syslog lines (evidence.syslog_relay): `program`,
+    `logsource` and `message` as fields of their own, and the header's priority in one of the relays' field groups.
+    A mapping only says such documents can be there; each document is recognized by its own shape."""
+    def leaf(name: str) -> bool:
+        kind = field_types.get(name)
+        return kind is not None and kind not in ("object", "nested", "mixed")
+
+    if not all(leaf(name) for name in ("program", "logsource", "message")):
+        return False
+    return any(all(field_types.get(name, "").split(":", 1)[0] in _RELAY_NUMERIC for name in group)
+               for group in _RELAY_PRIORITY_FIELDS)
+
+
+def relay_exact_field(field_types: dict[str, str], name: str) -> str | None:
+    """The field an envelope value is counted and matched exactly on: the field itself when it holds each value
+    whole, else its keyword subfield; None when the mapping has neither (or does not map the field)."""
+    if name not in field_types:
+        return None
+    return _aggregation_field(field_types, name)
+
+
+def relay_query(fields) -> dict | None:
+    """The source query for relayed syslog documents: a program and a source host are present. A superset of what
+    the record-level recognizer accepts (it also needs a body and the priority, and declines other shippers'
+    documents), so retrieval never leaves a relayed line out; None when the mapping cannot test either field for
+    presence. A name longer than a keyword field's ignore_above is not indexed there: such a document is outside
+    this query and is counted with the records outside the sweep's selection."""
+    if not all(presence_searchable(fields, name) for name in ("program", "logsource")):
+        return None
+    return {"bool": {"filter": [{"exists": {"field": "program"}}, {"exists": {"field": "logsource"}}]}}
+
+
 def source_role(field_types: dict[str, str], datasets: set[str] | None = None) -> Literal["host", "network"]:
     """Classify a mapping/inventory by telemetry semantics, never by its target name. The datasets a shipper wrote
     decide first: a Zeek index whose kerberos or ntlm rows carry `user.*` fields is still a network sensor's."""
@@ -686,6 +735,14 @@ def contract_from_types(
                     **mappings}
     if ecar:
         mappings = {**ECAR_FIELD_MAPPINGS, **mappings}
+    relay = not ecar and not windows and relay_mapping(field_types)
+    if relay:
+        # the envelope's host name and address under the names host queries and the site-network check read; never
+        # over a field the mapping holds under that name itself
+        for typed, native in RELAY_ALIASES:
+            exact = relay_exact_field(field_types, native)
+            if exact is not None and typed not in field_types and typed not in mappings:
+                mappings[typed] = (exact,)
     if evtx:
         for typed, natives in EVTX_JSON_FIELD_MAPPINGS.items():
             existing = mappings.get(typed, ())
@@ -788,6 +845,7 @@ def contract_from_types(
         windows_shapes=evtx_json_shapes(field_types) if evtx else (),
         ecar=ecar, temporal_gaps=temporal_gaps,
         keyword_limits=dict(index_limits or {}), keyword_limits_known=index_limits is not None,
+        relay_syslog=relay,
         linux_text_mixed=(not ecar and resolved_role == "host" and resolved_os == "windows"
                           and any(name in field_types for name in ("message", "event.original"))
                           and any(name in field_types for name in ("event.dataset", "data_stream.dataset",
@@ -1037,6 +1095,103 @@ def _text_profile(client, target: str, field_types: dict, datasets: dict, datase
     return detail
 
 
+RELAY_COUNT_SCOPE = ("whole index at source preflight; documents holding a program and a source host; programs "
+                     "are exact counts, the typed and not-normalized counts describe a bounded sample")
+
+
+def _bounded_name(value) -> str:
+    text = str(value)
+    return text if len(text) <= RELAY_NAME_CHARS else text[:RELAY_NAME_CHARS] + "..."
+
+
+def _relay_profile(client, target: str, field_types: dict, notes: list[str]) -> dict | None:
+    """The inventory of a target's relayed syslog documents: how many there are, their programs and source hosts
+    with exact counts (bounded, and stated as incomplete past the bound), and, from one bounded sample read through
+    the normalizer, which programs' lines became typed events and which no reader types. None when the mapping
+    cannot select them. A failed or partial answer leaves the counts unknown, never zero."""
+    from romulus.evidence.normalize import normalize_hits
+    from romulus.evidence.syslog_relay import ALERT_PROGRAMS, is_relay_syslog
+
+    query = relay_query(field_types)
+    if query is None:
+        notes.append("syslog relay inventory unavailable (program or logsource cannot be tested for presence)")
+        return None
+    program_field = relay_exact_field(field_types, "program")
+    host_field = relay_exact_field(field_types, "logsource")
+    detail = {"records": None, "programs": {}, "programs_complete": False, "hosts": {}, "hosts_complete": False,
+              "alert_programs": sorted(ALERT_PROGRAMS), "alert_only": False, "count_scope": RELAY_COUNT_SCOPE,
+              "sample": {"sampled": 0, "typed": {}, "not_normalized": {}, "other_documents": 0, "errors": 0,
+                         "complete": False}, "notes": []}
+    aggs = {}
+    if program_field is not None:
+        aggs["programs"] = {"terms": {"field": program_field, "size": RELAY_PROGRAM_LIMIT}}
+    else:
+        detail["notes"].append("programs not counted (program has no exact-searchable aggregation field)")
+    if host_field is not None:
+        aggs["hosts"] = {"terms": {"field": host_field, "size": 500}}
+    else:
+        detail["notes"].append("source hosts not counted (logsource has no exact-searchable aggregation field)")
+    try:
+        response = client.search(target, {"size": TEXT_SAMPLE_LIMIT, "track_total_hits": True, "query": query,
+                                          **({"aggs": aggs} if aggs else {})})
+    except SourceError as error:
+        detail["notes"].append(f"syslog relay inventory unavailable: {error}"[:300])
+        notes.append("ds inventory truncated (syslog relay record count is unknown)")
+        return detail
+    partial = bool(response.get("timed_out") or response.get("terminated_early")
+                   or (response.get("_shards") or {}).get("failed"))
+    total = (response.get("hits") or {}).get("total")
+    if isinstance(total, dict) and total.get("relation") == "eq" and not partial:
+        detail["records"] = int(total["value"])
+    else:
+        detail["notes"].append("record count unknown: no complete exact source total")
+        notes.append("ds inventory truncated (syslog relay record count is unknown)")
+    found = response.get("aggregations") or {}
+    for key in ("programs", "hosts"):
+        agg = found.get(key) or {}
+        counts = {_bounded_name(bucket.get("key")): int(bucket.get("doc_count") or 0)
+                  for bucket in agg.get("buckets") or [] if bucket.get("key") not in (None, "")}
+        detail[key] = dict(sorted(counts.items()))
+        detail[f"{key}_complete"] = (key in aggs and not partial and "buckets" in agg
+                                     and not agg.get("sum_other_doc_count")
+                                     and not agg.get("doc_count_error_upper_bound")
+                                     and detail["records"] is not None
+                                     and sum(counts.values()) == detail["records"])
+    if aggs.get("programs") and not detail["programs_complete"] and detail["records"]:
+        detail["notes"].append(f"program inventory incomplete (more than {RELAY_PROGRAM_LIMIT} programs, a program "
+                               "name the exact field does not hold, or a partial answer)")
+    hits = [hit for hit in ((response.get("hits") or {}).get("hits") or [])[:TEXT_SAMPLE_LIMIT]
+            if isinstance(hit, dict) and isinstance(hit.get("_source"), dict)]
+    sample = detail["sample"]
+    typed: Counter = Counter()
+    untyped: Counter = Counter()
+    by_id = {}
+    for number, hit in enumerate(hits):
+        hit = {"_index": hit.get("_index", target), "_id": str(hit.get("_id", number)), "_source": hit["_source"]}
+        if not is_relay_syslog(hit["_source"]):
+            sample["other_documents"] += 1
+            continue
+        by_id[hit["_id"]] = hit
+    if by_id:
+        events, _skips, errors = normalize_hits(list(by_id.values()))
+        read = {ref.native_id for event in events for ref in event.raw}
+        failed = {record for record, _error in errors}
+        sample["errors"] = len(failed)
+        for record, hit in by_id.items():
+            if record in failed:
+                continue
+            program = _bounded_name(hit["_source"].get("program"))
+            (typed if record in read else untyped)[program] += 1
+    sample.update(sampled=len(hits), typed=dict(sorted(typed.items())), not_normalized=dict(sorted(untyped.items())),
+                  complete=not partial and detail["records"] is not None and len(hits) == detail["records"])
+    if detail["records"] is not None and detail["records"] > TEXT_SAMPLE_LIMIT:
+        detail["notes"].append(f"reader sample capped at {TEXT_SAMPLE_LIMIT} of {detail['records']} records")
+    # only alert lines, by a complete program inventory: the index is a sensor's alert feed
+    detail["alert_only"] = bool(detail["programs_complete"] and detail["programs"]
+                                and all(name.lower() in ALERT_PROGRAMS for name in detail["programs"]))
+    return detail
+
+
 def mixed_text_query(fields) -> dict:
     """Bounded native shape selector shared by preflight and retrieval.
 
@@ -1254,6 +1409,19 @@ def build_profile(client, target: str, *, site_facts=None) -> tuple[SourceProfil
             os_family = "unknown"
         elif os_family == "windows" and not ecar and windows_records == 0:
             os_family = "linux"
+    relay = None
+    if declaration is None and not ecar and schema != "arkime_sessions" and relay_mapping(field_types):
+        relay = _relay_profile(client, target, field_types, notes)
+    if relay is not None and relay["records"] != 0:
+        for host, count in relay["hosts"].items():
+            host_counts[host] = host_counts.get(host, 0) + count
+        if relay["records"] and not relay["hosts_complete"]:
+            notes.append("hosts inventory truncated (syslog relay source hosts are not all counted)")
+        if (role == "host" and os_family == "linux" and relay["alert_only"] and not datasets
+                and relay["records"] == d.get("hits", {}).get("total", {}).get("value")):
+            # every document is a sensor's relayed alert line: network alert telemetry, whose envelope host is
+            # the sensor
+            role, os_family = "network", "unknown"
     if windows and (os_family != "windows" or role == "network"):
         notes[:] = [note for note in notes if not note.startswith("hosts inventory truncated")]
         host_counts = _extra_host_inventory(client, target, _aggregation_field(field_types, "host.name"), notes, paged=False)
@@ -1327,6 +1495,21 @@ def build_profile(client, target: str, *, site_facts=None) -> tuple[SourceProfil
             prof["linux_text"] = text_detail
             if text_detail["rollup"]["records"] is None:
                 mixed_text = None
+    if relay is not None and relay["records"] != 0 and not (role == "host" and os_family == "windows"):
+        # relayed lines are content-selected text of their own: counted beside the target's other text sources
+        text_detail = prof.get("linux_text") or {
+            "logical_dataset": "linux.text", "inventory": {}, "samples": {},
+            "count_scope": "whole index at source preflight; potential source records, not typed events; "
+                           "the logical roll-up is non-additive",
+            "rollup": {"records": 0, "non_additive": True, "members": [], "includes_datasetless": False}}
+        text_detail["relay"] = relay
+        rollup = text_detail["rollup"]
+        rollup["records"] = (None if relay["records"] is None or rollup["records"] is None
+                             else rollup["records"] + relay["records"])
+        rollup["includes_relay"] = True
+        if rollup["records"] is not None:
+            datasets["linux.text"] = rollup["records"]
+        prof["linux_text"] = text_detail
     # Role and OS are source semantics, so they intentionally participate in the profile id. Adding them changes
     # ids made by older builds; the manifest also records both values explicitly for resume validation.
     contract = contract_from_types(

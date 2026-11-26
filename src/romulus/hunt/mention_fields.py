@@ -59,6 +59,7 @@ from xml.etree import ElementTree
 
 from romulus.evidence.auditd import AuditParseError, execve_argv, is_audit_line, parse_record
 from romulus.evidence.suricata_protocols import _FTP_CREDENTIAL_COMMANDS, scrub_suricata_source
+from romulus.evidence.syslog_relay import is_relay_syslog, relay_body
 from romulus.evidence.zeek import _COMMAND_ARGUMENTS as _ZEEK_COMMAND_ARGUMENTS
 from romulus.evidence.zeek import scrub_zeek_source
 from romulus.evidence.zeek_credentials import REDACTED, scrub_sql, strip_sip_password, strip_uri_userinfo
@@ -776,6 +777,11 @@ def select_texts(source: dict, *, windows: bool = False, only: tuple[str, ...] |
 def _select(source: dict, windows: bool, only: tuple[str, ...] | None) -> Selection:
     message = next(((path, value) for path in _MESSAGE_FIELDS
                     if isinstance(value := _get(source, path), str) and value), None)
+    if message is not None and message[0] == "message" and is_relay_syslog(source):
+        # a relayed syslog line: the body as its program wrote it (the transport's line end removed, the sender's
+        # tab escape read back), as the readers of typed lines take it
+        body = relay_body(source)
+        message = ("message", body) if body else None
     original = _get(source, "event.original")
     original = original if isinstance(original, str) and original else None
     raw_original = _get(source, "event.original")

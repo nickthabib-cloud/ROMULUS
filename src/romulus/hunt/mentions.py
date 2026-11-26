@@ -79,6 +79,7 @@ from romulus.evidence.mentions import (
 )
 from romulus.evidence.raw_citation import build_raw_record, raw_record_id, record_time
 from romulus.evidence.raw_scrub import clean_source
+from romulus.evidence.syslog_relay import is_relay_syslog, relay_host
 from romulus.evidence.windows import is_windows_source
 from romulus.hunt.mention_fields import (  # noqa: F401 - the reasons are part of this module's coverage vocabulary
     CATALOGUED_FAMILIES,
@@ -154,6 +155,9 @@ def record_host(source: dict) -> str:
             value = value[0]
         if isinstance(value, str) and value.strip():
             return value.strip()[:MAX_HOST_CHARS]
+    if is_relay_syslog(source):
+        # a relayed syslog line names its host in the envelope's own field (its string `host` is an address)
+        return (relay_host(source) or NO_HOST)[:MAX_HOST_CHARS]
     return NO_HOST
 
 

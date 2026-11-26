@@ -1,0 +1,326 @@
+"""Syslog lines a relay indexed as flat documents, and the IDS alert lines a sensor sends through syslog.
+
+The envelope. A relay that parses the syslog header itself (Logstash's syslog input with ECS compatibility off, or a
+grok of `SYSLOGLINE` followed by the syslog_pri filter) indexes one flat document per line and names no dataset:
+- `logsource`: the header's host name (grok `SYSLOGHOST:logsource`), the machine that wrote the line;
+- `host`: a string, the address the relay received the line from (the input sets it from the socket's peer);
+- `program` and `pid`: the header's tag (grok `SYSLOGPROG`: `%{PROG:program}(?:\\[%{POSINT:pid}\\])?`); the pid is a
+  string as grok captures it, an integer when the pipeline converts it, absent for a tag without one;
+- `priority`, `facility`, `severity` (integers, `priority == facility * 8 + severity`) with `facility_label` and
+  `severity_label` from the syslog input; `syslog_pri`, `syslog_facility_code`, `syslog_severity_code`,
+  `syslog_facility` and `syslog_severity` from the syslog_pri filter;
+- `message`: the line's body only (the grok overwrites it), still ending with the newline the transport framed it with;
+- `@timestamp`: the header's time, an ISO 8601 string or an epoch-millisecond integer (both are valid `date` source
+  values, and `_source` returns whichever the pipeline wrote).
+Sources: logstash-plugins/logstash-input-syslog `lib/logstash/inputs/syslog.rb`, logstash-plugins/logstash-filter-
+syslog_pri `lib/logstash/filters/syslog_pri.rb`, logstash-plugins/logstash-patterns-core `patterns/legacy/linux-syslog`
+and `grok-patterns`.
+
+A document is this envelope by its shape alone (`is_relay_syslog`); a field named `type` or `tags` is site-chosen and
+never read. A document that carries any ECS object another shipper writes (`event`, `host` as an object, `log`,
+`process`, `agent`, `input`, `data_stream`, `ecs`, `winlog`) or a Windows event marker is not this envelope.
+
+The body. rsyslog replaces a control character it receives with its escape prefix and the character's three-digit
+octal code (`$EscapeControlCharactersOnReceive`, `$ControlCharacterEscapePrefix`), so a tab arrives as the four
+characters `#011` under the `#` prefix. `relay_line` reads that sequence as a tab, removes the trailing line end and
+the leading spaces a sender left after the tag's colon, and leaves every other character as it is. A line that held
+the literal text `#011` is read the same way: the escape is not reversible.
+
+The alert line. Suricata's syslog alert output (src/alert-syslog.c, `AlertSyslogIPv4`/`AlertSyslogIPv6`) writes one
+line per alert, with no time and no `[**]` markers:
+    `[Drop] [gid:sid:rev] <msg> [Classification: <class>] [Priority: <n>] {<proto>} <src>:<sp> -> <dst>:<dp>`
+`[Drop] ` marks a packet dropped in IPS mode and `[wDrop] ` one a drop rule matched outside it; a protocol without a
+name prints as `PROTO:nnn` (the IPv6 writer prints a literal `03` before the number); IPv6 addresses print without
+brackets (the port is after the last colon; `PrintInet`
+writes all eight groups). The message is printed raw, so the last ` [Classification: ` begins the trailer. Unlike
+fast.log, the syslog output prints the packet's port slots as they are for ICMP too (src/decode.h overlays them with
+the ICMP type and code bytes), so for an ICMP alert those numbers are neither ports nor a portable type and code: they
+are not typed. Other IDS syslog outputs of this family omit the number slots for ICMP (`{ICMP} a -> b`) or the
+classification block; both are read. A decoder-event alert (`AlertSyslogDecoderEvent`: `[**] [Raw pkt: ...`) names no
+addresses and is not typed.
+
+Every parser here is linear in the line's length: fixed-string searches, and one bounded expression over a trailer
+that is cut to `MAX_TRAILER` characters first.
+"""
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from romulus.evidence.linux_service_text import _endpoint, _ip
+from romulus.evidence.linux_text_types import ParsedLine
+from romulus.evidence.typed import Outcome
+
+# The producer of typed alerts read from relayed syslog lines. Their event id is the alert's own identity (sensor,
+# time, signature, protocol and endpoints), never the document's, so a line indexed twice is one event.
+RELAY_ALERT_NORMALIZER = "suricata-syslog@1"
+# The name relayed lines are counted under among a target's record shapes.
+RELAY_SHAPE = "linux.text:syslog relay"
+MAX_PROGRAM_CHARS = 256
+MAX_HOST_CHARS = 255
+MAX_BODY_CHARS = 65_536            # a longer body is counted as too long, as a text line is
+MAX_TRAILER = 512                  # "] {PROTO} <address>:<port> -> <address>:<port>" is far shorter
+PROGRAM_SHOWN = 64                 # characters of a program name shown in a skip reason
+ALERT_PROGRAMS = frozenset({"suricata"})
+
+# Objects only other shippers write: a document holding one is theirs, whatever else it carries.
+_FOREIGN_OBJECTS = ("event", "data_stream", "log", "process", "agent", "input", "ecs", "winlog", "Event", "suricata",
+                    "zeek", "journald", "auditd", "system", "syslog")
+# Top-level names of other flat shapes (dotted ECS names a pipeline wrote as literal keys, Windows event exports,
+# Suricata EVE and Zeek records).
+_FOREIGN_KEYS = ("event.dataset", "data_stream.dataset", "event.module", "host.name", "event.original", "input.type",
+                 "log.file.path", "Channel", "EventID", "SourceName", "event_type", "_path")
+_PRIORITY_NAMES = ("priority", "syslog_pri")
+_FACILITY_NAMES = ("facility", "syslog_facility_code")
+_SEVERITY_NAMES = ("severity", "syslog_severity_code")
+_FACILITY_LABELS = ("facility_label", "syslog_facility")
+_SEVERITY_LABELS = ("severity_label", "syslog_severity")
+TAB_ESCAPE = "#011"
+TAB_CAVEAT = "The sender's control-character escape #011 in the message was read as a tab."
+RELAY_TIME_ERROR = "relayed syslog record has no usable @timestamp"
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_EPOCH_DIGITS = re.compile(r"-?[0-9]{5,16}")
+# 0001-01-01 and 9999-12-31 in epoch milliseconds: the range a date field and a datetime both hold
+_MIN_MS, _MAX_MS = -62_135_596_800_000, 253_402_300_799_999
+
+
+def _number(value, top: int) -> int | None:
+    """An integer in [0, top] as the relay wrote it: a JSON integer, or the decimal string a grok capture leaves."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        if not (0 < len(value) <= 3 and value.isascii() and value.isdigit()):
+            return None
+        value = int(value)
+    return value if isinstance(value, int) and 0 <= value <= top else None
+
+
+def _first(source: dict, names: tuple[str, ...], top: int) -> tuple[int, str] | None:
+    for name in names:
+        number = _number(source.get(name), top)
+        if number is not None:
+            return number, name
+    return None
+
+
+def is_relay_syslog(source) -> bool:
+    """Whether a document is a relayed syslog line in the flat envelope: a program, a source host and a body as
+    strings, and the header's priority as numbers (the priority itself, or its facility and severity). Only the
+    document's own top-level fields decide; no value of `type` or `tags` is required or read."""
+    if not isinstance(source, dict):
+        return False
+    program, logsource = source.get("program"), source.get("logsource")
+    if not (isinstance(program, str) and program and isinstance(logsource, str) and logsource.strip()
+            and isinstance(source.get("message"), str)):
+        return False
+    host = source.get("host")
+    if host is not None and not isinstance(host, str):
+        return False                       # an ECS host object (or a list): another shipper's document
+    if any(isinstance(source.get(name), dict) for name in _FOREIGN_OBJECTS):
+        return False
+    if any(name in source for name in _FOREIGN_KEYS):
+        return False
+    return (_first(source, _PRIORITY_NAMES, 191) is not None
+            or (_first(source, _FACILITY_NAMES, 23) is not None and _first(source, _SEVERITY_NAMES, 7) is not None))
+
+
+def relay_time(value) -> datetime:
+    """The envelope's `@timestamp` as UTC: an ISO 8601 string, or epoch milliseconds as a number (or the digits of
+    one). Anything else raises ValueError: a record without a time is a counted error, never an event at a guess."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(RELAY_TIME_ERROR)
+    if isinstance(value, str):
+        text = value.strip()
+        if _EPOCH_DIGITS.fullmatch(text):
+            # digits a date field reads as epoch milliseconds (a four-digit string is a year there, and here)
+            value = int(text)
+        else:
+            if not 0 < len(text) <= 64:
+                raise ValueError(RELAY_TIME_ERROR)
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError as error:
+                raise ValueError(RELAY_TIME_ERROR) from error
+            return (parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed).astimezone(UTC)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(RELAY_TIME_ERROR)
+        value = int(value)
+    if not isinstance(value, int) or not _MIN_MS <= value <= _MAX_MS:
+        raise ValueError(RELAY_TIME_ERROR)
+    return _EPOCH + timedelta(milliseconds=value)
+
+
+def relay_body(source: dict) -> str:
+    """The line's body as its program wrote it: `message` without the transport's line end and the spaces left
+    before it, with the sender's `#011` read as a tab. Linear in the message's length."""
+    message = source.get("message")
+    if not isinstance(message, str):
+        return ""
+    body = message.rstrip("\r\n").lstrip(" ")
+    return body.replace(TAB_ESCAPE, "\t") if TAB_ESCAPE in body else body
+
+
+def relay_host(source: dict) -> str | None:
+    """The host that wrote the line: the envelope's `logsource`, trimmed; None when it holds none."""
+    value = source.get("logsource")
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value[:MAX_HOST_CHARS] or None
+
+
+@dataclass(frozen=True)
+class RelayLine:
+    """One relayed line, with the document field each value was read from."""
+    host: str
+    program: str
+    body: str
+    when: datetime
+    pid: int | None = None
+    address: str | None = None             # the string `host`: the address the relay received the line from
+    priority: tuple[int, str] | None = None
+    facility: tuple[int, str] | None = None
+    severity: tuple[int, str] | None = None
+    facility_label: tuple[str, str] | None = None
+    severity_label: tuple[str, str] | None = None
+    tabs: bool = False                     # the body held the sender's tab escape
+
+
+def _label(source: dict, names: tuple[str, ...]) -> tuple[str, str] | None:
+    for name in names:
+        value = source.get(name)
+        if isinstance(value, str) and 0 < len(value) <= 64:
+            return value, name
+    return None
+
+
+def relay_line(source: dict) -> RelayLine:
+    """The envelope of a document `is_relay_syslog` accepted. Raises ValueError for a record without a usable time."""
+    when = relay_time(source.get("@timestamp"))
+    pid = source.get("pid")
+    if isinstance(pid, str):
+        pid = int(pid) if 0 < len(pid) <= 10 and pid.isascii() and pid.isdigit() else None
+    elif isinstance(pid, bool) or not isinstance(pid, int) or not 0 <= pid < 10 ** 10:
+        pid = None
+    address = source.get("host")
+    priority = _first(source, _PRIORITY_NAMES, 191)
+    facility, severity = _first(source, _FACILITY_NAMES, 23), _first(source, _SEVERITY_NAMES, 7)
+    if priority is not None:
+        # a relay that indexed only the priority: its two parts, as RFC 5424 section 6.2.1 defines them
+        facility = facility or (priority[0] >> 3, priority[1])
+        severity = severity or (priority[0] & 7, priority[1])
+    message = source.get("message")
+    return RelayLine(
+        host=relay_host(source) or "", program=source["program"], body=relay_body(source), when=when, pid=pid or None,
+        address=address.strip() if isinstance(address, str) and address.strip() else None,
+        priority=priority, facility=facility, severity=severity,
+        facility_label=_label(source, _FACILITY_LABELS), severity_label=_label(source, _SEVERITY_LABELS),
+        tabs=isinstance(message, str) and TAB_ESCAPE in message)
+
+
+def shown_program(program: str) -> str:
+    """A program name as a skip reason shows it: quoted, and cut to a bounded length."""
+    return repr(program if len(program) <= PROGRAM_SHOWN else program[:PROGRAM_SHOWN] + "...")
+
+
+# ---------------------------------------------------------------------------------------------------- alert lines
+_HEAD = re.compile(r"(?:\[(?P<action>Drop|wDrop)\] )?\[(?P<gid>\d{1,10}):(?P<sid>\d{1,10}):(?P<rev>\d{1,10})\] ")
+_TRAILER = re.compile(r"(?P<prio>\d{1,10})\] \{(?P<proto>[A-Za-z0-9-]{1,32}|PROTO:\d{1,6})\} "
+                      r"(?P<src>[0-9A-Fa-f.:\[\]]{2,64}) -> (?P<dst>[0-9A-Fa-f.:\[\]]{2,64})")
+_CLASS, _PRIORITY = " [Classification: ", " [Priority: "
+_ICMP = frozenset({"ICMP", "IPV6-ICMP", "ICMPV6", "ICMP6"})
+RELAY_ALERT_CAVEAT = ("Suricata alert line relayed through syslog: no flow id, application protocol, payload or "
+                      "signature metadata (ATT&CK ids, signature severity) is logged; the time is the syslog header's")
+ICMP_SLOTS_CAVEAT = ("The line's number slots are the packet's port fields, which an ICMP packet overlays with its "
+                     "type and code bytes: neither ports nor an ICMP type and code are typed from them")
+AMBIGUOUS_ENDPOINT_CAVEAT = ("An IPv6 endpoint of this line also reads as a longer address without a port; it is "
+                             "read as address and port, the form the sensor writes")
+ALERT_HEAD_UNTYPED = "relayed alert line not typed: "
+DECODER_EVENT = ALERT_HEAD_UNTYPED + "decoder event without addresses"
+MALFORMED_ALERT = ALERT_HEAD_UNTYPED + "trailer is not a classification, priority, protocol and two endpoints"
+
+
+def is_alert_head(body: str) -> bool:
+    """Whether a body begins as an alert line does (`[gid:sid:rev] `, after an optional drop marker)."""
+    return _HEAD.match(body) is not None
+
+
+def parse_relay_alert(body: str) -> ParsedLine | None:
+    """The typed fields of one alert line, or None for a body that is no complete alert line. The signature text is
+    everything between the head and the last classification block (or the last priority block of a line without a
+    classification), so brackets and trailer-like text inside it stay part of it."""
+    if not isinstance(body, str) or len(body) > MAX_BODY_CHARS or "\n" in body or "\r" in body or "\x00" in body:
+        return None
+    head = _HEAD.match(body)
+    if head is None:
+        return None
+    start = head.end()
+    priority_at = body.rfind(_PRIORITY, start)
+    if priority_at < 0 or len(body) - priority_at > MAX_TRAILER:
+        return None
+    class_at = body.rfind(_CLASS, start, priority_at)
+    category, message = None, body[start:priority_at]
+    if class_at >= 0:
+        # a classification block is "[Classification: <class>]" directly before the priority block; text after the
+        # last " [Classification: " that is not such a block is signature text of a line without one
+        text = body[class_at + len(_CLASS):priority_at]
+        if text.endswith("]") and "]" not in text[:-1]:
+            category, message = text[:-1], body[start:class_at]
+    trailer = _TRAILER.fullmatch(body, priority_at + len(_PRIORITY))
+    if trailer is None or not message:
+        return None
+    source, destination = _endpoint(trailer["src"]), _endpoint(trailer["dst"])
+    if source is None or destination is None or (source[1] is None) != (destination[1] is None):
+        return None
+    fields: dict[str, object] = {
+        "alert.signature": message, "alert.signature_id": int(head["sid"]), "alert.gid": int(head["gid"]),
+        "alert.rev": int(head["rev"]), "alert.severity": int(trailer["prio"]),
+        # a line without "[Drop]" was not dropped by the engine
+        "alert.action": "blocked" if head["action"] == "Drop" else "allowed",
+        "source.ip": source[0], "destination.ip": destination[0],
+    }
+    if category not in (None, "", "(null)"):
+        fields["alert.category"] = category
+    caveats = [RELAY_ALERT_CAVEAT]
+    proto = trailer["proto"]
+    if proto.startswith("PROTO:"):
+        digits = proto[6:]
+        if ":" in source[0] and len(digits) > 2 and digits.startswith("03"):
+            # the IPv6 writer's format is "PROTO:03<number>" (a literal "03"), the IPv4 writer's "PROTO:<nnn>"
+            digits = digits[2:]
+        if int(digits) > 255:
+            return None
+        fields["network.iana_number"] = str(int(digits))
+    else:
+        fields["network.transport"] = proto.lower()
+    if proto.upper() in _ICMP:
+        if source[1] is not None:
+            caveats.append(ICMP_SLOTS_CAVEAT)
+    elif source[1] is not None:
+        fields["source.port"], fields["destination.port"] = source[1], destination[1]
+        if any(":" in address and _ip(token) is not None
+               for address, token in ((source[0], trailer["src"]), (destination[0], trailer["dst"]))):
+            caveats.append(AMBIGUOUS_ENDPOINT_CAVEAT)
+    return ParsedLine("net_alert", fields, Outcome.unknown, tuple(caveats))
+
+
+def alert_skip_reason(body: str) -> str | None:
+    """Why a body that begins as an alert line was not typed; None for any other body (an engine notice)."""
+    if not isinstance(body, str) or not is_alert_head(body[:64]):
+        return None
+    return DECODER_EVENT if " [**] [Raw pkt: " in body else MALFORMED_ALERT
+
+
+def alert_identity(sensor: str, when: datetime, fields: dict[str, object], ordinal: int = 0) -> str:
+    """The identity of one relayed alert: its sensor, its time to the millisecond, its signature (gid:sid:rev) and
+    action, its protocol and its endpoints, and which of the identical lines of one index it is. Two documents that
+    hold the same line (the same alert indexed twice, in two indices) have one identity."""
+    millis = (when - _EPOCH) // timedelta(milliseconds=1)
+    parts = [sensor, millis, fields.get("alert.gid"), fields.get("alert.signature_id"), fields.get("alert.rev"),
+             fields.get("alert.action"), fields.get("network.transport") or fields.get("network.iana_number"),
+             fields.get("source.ip"), fields.get("source.port"), fields.get("destination.ip"),
+             fields.get("destination.port"), ordinal]
+    return "|".join("" if part is None else str(part) for part in parts)

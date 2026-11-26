@@ -85,7 +85,32 @@ from romulus.evidence.suricata_protocols import (
     protocol_records,
     scrub_suricata_source,
 )
-from romulus.evidence.typed import EVIDENCE_VERSION, FieldValue, Outcome, RawRef, TypedEvent, event_id, fv
+from romulus.evidence.syslog_relay import (
+    ALERT_PROGRAMS,
+    MAX_BODY_CHARS,
+    MAX_PROGRAM_CHARS,
+    RELAY_ALERT_NORMALIZER,
+    RELAY_SHAPE,
+    TAB_CAVEAT,
+    RelayLine,
+    alert_identity,
+    alert_skip_reason,
+    is_relay_syslog,
+    parse_relay_alert,
+    relay_body,
+    relay_line,
+    shown_program,
+)
+from romulus.evidence.typed import (
+    EVIDENCE_VERSION,
+    NETWORK_OBSERVER_FAMILIES,
+    FieldValue,
+    Outcome,
+    RawRef,
+    TypedEvent,
+    event_id,
+    fv,
+)
 from romulus.evidence.windows import (
     NXLOG_CHANNEL_SKIP,
     NXLOG_SHAPE,
@@ -129,6 +154,10 @@ class Skip(Exception):
 
 class TextSkip(Skip):
     """Unrecognized Linux host text can hide any text-family event."""
+
+
+class AlertLineSkip(Skip):
+    """A relayed line that begins as an IDS alert and could not be typed: it hides an alert, and nothing else."""
 
 
 class AuditCopy(Skip):
@@ -3746,6 +3775,8 @@ def _record_message(hit: dict) -> str | None:
     if (found is not None and found[1].shape == SYSLOG_LINE and isinstance(src.get("message"), str)
             and _get(src, "process.name")):
         return src["message"]
+    if found is None and is_relay_syslog(src):
+        return relay_body(src)
     payload = text_payload(src)
     if payload is None:
         return None
@@ -3840,6 +3871,141 @@ def _join_sudo_pieces(events: list[TypedEvent], hits: list[dict], skips) -> None
                                        host=head.host, outcome=Outcome.failure if g.get("fail") else Outcome.success,
                                        fields=fields, raw=raw, normalizer=head.normalizer, caveats=caveats)
     events[:] = [replaced.get(e.id, e) for e in events if e.id not in dropped]
+
+
+# ---------------------------------------------------------------------------------------------
+# syslog lines a relay indexed as flat documents (evidence.syslog_relay)
+# ---------------------------------------------------------------------------------------------
+RELAY_AUDIT_UNREAD = "audit records relayed through syslog are not read"
+RELAY_ALERT_DUPLICATE = "relayed alert line also indexed in another target (one alert, both records cited)"
+_GENERIC_IDENTIFIER_SKIP = re.compile(r"syslog identifier .* is not normalized", re.DOTALL)
+
+
+def _relay_reason(program: str, detail: str | None = None) -> str:
+    """The skip reason of a relayed line no reader typed, by its program (the count by program is the inventory of
+    what a relay delivers and nothing reads)."""
+    return (f"relayed syslog program {shown_program(program)}" + (f" ({detail})" if detail else "")
+            + " is not normalized")[:256]
+
+
+def _relay_envelope_fields(event: TypedEvent, nid: str, line: RelayLine) -> None:
+    """The envelope's own typed fields on an event made from a relayed line: the header's host, the address the
+    relay received the line from (a host event's own address; a sensor's address is never a traffic endpoint) and
+    the header's facility and severity."""
+    event.fields["log.syslog.hostname"] = fv(line.host, f"{nid}:logsource")
+    if line.address is not None and event.family not in NETWORK_OBSERVER_FAMILIES:
+        try:
+            event.fields["host.ip"] = fv(str(ipaddress.ip_address(line.address)), f"{nid}:host")
+        except ValueError:
+            pass                           # a relay that wrote a name there: not an address, not typed
+    for name, found in (("log.syslog.priority", line.priority), ("log.syslog.facility.code", line.facility),
+                        ("log.syslog.severity.code", line.severity), ("log.syslog.facility.name", line.facility_label),
+                        ("log.syslog.severity.name", line.severity_label)):
+        if found is not None:
+            event.fields[name] = fv(found[0], f"{nid}:{found[1]}")
+    if line.tabs and TAB_CAVEAT not in event.caveats:
+        event.caveats.append(TAB_CAVEAT)
+
+
+def _relay_events(hit: dict, alerts: list[tuple[dict, RelayLine, object]]) -> list[TypedEvent]:
+    """The typed events of one relayed syslog line. Its program, pid, host and body are handed to the readers every
+    other syslog shape uses (the journal rules for sshd, sudo and systemd, then the program readers), so a line types
+    the same whichever shipper carried it; origins name the relay's own fields. An IDS alert line is not typed here:
+    it is appended to `alerts`, and `_relay_alert_events` types the batch's alerts together. A line no reader types
+    is a skip counted by its program."""
+    nid = hit["_id"]
+    line = relay_line(hit["_source"])
+    program = line.program
+    if len(line.body) > MAX_BODY_CHARS:
+        raise TextSkip("text line too long: syslog relay")
+    if len(program) > MAX_PROGRAM_CHARS:
+        raise Skip(_relay_reason(program, "program name too long"))
+    if program.lower() in ALERT_PROGRAMS:
+        parsed = parse_relay_alert(line.body)
+        if parsed is not None:
+            alerts.append((hit, line, parsed))
+            return []
+        untyped = alert_skip_reason(line.body)
+        if untyped is not None:
+            raise AlertLineSkip(untyped)
+        raise Skip(_relay_reason(program, "not an alert line"))
+    if program == "audit":
+        # the journal rules read this identifier as journald's copy of an audit record another dataset holds; a
+        # relayed line has no such original, so it stays unread (and offered to the mention scan), never a copy
+        raise Skip(_relay_reason(program, RELAY_AUDIT_UNREAD))
+    # The readers take the record's time, host and reference from the document: they are given a view of the
+    # envelope in the names they read. The raw reference and every origin are the relay document's own.
+    view = {"_index": hit["_index"], "_id": nid,
+            "_source": {"@timestamp": line.when.isoformat(), "host": {"name": line.host}, "message": line.body}}
+    journal = {"SYSLOG_IDENTIFIER": program, "MESSAGE": line.body, "_HOSTNAME": line.host}
+    paths = {"SYSLOG_IDENTIFIER": "program", "MESSAGE": "message", "_HOSTNAME": "logsource", "_PID": "pid"}
+    if line.pid is not None:
+        journal["_PID"] = str(line.pid)
+    origin = f"{nid}:message~{program}"
+    try:
+        if program in ("useradd", "groupadd"):
+            events = [_syslog_account(view, program, line.body, line.host, origin)]
+        else:
+            events = [_journal_event(view, journal, _indexed_origin(nid, paths), None, kind="syslog")]
+        events[0].caveats.append(SYSLOG_WRITER_CAVEAT)
+    except Skip as first:
+        try:
+            events = _program_events(view, program, line.body, origin, journal={},
+                                     pid=(line.pid, f"{nid}:pid") if line.pid is not None else None)
+        except Skip as refused:
+            raise Skip(_relay_reason(program, refused.reason)) from refused
+        if not events:
+            detail = service_skip_reason(program, line.body) or (
+                None if _GENERIC_IDENTIFIER_SKIP.fullmatch(first.reason) else first.reason)
+            raise Skip(_relay_reason(program, detail)) from first
+    ref = _ref(hit)
+    for event in events:
+        event.raw = [ref]
+        action = event.fields.get("account.action")
+        if action is not None and action.origin == f"{nid}:process.name":
+            event.fields["account.action"] = fv(action.value, f"{nid}:program")
+        if line.pid is not None and event.family in _PID_FAMILIES and not event.has("process.pid"):
+            event.fields["process.pid"] = fv(line.pid, f"{nid}:pid")
+        _relay_envelope_fields(event, nid, line)
+    return events
+
+
+def _relay_alert_events(alerts: list[tuple[dict, RelayLine, object]], skips) -> list[TypedEvent]:
+    """The typed alerts of a batch's relayed alert lines. An alert's identity is its own (`alert_identity`), so a
+    line a site indexed in two targets is one event citing both documents. Identical lines of one index (the same
+    signature on the same endpoints in the same millisecond) are separate alerts: the n-th of them, in document id
+    order, has the same identity in every index that holds the line, so each pairs with its own copy."""
+    grouped: dict[tuple[str, str], list[tuple[dict, RelayLine, object]]] = defaultdict(list)
+    for hit, line, parsed in alerts:
+        grouped[(hit["_index"], alert_identity(line.host, line.when, parsed.fields))].append((hit, line, parsed))
+    made: dict[str, TypedEvent] = {}
+    for members in grouped.values():
+        for ordinal, (hit, line, parsed) in enumerate(sorted(members, key=lambda member: str(member[0]["_id"]))):
+            nid, ref = hit["_id"], _ref(hit)
+            origin = f"{nid}:message~suricata-syslog"
+            fields = {name: fv(value, origin) for name, value in parsed.fields.items()}
+            # a line names no community id; computed from its own 5-tuple as for EVE without one, so flows of the
+            # same connection from other sensors share it
+            computed = community_id(parsed.fields.get("source.ip"), parsed.fields.get("source.port"),
+                                    parsed.fields.get("destination.ip"), parsed.fields.get("destination.port"),
+                                    parsed.fields.get("network.transport"))
+            if computed is not None:
+                fields["network.community_id"] = fv(
+                    computed, f"{origin}.src_ip+src_port+dest_ip+dest_port+proto#computed:community_id_v1")
+            identity = RawRef(target=f"suricata-syslog:{line.host}",
+                              native_id=alert_identity(line.host, line.when, parsed.fields, ordinal))
+            event = TypedEvent(id=event_id("net_alert", [identity], RELAY_ALERT_NORMALIZER), family="net_alert",
+                               ts=line.when, host=line.host, outcome=parsed.outcome, fields=fields, raw=[ref],
+                               normalizer=RELAY_ALERT_NORMALIZER, caveats=list(parsed.caveats))
+            _relay_envelope_fields(event, nid, line)
+            prior = made.get(event.id)
+            if prior is None:
+                made[event.id] = event
+            else:
+                known = {raw.key for raw in prior.raw}
+                prior.raw.extend(raw for raw in event.raw if raw.key not in known)
+                skips[RELAY_ALERT_DUPLICATE] += 1
+    return list(made.values())
 
 
 def _text_provenance(event: TypedEvent, parsed: TextLine, origin: str) -> None:
@@ -3990,6 +4156,7 @@ def normalize_hits(hits: list[dict], boots: BootIntervals | None = None, *,
     event_groups: list[tuple[tuple[str, float, int], list[tuple[dict, AuditRecord]], str | None]] = []
     audit_copies: list[tuple[tuple[str, int, int], str, str, str]] = []
     journal_boots: list[tuple[str, str, int | None, str, bool]] = []
+    relay_alerts: list[tuple[dict, RelayLine, object]] = []   # relayed IDS alert lines, typed after the batch is read
     unclean: dict[str, list[str]] = {}
     for h in hits:
         clean, found = (h["_source"], ()) if surrogate_free else surrogates.sanitize(h["_source"])
@@ -4120,6 +4287,13 @@ def normalize_hits(hits: list[dict], boots: BootIntervals | None = None, *,
                 if shapes is not None:
                     key = ("linux.text:" + (document_dataset(h["_source"]) or "(no dataset)"))[:256]
                     shapes[key] = shapes.get(key, 0) + 1
+            elif is_relay_syslog(h["_source"]):
+                # a syslog line a relay indexed as a flat document naming no dataset: read by its shape, whatever
+                # the target's role, after every shape above has declined it
+                ds = "linux.text"
+                if shapes is not None:
+                    shapes[RELAY_SHAPE] = shapes.get(RELAY_SHAPE, 0) + 1
+                events.extend(_relay_events(h, relay_alerts))
             else:
                 reason = f"dataset:{ds or document_dataset(h['_source'])} is not normalized"
                 skips[reason] += 1
@@ -4166,10 +4340,14 @@ def normalize_hits(hits: list[dict], boots: BootIntervals | None = None, *,
             if isinstance(s, TextSkip) and skip_families is not None:
                 fed = CONTENT_TEXT_FAMILIES | (unmatched_families(h["_source"]) or frozenset())
                 skip_families[s.reason] = (skip_families.get(s.reason) or frozenset()) | fed
+            elif isinstance(s, AlertLineSkip) and skip_families is not None:
+                skip_families[s.reason] = (skip_families.get(s.reason) or frozenset()) | frozenset({"net_alert"})
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:   # malformed: an error, not a crash
             errors.append((h["_id"], f"{ds}: {e}"))
             if unread is not None:
                 unread.append((h, "normalization error", windows))
+    if relay_alerts:
+        events.extend(_relay_alert_events(relay_alerts, skips))
     superseded = superseded_interim(list(zeek_events.values())) if zeek_events else []
     if superseded:
         dropped = {id(event) for event in superseded}

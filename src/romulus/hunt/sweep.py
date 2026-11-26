@@ -57,6 +57,7 @@ from romulus.evidence.normalize import (
     normalize_hits,
 )
 from romulus.evidence.suricata_protocols import SURICATA_PROTOCOL_FAMILIES
+from romulus.evidence.syslog_relay import ALERT_HEAD_UNTYPED, RELAY_ALERT_NORMALIZER
 from romulus.evidence.typed import TypedEvent
 from romulus.evidence.windows import (
     NXLOG_CHANNEL_SKIP,
@@ -707,6 +708,13 @@ class Sweep:
                     self._note_linux_shapes(target, ("linux.text",), [], contract)
                 return []
             datasets = LINUX_HOST_DATASETS
+            if contract.relay_syslog and all(contract.spec(name) is None
+                                             for name in ("event.dataset", "data_stream.dataset")):
+                # relayed syslog lines on a target that names no dataset anywhere: no query can select by dataset,
+                # so every record is read and each is recognized by its own shape (one that is not is counted as
+                # not normalized, never left out)
+                self._note_linux_shapes(target, ("linux.text",), [], contract)
+                return []
             plain, with_module, undated, unsearchable = dataset_selection(
                 datasets, module_searchable=contract.supports("event.module", "eq"),
                 input_type_searchable=contract.supports("input.type", "eq"))
@@ -765,6 +773,10 @@ class Sweep:
                         self.stats.setdefault("linux_text_not_retrieved", {}).setdefault(target, {})[name] = reason
             else:
                 unsearchable = [*unsearchable, "linux.text"]
+            if contract is not None and contract.relay_syslog:
+                # relayed syslog lines, as the preflight counted them (they name no dataset to be listed under)
+                count = ((profile.get("linux_text") or {}).get("relay") or {}).get("records")
+                present.setdefault("linux.text", {})["syslog relay"] = count if count is not None else "not counted"
         for logical in datasets:
             for shape in LINUX_SHIPPER_DATASETS.get(logical, ()):
                 if shape.dataset is not None and shape.dataset in inventory:
@@ -1900,7 +1912,8 @@ class Sweep:
             # an NXLog record of a catalogued provider and event id under a channel naming none of its classes
             # could be any of them: counted against their families (normalize_hits names them)
             if reason.startswith(("dataset:", "suricata event_type", NXLOG_CHANNEL_SKIP,
-                                  "text line in no recognized format:", "text line too long:", "eCAR "))
+                                  "text line in no recognized format:", "text line too long:", "eCAR ",
+                                  ALERT_HEAD_UNTYPED))
         }
 
     @staticmethod
@@ -2477,6 +2490,17 @@ class Sweep:
             duplicate_events.extend(zeek_duplicates)
             if zeek_superseded:
                 skips[ZEEK_INTERIM_SUPERSEDED] = skips.get(ZEEK_INTERIM_SUPERSEDED, 0) + zeek_superseded
+        if any(event.normalizer == RELAY_ALERT_NORMALIZER for event in events):
+            # a relayed alert line's event id is the alert's own identity: the same line read from a second target
+            # (a site that indexes its sensors' lines twice), or read again, is the event an earlier partition made
+            stage = self._event_stage()
+            events, relay_duplicates = stage.unique_windows(events, producers=(RELAY_ALERT_NORMALIZER,))
+            duplicate_events.extend(relay_duplicates)
+            if stage.windows_refused:
+                reason = (f"relayed alert dedup state refused {stage.windows_refused} event id(s): "
+                          f"{stage.windows_refusal_reason}; those alerts were evaluated, but a copy of one in a "
+                          f"later partition or target is evaluated again, so counts over them may include duplicates")
+                zeek_state_reasons.append((reason, frozenset({"net_alert"})))
         if duplicate_events:
             skips["duplicate typed event across source partitions"] = len(duplicate_events)
             self.repo.merge_evidence_raw(self.hunt_id, duplicate_events, raw_sources)

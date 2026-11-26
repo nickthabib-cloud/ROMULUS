@@ -798,6 +798,38 @@ def check_mention_patterns(s: Settings) -> Check:
     return Check("mentions.patterns", "ok", detail, data)
 
 
+RELAY_PROGRAMS_SHOWN = 40
+
+
+def _counted(counts: dict) -> str:
+    """Names with their counts, largest first; past RELAY_PROGRAMS_SHOWN the rest are counted together."""
+    ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    shown = ", ".join(f"{name}={count}" for name, count in ordered[:RELAY_PROGRAMS_SHOWN])
+    rest = ordered[RELAY_PROGRAMS_SHOWN:]
+    return (shown + (f" (and {len(rest)} more: {sum(count for _name, count in rest)})" if rest else "")) or "none"
+
+
+def relay_inventory_text(relay: dict) -> tuple[str, bool]:
+    """One inventory line for a target's relayed syslog lines, and whether every sampled line was read: the record
+    count, every program with its count, and of a bounded sample which programs' lines became typed events and which
+    no reader types (those stay visible here and in a hunt's skip counts, by program)."""
+    records = relay.get("records")
+    sample = relay.get("sample") or {}
+    untyped = sample.get("not_normalized") or {}
+    text = (f"syslog relay: {records if records is not None else 'unknown'} records from "
+            f"{len(relay.get('hosts') or {})} source host(s)"
+            + (" (alert lines only: a sensor's alert feed)" if relay.get("alert_only") else "")
+            + f"; programs {_counted(relay.get('programs') or {})}"
+            + f"; sampled {sample.get('sampled', 0)}: typed {_counted(sample.get('typed') or {})}"
+            + f"; not normalized {_counted(untyped)}"
+            + (f"; {sample['errors']} not read (error)" if sample.get("errors") else "")
+            + (f"; {sample['other_documents']} of another shape" if sample.get("other_documents") else "")
+            + ("; " + "; ".join(relay["notes"]) if relay.get("notes") else ""))
+    read = bool(records is not None and relay.get("programs_complete") and sample.get("complete") and not untyped
+                and not sample.get("errors") and not sample.get("other_documents"))
+    return text[:4000], read
+
+
 def check_linux_text_sources(s: Settings, client: ElasticClient | None = None) -> list[Check]:
     """List native Windows shapes and potential text samples, separately from typed coverage."""
     client = client or ElasticClient(s, timeout=ES_TIMEOUT)
@@ -850,6 +882,11 @@ def check_linux_text_sources(s: Settings, client: ElasticClient | None = None) -
             complete = complete and sample["complete"] and not any(
                 sample["formats"].get(name) for name in ("unknown", "too_long", "no_text_payload")
             )
+        relay = detail.get("relay")
+        if relay:
+            text, read = relay_inventory_text(relay)
+            parts.append(text)
+            complete = complete and read
         out.append(Check(f"es.text_inventory[{target}]", "ok" if complete else "warn", "; ".join(parts), detail))
     return out
 
