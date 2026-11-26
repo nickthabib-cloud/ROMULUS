@@ -1,12 +1,22 @@
-"""How the web UI is exposed: the bind address, built-in TLS, the plain-HTTP rule, trusted proxies and the session
-cookie's Secure flag. Shared by `romulus web`, the web application and doctor, so all judge a configuration alike."""
+"""How the web UI is exposed: the bind address, built-in TLS (its files, the key's permissions and the protocol
+floor), the plain-HTTP rule, trusted proxies, the session cookie's Secure flag and the Strict-Transport-Security
+header. Shared by `romulus web`, the web application and doctor, so all judge a configuration alike."""
 from __future__ import annotations
 
 import ipaddress
+import os
+import ssl
+import stat
+from pathlib import Path
 
 from romulus.config import Settings
 
 PLAINTEXT_SWITCH = "ROMULUS_WEB_ALLOW_PLAINTEXT=1"
+# The oldest protocol version built-in TLS accepts. ROMULUS sets it on its own context, so it holds on a host whose
+# OpenSSL configuration would allow older versions.
+TLS_FLOOR = ssl.TLSVersion.TLSv1_2
+# One year, for this host only: the UI may share a domain with services that are not served over HTTPS.
+HSTS_VALUE = "max-age=31536000"
 
 
 def bind_address(s: Settings) -> tuple[str, int]:
@@ -50,7 +60,35 @@ def plaintext_state(s: Settings) -> str:
     return "allowed" if s.web_allow_plaintext else "refused"
 
 
-def refusal(s: Settings) -> str | None:
+def key_file_problem(mode: int) -> str | None:
+    """Why a TLS private key with this POSIX mode must not be used, or None. A key its group can read is accepted
+    (a site may share it with a group on purpose); a key every local user can read is not."""
+    return "is readable by every local user" if mode & 0o004 else None
+
+
+def tls_file_problems(s: Settings, posix: bool | None = None) -> list[str]:
+    """What is wrong with the built-in TLS files: a certificate or key that cannot be read, or (where POSIX modes
+    apply) a key every local user can read. Empty when TLS is off or the files are fit to serve with."""
+    if not s.web_tls_enabled:
+        return []
+    posix = os.name == "posix" if posix is None else posix
+    problems = []
+    for name, value in (("ROMULUS_WEB_TLS_CERT", s.web_tls_cert), ("ROMULUS_WEB_TLS_KEY", s.web_tls_key)):
+        path = Path(value)
+        try:
+            with path.open("rb") as handle:
+                handle.read(1)
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError as exc:
+            problems.append(f"{name} {path} cannot be read: {exc.strerror or exc}")
+            continue
+        why = key_file_problem(mode) if posix and name == "ROMULUS_WEB_TLS_KEY" else None
+        if why:
+            problems.append(f"{name} {path} {why} ({oct(mode)}): chmod 600 it")
+    return problems
+
+
+def refusal(s: Settings, posix: bool | None = None) -> str | None:
     """Why the server must not start with this configuration, or None."""
     if tls_half_configured(s):
         return "set both ROMULUS_WEB_TLS_CERT and ROMULUS_WEB_TLS_KEY for built-in TLS, or neither"
@@ -59,6 +97,8 @@ def refusal(s: Settings) -> str | None:
         state = plaintext_state(s)
     except ValueError as exc:
         return str(exc)
+    if state == "tls":
+        return "; ".join(tls_file_problems(s, posix)) or None
     if state == "refused":
         host = bind_address(s)[0] or "every interface"
         return (f"refusing to serve plain HTTP on {host}: session cookies and passwords would cross the network "
@@ -95,6 +135,45 @@ def uvicorn_options(s: Settings) -> dict:
     if proxies:
         options["forwarded_allow_ips"] = proxies
     return options
+
+
+def apply_tls_floor(context: ssl.SSLContext) -> ssl.SSLContext:
+    """Make the context refuse every protocol version below TLS_FLOOR. A stricter floor it already has (from the
+    host's OpenSSL configuration) is kept."""
+    context.minimum_version = max(context.minimum_version, TLS_FLOOR)
+    return context
+
+
+def server_config(app, s: Settings, **options):
+    """The loaded uvicorn configuration `romulus web` serves with: uvicorn_options, and under built-in TLS the
+    context uvicorn built from the two files with the protocol floor applied. Raises OSError (ssl.SSLError is one)
+    when the certificate or key cannot be loaded."""
+    import uvicorn
+    config = uvicorn.Config(app, **uvicorn_options(s), **options)
+    config.load()
+    if config.ssl is not None:
+        apply_tls_floor(config.ssl)
+    return config
+
+
+def run(config) -> bool:
+    """Serve until the process is told to stop. False when the server never started (the address is in use, for
+    example)."""
+    import uvicorn
+    server = uvicorn.Server(config)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    return bool(server.started)
+
+
+def strict_transport_security(s: Settings) -> str | None:
+    """The Strict-Transport-Security value to send, or None. Sent only when every browser reaches the UI over HTTPS:
+    under built-in TLS, or under ROMULUS_COOKIE_SECURE=1 (the operator's statement that a TLS proxy is in front). On
+    any other plain-HTTP setup it is not sent: a browser must never be told to insist on HTTPS for a host that does
+    not offer it."""
+    return HSTS_VALUE if s.web_tls_enabled or s.web_cookie_secure else None
 
 
 def cookie_secure(s: Settings, scheme: str) -> bool:

@@ -240,10 +240,13 @@ def check_site_networks(s: Settings, client: ElasticClient | None = None) -> Che
     except ValueError as error:
         return Check("site.internal_networks", "fail", str(error))
     notes = []
+    # the definition's one-line summary opens the detail once: in the "not set" note, or before the first finding
+    lead = f"{definition.summary()}; "
     if not definition.configured:
         notes.append(f"internal networks are not set (Site setup page or {INTERNAL_SETTING}): "
                      f"{definition.summary()}; rules that depend on traffic direction report that they searched only in part "
                      "coverage")
+        lead = ""
     client = client or ElasticClient(s, timeout=ES_TIMEOUT)
     coverage = None
     try:
@@ -255,7 +258,7 @@ def check_site_networks(s: Settings, client: ElasticClient | None = None) -> Che
         result = check_host_addresses(client, contracts, definition, None)
         result["coverage"] = coverage
     except (SourceError, ValueError) as e:
-        notes.append(f"{definition.summary()}; host addresses could not be checked: {e}")
+        notes.append(f"{lead}host addresses could not be checked: {e}")
         if coverage is None:
             coverage = {"status": "unknown", "warn": True, "outside": None, "outside_share": None,
                         "reasons": ["source inventory or mappings unavailable"],
@@ -264,11 +267,11 @@ def check_site_networks(s: Settings, client: ElasticClient | None = None) -> Che
         return Check("site.internal_networks", "warn", "; ".join(notes), data={"coverage": coverage})
     if not result["values_present"]:
         unchecked = "; ".join(f"{t}: {why}" for t, why in sorted(result["unchecked_targets"].items()))
-        notes.append(f"{definition.summary()}; no host.ip value in host telemetry ({result['window']}), so the "
+        notes.append(f"{lead}no host.ip value in host telemetry ({result['window']}), so the "
                      "definition could not be checked against the site's own hosts"
                      + (f" ({unchecked})" if unchecked else ""))
     elif not result["outside"]:
-        notes.append(f"{definition.summary()}; every host.ip value in host telemetry ({result['window']}) is inside")
+        notes.append(f"{lead}every host.ip value in host telemetry ({result['window']}) is inside")
     if result["warning"]:
         notes.append(result["warning"])
     if coverage["status"] != "not_applicable":
@@ -547,7 +550,11 @@ def check_home_modes(s: Settings, posix: bool | None = None,
     """Warn when the ROMULUS home, the database, report or log directory lets anyone but its owner in: they hold
     findings, evidence that may carry credentials, and the audit log; the stage directory (staged telemetry) is judged
     too. A directory inside a home that is private to its owner cannot be reached by others whatever its own mode, so
-    it is judged only when the home itself is open or the directory lives elsewhere (as ROMULUS_STAGE_DIR may)."""
+    it is judged only when the home itself is open or the directory lives elsewhere (as ROMULUS_STAGE_DIR may).
+
+    The database file is judged by its own mode as well, because a file's mode travels with it (a copy, a moved
+    home): readable by its group or by everyone, it is named with the fix. That alone is a warning only when the home
+    is open too; inside a private home it is reported in an OK result."""
     if not (os.name == "posix" if posix is None else posix):
         return Check("paths.home_mode", "ok", "permission modes are not checked on this platform")
     opened = []
@@ -566,16 +573,24 @@ def check_home_modes(s: Settings, posix: bool | None = None,
             opened.append(f"{path} (open to {who})")
         elif path == s.home:
             home_private = True
+    database = ""
+    try:
+        who = open_mode(mode_of(s.db_path))
+    except OSError:
+        who = None                     # no database yet, or its folder is unreadable (named above)
+    if who:
+        database = f"the database file {s.db_path} is readable by {who}: chmod 600 it"
     if opened:
         return Check("paths.home_mode", "warn", f"{'; '.join(opened)}: run chmod 700 on the ROMULUS home and the "
-                                                "stage directory, so only the service account can read them")
+                                                "stage directory, so only the service account can read them"
+                                                + (f"; {database}" if database else ""))
     return Check("paths.home_mode", "ok", "the home, database, report, log and stage directories are private to their "
-                                          "owner")
+                                          "owner" + (f"; {database} (only the private home keeps others from it)"
+                                                     if database else ""))
 
 
-def key_file_problem(mode: int) -> str | None:
-    """Why a TLS private key with this POSIX mode must not be used, or None."""
-    return "is readable by every local user" if mode & 0o004 else None
+# The key-mode rule is the web server's own (web_exposure), so doctor fails exactly what `romulus web` refuses.
+key_file_problem = web_exposure.key_file_problem
 
 
 def check_web_tls(s: Settings, posix: bool | None = None) -> Check:
@@ -591,25 +606,21 @@ def check_web_tls(s: Settings, posix: bool | None = None) -> Check:
     except ValueError as exc:
         return Check("web.tls", "fail", str(exc))
     if state == "tls":
-        problems = []
-        for name, value in (("ROMULUS_WEB_TLS_CERT", s.web_tls_cert), ("ROMULUS_WEB_TLS_KEY", s.web_tls_key)):
-            path = Path(value)
-            try:
-                with path.open("rb") as handle:
-                    handle.read(1)
-                mode = stat.S_IMODE(path.stat().st_mode)
-            except OSError as exc:
-                problems.append(f"{name} {path} cannot be read: {exc.strerror or exc}")
-                continue
-            why = key_file_problem(mode) if posix and name == "ROMULUS_WEB_TLS_KEY" else None
-            if why:
-                problems.append(f"{name} {path} {why} ({oct(mode)}): chmod 600 it")
+        problems = web_exposure.tls_file_problems(s, posix)
         if problems:
-            return Check("web.tls", "fail", "; ".join(problems))
-        return Check("web.tls", "ok", f"built-in TLS on {s.web_bind}")
+            return Check("web.tls", "fail", "; ".join(problems) + "; `romulus web` refuses to start")
+        return Check("web.tls", "ok", f"built-in TLS on {s.web_bind}, TLS 1.2 or later")
     if state == "loopback":
-        return Check("web.tls", "ok", f"plain HTTP on loopback only ({s.web_bind}); put a TLS reverse proxy in front "
-                                      "to reach it from other machines")
+        proxies = web_exposure.trusted_proxies(s)
+        missing = [name for name, value in (("ROMULUS_WEB_TRUSTED_PROXIES (the proxy's address)", proxies),
+                                            ("ROMULUS_COOKIE_SECURE=1", s.web_cookie_secure)) if not value]
+        detail = f"plain HTTP on loopback only ({s.web_bind})"
+        if not missing:
+            return Check("web.tls", "ok", f"{detail}, set up for a TLS reverse proxy in front: forwarded headers are "
+                                          f"trusted from {', '.join(proxies)} (ROMULUS_WEB_TRUSTED_PROXIES) and the "
+                                          "session cookie is marked Secure (ROMULUS_COOKIE_SECURE=1)")
+        return Check("web.tls", "ok", f"{detail}; to reach it from other machines, use built-in TLS or put a TLS "
+                                      f"reverse proxy in front and set {' and '.join(missing)}")
     if state == "allowed":
         return Check("web.tls", "warn", f"plain HTTP on {s.web_bind} under {web_exposure.PLAINTEXT_SWITCH} (lab "
                                         "exception): passwords and session cookies cross the network unencrypted. "

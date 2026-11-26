@@ -10,6 +10,8 @@ from pathlib import Path
 from romulus.config import load_settings, session_secret_problem, triage_model, with_agent_model
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
+# the web server could not start serving (its address is in use, for example): not a refusal of the configuration
+EXIT_NOT_STARTED = 3
 
 
 def _env_file(args) -> Path:
@@ -571,11 +573,17 @@ def cmd_web(args) -> int:
         print(f"WARNING: serving plain HTTP on {options['host'] or 'every interface'} under "
               f"{serve.PLAINTEXT_SWITCH} (isolated lab only). Set ROMULUS_WEB_TLS_CERT and ROMULUS_WEB_TLS_KEY for "
               "TLS.", file=sys.stderr)
-    import uvicorn
-
     from romulus.web.app import create_app
-    uvicorn.run(create_app(s, env), log_level="info", **options)
-    return EXIT_OK
+    app = create_app(s, env)
+    try:
+        # under built-in TLS this loads the certificate and key and sets the protocol floor
+        config = serve.server_config(app, s, log_level="info")
+    except OSError as exc:
+        if not s.web_tls_enabled:
+            raise
+        print(f"romulus web: the TLS certificate or key could not be loaded: {exc}", file=sys.stderr)
+        return EXIT_FAIL
+    return EXIT_OK if serve.run(config) else EXIT_NOT_STARTED
 
 
 def cmd_sigma(args) -> int:
@@ -618,7 +626,81 @@ def cmd_sigma(args) -> int:
         repo.engine.dispose()
 
 
+def _say(message: str) -> None:
+    """Progress of a long command: on stderr, so stdout stays the result (and valid JSON under --json)."""
+    print(message, file=sys.stderr, flush=True)
+
+
+def _db_backup(args) -> int:
+    """`db backup <dir>`: nothing in the home is written (no migration, no audit record)."""
+    from romulus.store import backup
+    env = _env_file(args)
+    s = load_settings(env)
+    try:
+        with backup.private_umask():
+            done = backup.create_backup(s.home, Path(args.directory), env_file=env, with_env=args.with_env, say=_say)
+    except backup.BackupRefused as exc:
+        print(f"romulus db backup: {exc}", file=sys.stderr)
+        return EXIT_FAIL
+    if args.json:
+        print(json.dumps(done, indent=2))
+        return EXIT_OK
+    print(f"backup written to {done['directory']}: {done['files']} file(s), {done['bytes'] / 1e6:,.0f} MB; the "
+          f"database copy passed quick_check; checksums are in {backup.SUMS_NAME}")
+    for note in done["notes"]:
+        print(f"NOTE: {note}")
+    if done["env_included"]:
+        print("WARNING: this backup holds secrets (a copy of the .env file).", file=sys.stderr)
+    return EXIT_OK
+
+
+def _db_restore(args) -> int:
+    """`db restore <dir> --home <home>`: the home is named on the command line, so no .env is needed (or read)."""
+    from romulus.store import backup
+    home = Path(args.home)
+    try:
+        with backup.private_umask():
+            done = backup.restore_backup(Path(args.directory), home, force=args.force, say=_say)
+    except backup.BackupRefused as exc:
+        print(f"romulus db restore: {exc}", file=sys.stderr)
+        return EXIT_FAIL
+    if args.json:
+        print(json.dumps(done, indent=2))
+        return EXIT_OK
+    print(f"restored {done['files']} file(s) into {done['home']}; the database passed integrity_check")
+    for note in done["notes"]:
+        print(f"NOTE: {note}")
+    unfinished = done["unfinished_hunts"]
+    if unfinished:
+        print(f"NOTE: {len(unfinished)} hunt(s) were not finished when the backup was taken: "
+              f"{', '.join(unfinished[:20])}{' ...' if len(unfinished) > 20 else ''}. Their working files (the stage "
+              "directory) are not in a backup: do not rely on resuming them, start a new hunt over the same window.")
+    elif unfinished is None:
+        print("NOTE: the restored store could not be asked for unfinished hunts; see `romulus hunt status`.")
+    if done["leased_hunts"]:
+        print(f"NOTE: {', '.join(done['leased_hunts'][:20])} still hold the worker lease they had at the backup; "
+              "commands that need the store idle (hunt resume, db compact) refuse until it has run out.")
+    env = home / ".env"
+    print("Next steps:")
+    if done["env_restored"]:
+        print(f"  1. {env} came from the backup: check ROMULUS_HOME={home} and the source addresses in it.")
+    elif done["env_present"]:
+        print(f"  1. {env} was already there and was not changed: check ROMULUS_HOME={home} in it.")
+    else:
+        print(f"  1. Put the .env file at {env} (chmod 600) with ROMULUS_HOME={home}. A new ROMULUS_SECRET_KEY "
+              "logs everyone out; accounts and passwords are in the database and are unchanged.")
+    print("  2. Put the TLS certificate and key back, if the web UI serves built-in TLS.")
+    print(f"  3. Run `romulus --env-file {env} doctor`.")
+    print("  4. Start the web UI.")
+    print("Hunt logs, the stage directory and everything recorded after the backup are not restored.")
+    return EXIT_OK
+
+
 def cmd_db(args) -> int:
+    if args.action == "backup":
+        return _db_backup(args)
+    if args.action == "restore":
+        return _db_restore(args)
     from romulus.hunt.run import open_repo
     from romulus.store.db import compact
     s = load_settings(_env_file(args))
@@ -805,7 +887,18 @@ def main(argv: list[str] | None = None) -> int:
     sigma_retire.add_argument('rule_id')
     sigma_retire.add_argument('--user', help='lead username (default: prompt)')
     dp = sub.add_parser("db", help="database maintenance")
-    dp.add_argument("action", choices=["compact"], help="compact: return space freed by deleted hunts to the disk")
+    dp.add_argument("action", choices=["compact", "backup", "restore"],
+                    help="compact: return space freed by deleted hunts to the disk. backup <dir>: copy the database "
+                         "(one consistent snapshot, taken while the web UI or a hunt runs), the reports and the "
+                         "site file into a new directory, with checksums. restore <dir> --home <home>: verify a "
+                         "backup and put it into a home")
+    dp.add_argument("directory", nargs="?", help="backup: a new or empty directory to write; restore: the backup")
+    dp.add_argument("--home", help="restore: the ROMULUS home to restore into (it may be new)")
+    dp.add_argument("--force", action="store_true",
+                    help="restore: replace the database the home already has (never while a hunt or the web UI of "
+                         "that home is running)")
+    dp.add_argument("--with-env", action="store_true",
+                    help="backup: also copy the .env file (mode 600). The backup then holds every secret")
     args = p.parse_args(argv)
     if args.cmd == "hunt" and args.action == "start" and not (args.start and args.end):
         p.error("hunt start needs --start and --end")
@@ -818,6 +911,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "hunt" and args.action == "extend" and args.effort and any(
             getattr(args, name) is not None for name in ("calls", "tokens", "minutes", "source_queries", "cost_usd")):
         p.error("hunt extend takes amounts or --effort, not both")
+    if args.cmd == "db":
+        if args.action == "compact" and (args.directory or args.home or args.force or args.with_env):
+            p.error("db compact takes no directory or options")
+        if args.action in ("backup", "restore") and not args.directory:
+            p.error(f"db {args.action} needs a directory")
+        if args.action == "backup" and (args.home or args.force):
+            p.error("db backup takes --with-env only (the home is the one the .env names)")
+        if args.action == "restore" and not args.home:
+            p.error("db restore needs --home <romulus-home>")
+        if args.action == "restore" and args.with_env:
+            p.error("db restore takes --home and --force only")
     handlers = {"doctor": cmd_doctor, "hunt": cmd_hunt, "agent": cmd_agent, "triage": cmd_triage,
                 "findings": cmd_findings, "report": cmd_report,
                 "user": cmd_user, "web": cmd_web, "db": cmd_db,

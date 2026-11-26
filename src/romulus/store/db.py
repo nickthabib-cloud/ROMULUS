@@ -193,6 +193,10 @@ def make_engine(db_path: Path | str) -> Engine:
     url = "sqlite://" if str(db_path) == ":memory:" else f"sqlite:///{db_path}"
     if str(db_path) != ":memory:":
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        if not Path(db_path).exists():
+            # SQLite would create the file readable by everyone the umask allows. An empty file is a valid new
+            # database, and the side files (-wal, -shm) take the main file's mode.
+            os.close(os.open(db_path, os.O_WRONLY | os.O_CREAT, 0o600))
     engine = create_engine(url, future=True, connect_args={"check_same_thread": False, "timeout": 30})
 
     @event.listens_for(engine, "connect")
@@ -349,12 +353,13 @@ def integrity_check(engine: Engine, seconds: float | None = None) -> str:
     return "ok" if lines == ["ok"] else "; ".join(lines) or "no result"
 
 
-def make_read_only_engine(db_path: Path | str, *, busy_timeout_ms: int = 5_000) -> Engine:
+def make_read_only_engine(db_path: Path | str, *, busy_timeout_ms: int = 5_000, immutable: bool = False) -> Engine:
     """An engine for diagnostics that never writes: each connection opens the file read-only (`mode=ro`), sets no
     journal mode, runs no migration, and waits at most `busy_timeout_ms` for another process's lock. Opening a
-    missing file raises (nothing is created)."""
+    missing file raises (nothing is created). `immutable` is for a file no process has open (a backup copy): no lock
+    is taken and no side file (-wal, -shm) is created beside it."""
     path = Path(db_path).resolve()
-    uri = path.as_uri() + "?mode=ro"
+    uri = path.as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
 
     def connect():
         connection = sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms / 1000, check_same_thread=False)
