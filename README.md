@@ -63,7 +63,7 @@ Nothing that might be attacker activity is dropped: noise is handled by grouping
 
 ## Quick start
 
-For a step-by-step setup (install, `.env`, web exposure, doctor, accounts, a first hunt and troubleshooting), see the [operator quick-start](docs/OPERATOR_GUIDE.md).
+For a step-by-step setup (install, `.env`, web exposure, doctor, accounts, a first hunt, troubleshooting, and backup and restore), see the [operator quick-start](docs/OPERATOR_GUIDE.md).
 
 The code, its venv and the `.env` all live under the ROMULUS home (`$ROMULUS_HOME/app`, `$ROMULUS_HOME/venv`, `$ROMULUS_HOME/.env`), the layout `scripts/deploy.ps1` creates and `scripts/web-restart.sh` expects:
 
@@ -95,9 +95,11 @@ bash "$ROMULUS_HOME/app/scripts/web-restart.sh"     # runs `romulus web` in the 
 On the default loopback bind the UI is plain HTTP and reachable only from the same machine. To serve it to other machines, give it a certificate and key; `romulus web` refuses plain HTTP on any other address. A self-signed pair for a small team:
 
 ```bash
-openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj "/CN=romulus" -keyout "$ROMULUS_HOME/key.pem" -out "$ROMULUS_HOME/cert.pem" && chmod 600 "$ROMULUS_HOME/key.pem"
+openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj "/CN=romulus" -addext "subjectAltName=DNS:<romulus-host>,IP:<address>" -keyout "$ROMULUS_HOME/key.pem" -out "$ROMULUS_HOME/cert.pem" && chmod 600 "$ROMULUS_HOME/key.pem"
 # .env: ROMULUS_WEB_BIND=0.0.0.0:8443  ROMULUS_WEB_TLS_CERT=$ROMULUS_HOME/cert.pem  ROMULUS_WEB_TLS_KEY=$ROMULUS_HOME/key.pem
 ```
+
+List every name and address people will type for the UI in `subjectAltName`: browsers match a certificate against that list and ignore the CN, so one without it is never trusted. `romulus web` refuses to start with a key that every local user can read, accepts TLS 1.2 and 1.3 only, and sends `Strict-Transport-Security` under built-in TLS and under `ROMULUS_COOKIE_SECURE=1`.
 
 Behind a TLS reverse proxy instead, keep the loopback bind, list the proxy's IP address in `ROMULUS_WEB_TRUSTED_PROXIES` (single addresses, comma-separated; `127.0.0.1` for a proxy on the same host) so the client address it forwards is used for the login throttle and the audit log, and set `ROMULUS_COOKIE_SECURE=1`. `ROMULUS_WEB_ALLOW_PLAINTEXT=1` accepts plain HTTP on the network for an isolated lab; `doctor` warns about it.
 
@@ -123,6 +125,8 @@ Behind a TLS reverse proxy instead, keep the loopback bind, list the proxy's IP 
 | `user disable\|enable\|passwd\|logout <name>` / `user role <name> --role lead\|analyst` | Disable or re-enable an account, change its password or role, or end its web sessions. Each change ends the account's open sessions |
 | `web` | Serve the browser UI |
 | `db compact` | Return the space freed by deleted hunts to the disk |
+| `db backup <dir> [--with-env]` | Copy the database (one consistent snapshot, taken while the web UI and hunts run), the reports and the site file into a new directory, with checksums. `.env` is copied only with `--with-env` |
+| `db restore <dir> --home <home> [--force]` | Verify a backup and put it into a home; `--force` replaces the database the home already has. See [Backup and restore](docs/OPERATOR_GUIDE.md#9-backup-and-restore) |
 
 Add `--json` before the command (`romulus --json findings <id>`) for machine-readable output; `--env-file` goes there too.
 
