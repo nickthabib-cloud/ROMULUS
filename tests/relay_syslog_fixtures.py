@@ -45,7 +45,7 @@ def relay_doc(program: str, body: str, *, when: datetime = T0, native_id: str = 
               "timestamp8601": long_stamp, "logsource": logsource, "program": program, "message": body + newline,
               "facility": facility, "facility_label": FACILITY_LABELS.get(facility, f"local{facility - 16}"),
               "severity": severity, "severity_label": SEVERITY_LABELS[severity],
-              "priority": facility * 8 + severity, "type": "syslog_raw"}
+              "priority": facility * 8 + severity, "type": "relayed-syslog"}
     if address is not None:
         source["host"] = address
     if pid is not None:
@@ -132,8 +132,8 @@ MENTION_LINES = {
     "cron_job_line": ("CRON", "(user1) INFO (No MTA installed, discarding output)"),
     "systemd_description": ("systemd", "Started Session 123 of user user1."),
     "kernel_audit_notice": ("kernel", "[12345.123456] audit: audit_backlog=123 > audit_backlog_limit=123"),
-    "alert_text_from_a_shell": ("bash", "[1:2000001:3] TEST quoted alert [Classification: x] [Priority: 1] {TCP} "
-                                        "203.0.113.9:1 -> 192.0.2.20:2"),
+    "alert_text_from_a_shell": ("bash", ("[1:2000001:3] TEST quoted alert [Classification: x] [Priority: 1] {TCP} "
+                                         "203.0.113.9:1 -> 192.0.2.20:2")),
 }
 
 

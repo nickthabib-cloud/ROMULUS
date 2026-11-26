@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from romulus.evidence import normalize
-from romulus.evidence.linux_text_types import NEW_WRITER_CAVEAT, SYSLOG_WRITER_CAVEAT
+from romulus.evidence.linux_text_types import SYSLOG_WRITER_CAVEAT
 from romulus.evidence.normalize import SYSLOG_TIME_CAVEAT, normalize_hits, raw_digest
 from romulus.evidence.syslog_relay import (
     MAX_BODY_CHARS,
@@ -398,6 +398,7 @@ def test_the_mention_scan_reads_an_unread_relayed_body_once_under_its_host():
     original = copy.deepcopy(hit)
     unread: list = []
     events, skips = _one(hit, unread=unread)
+    assert sum(skips.values()) == 1
     assert not events and len(unread) == 1 and unread[0][0] == original          # the kept record is the original
     selection = select_texts(unread[0][0]["_source"])
     assert selection.texts == [("message", 'File "/path/x.py", line 123, in function1\tmade-up-marker')]
@@ -482,8 +483,8 @@ def test_surrogates_in_a_relayed_record_are_replaced_and_named_never_a_crash():
     hit = rf.relay_doc("sshd", "Accepted password for user\udc00 from 203.0.113.9 port 1 ssh2", native_id="g2")
     malformed = {}
     events, skips, errors = normalize_hits([hit], malformed_text=malformed)
-    assert not errors and malformed == {f"{rf.SYSLOG_INDEX}/g2": ["message"]}
-    assert [event.get("user.name") for event in events] == ["user�"]
+    assert not errors and not skips and malformed == {f"{rf.SYSLOG_INDEX}/g2": ["message"]}
+    assert [event.get("user.name") for event in events] == ["user\ufffd"]
 
 
 def test_relay_line_reads_only_the_documents_own_fields():
