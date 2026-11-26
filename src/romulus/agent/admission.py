@@ -9,6 +9,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from romulus.agent.absence import WHY as ABSENCE_WHY
+from romulus.agent.absence import neutralise
 from romulus.agent.aliases import AliasBook, AliasError
 from romulus.agent.claims import supports_claim_kind
 from romulus.agent.refusals import reason
@@ -130,7 +132,8 @@ class FinishSessionArgs(_Args):
 
 # The free-text fields a model's over-length text is kept in, cut to fit and marked, after it was told the limit and
 # its length once and wrote one over it again: narrative a session would otherwise lose. Claims, rationales and rule
-# descriptions are never cut: a shortened claim could say something the model did not.
+# descriptions are never cut: a shortened claim could say something the model did not. (A whole sentence stating an
+# absence is replaced wherever it is written: see `checked_text`.)
 CUTTABLE_TEXT = {"finish_session": ("summary", FinishSessionArgs), "update_hypothesis": ("note", UpdateHypothesisArgs),
                  "add_note": ("text", AddNoteArgs)}
 
@@ -165,6 +168,42 @@ def truncated_text(text: str, limit: int, field: str) -> str:
 def truncated_summary(text: str) -> str:
     """An over-length session summary cut to fit SUMMARY_MAX_CHARS with SUMMARY_TRUNCATED at its end."""
     return truncated_text(text, SUMMARY_MAX_CHARS, "summary")
+
+
+ABSENCE_REMOVED = "removed"
+ABSENCE_LABELLED = "kept whole and labelled as unconfirmed"
+
+
+def checked_text(args: BaseModel, field: str, changes: list[dict], *, floor: int = 1) -> str:
+    """A free-text argument as it is stored: stripped, and with every sentence stating that something was absent
+    from the telemetry replaced by a fixed marker (romulus.agent.absence). The action itself is never refused for
+    it. Each field changed is added to `changes`, which the tool result returns to the model. When fewer than
+    `floor` characters of the model's own text would be left, the text is kept whole behind a label instead."""
+    checked = neutralise(getattr(args, field).strip(), limit=text_limit(type(args), field), floor=floor)
+    if checked.changed:
+        changes.append({"field": field, "sentences": list(checked.removed),
+                        "action": ABSENCE_LABELLED if checked.labelled else ABSENCE_REMOVED,
+                        "stored_text": checked.text})
+    return checked.text
+
+
+def _with_changes(data: dict, changes: list[dict]) -> dict:
+    """Tool result data that also tells the model which of its sentences were not stored as written, and why."""
+    return {**data, "text_changes": {"changed": changes, "why": ABSENCE_WHY}} if changes else data
+
+
+def absence_notes(changes: list[dict]) -> list[str]:
+    """What a finding's notes say about its edited wording, so the analyst sees the AI's text was changed."""
+    notes = []
+    for change in changes:
+        count = len(change["sentences"])
+        if change["action"] == ABSENCE_LABELLED:
+            notes.append(f"AI wording labelled: the {change['field']} states only an absence, which ROMULUS did "
+                         "not confirm")
+        else:
+            notes.append(f"AI wording edited: {count} absence statement{'s' if count != 1 else ''} removed from the "
+                         f"{change['field']}; zero hits or unread records do not confirm an absence")
+    return notes
 
 
 def _id(prefix: str) -> str:
@@ -466,7 +505,8 @@ class AgentAdmission:
                 raise Refusal("techniques need at least one typed supporting citation (a finding F, evidence E or "
                               "link L); open the hypothesis without techniques, or cite typed evidence",
                               "techniques", "needs_typed_citation")
-            statement = args.statement.strip()
+            text_changes: list[dict] = []
+            statement = checked_text(args, "statement", text_changes, floor=10)
             support_key = {(kind, target) for kind, target in supporting}
             for existing in self.repo.agent_hypotheses(self.hunt_id):
                 if existing["statement"].strip().casefold() != statement.casefold():
@@ -477,7 +517,8 @@ class AgentAdmission:
                 mapped_support = {(_CITE_KINDS[kind], target) for kind, target in support_key}
                 if mapped_support <= existing_support:
                     alias = self.aliases.alias_for("H", existing["id"])
-                    return _ok({"hypothesis": alias, "status": existing["status"], "duplicate": True})
+                    return _ok(_with_changes({"hypothesis": alias, "status": existing["status"],
+                                              "duplicate": True}, text_changes))
             now = utcnow()
             hypothesis_id = _id("hyp")
             row = {
@@ -501,7 +542,7 @@ class AgentAdmission:
                                               max_count=self.settings.agent_max_hypotheses,
                                               owner_token=self.owner_token)
             alias = self.aliases.alias_for("H", hypothesis_id)
-            return _ok({"hypothesis": alias, "status": "open"})
+            return _ok(_with_changes({"hypothesis": alias, "status": "open"}, text_changes))
         except (ValueError, AliasError) as exc:
             if "hypothesis limit reached" in str(exc):
                 self.limits_hit.add("cap:hypotheses")
@@ -556,8 +597,9 @@ class AgentAdmission:
                                   "records (Q...) show only that records with this text exist, so they cannot "
                                   f"decide a hypothesis on their own; cite a finding (F...), evidence (E...), an "
                                   "expansion link (L...) or an agent link (A...)", "status", code)
+            text_changes: list[dict] = []
             changes = {"updated_at": utcnow()}
-            payload = {"note": args.note.strip()}
+            payload = {"note": checked_text(args, "note", text_changes)}
             if args.status is not None:
                 changes["status"] = status
                 payload["status"] = status
@@ -588,8 +630,9 @@ class AgentAdmission:
                      "session_id": self.session_id, "kind": kind, "payload": payload, "created_at": utcnow()}
             self.repo.update_agent_hypothesis(hypothesis_id, self.hunt_id, changes, event, new_cites,
                                               owner_token=self.owner_token)
-            return _ok({"hypothesis": args.hypothesis, "status": status, "added_support": len(support),
-                        "added_contradiction": len(contradiction)})
+            return _ok(_with_changes({"hypothesis": args.hypothesis, "status": status,
+                                      "added_support": len(support),
+                                      "added_contradiction": len(contradiction)}, text_changes))
         except (ValueError, AliasError) as exc:
             return _refused(str(exc), why=_reason_of(exc))
 
@@ -620,6 +663,11 @@ class AgentAdmission:
                               "evidence (E...) that shows the behavior", "techniques[]", "unsupported_by_cites")
             techniques = self._check_techniques(args.techniques)
             hypothesis_id = self._hypothesis_id(args.hypothesis)
+            # The wording is checked before anything is stored, so a proposal recorded as a note on an existing
+            # finding is checked too. It changes sentences only: the lane, cites and techniques are untouched.
+            text_changes: list[dict] = []
+            claim = checked_text(args, "claim", text_changes, floor=10)
+            rationale = checked_text(args, "rationale", text_changes)
             claim_type = {"mention": "mention", "network": "network_observation"}.get(
                 args.claim_kind, "observed_action")
             citations = set(evidence_ids)
@@ -641,6 +689,7 @@ class AgentAdmission:
                 validation_notes.append("mention claims are capped at lead")
             if raw_ids:
                 validation_notes.append(RAW_ALSO_NOTE if events else RAW_ONLY_NOTE)
+            validation_notes.extend(absence_notes(text_changes))
             ranks = {"urgent": 3, "high": 2, "lead": 1}
             eligible_lanes = [value for value, rank in ranks.items() if rank >= ranks[lane]]
             duplicate = None
@@ -654,36 +703,36 @@ class AgentAdmission:
                 del batch  # Release this batch before the generator fetches another one.
             if duplicate is not None:
                 target_alias = self.aliases.alias_for("F", duplicate["id"])
-                text = f"Agent proposal: {args.claim.strip()}"
-                if args.rationale:
-                    text += f" Rationale: {args.rationale.strip()}"
+                text = f"Agent proposal: {claim}"
+                if rationale:
+                    text += f" Rationale: {rationale}"
                 note_cites = ([{"kind": "E", "id": item} for item in evidence_ids]
                               + [{"kind": "Q", "id": item} for item in raw_ids])
                 suspicious = (any(injection_flags({"event": row["event"]}) for row in rows)
                               or any(row["suspicious_content"] for row in raws))
                 note_id = self._save_note("finding", duplicate["id"], text[:1000], note_cites, suspicious)
-                return _ok({"duplicate": target_alias, "note_id": note_id,
-                            "message": "proposal recorded as a note on the existing finding"})
+                return _ok(_with_changes({"duplicate": target_alias, "note_id": note_id,
+                                          "message": "proposal recorded as a note on the existing finding"},
+                                         text_changes))
             # entities and times come from typed fields only; a raw record never adds an entity, and its source time
             # dates only a finding that cites no typed event
             entity_values = sorted({entity for event in events for entity in event.entities()})
             timestamps = ([_aware(event.ts) for event in events] if events
                           else [_aware(row["ts"]) for row in raws if row["ts"] is not None])
-            identity = {"hunt_id": self.hunt_id, "evidence": sorted(citations), "claim": args.claim.strip(),
+            identity = {"hunt_id": self.hunt_id, "evidence": sorted(citations), "claim": claim,
                         "kind": args.claim_kind}
             group = {"evidence": sorted(citations), "kind": args.claim_kind}
             if raw_ids:
                 # only a proposal citing raw records names them, so every other finding keeps its id
                 identity["raw_records"] = group["raw_records"] = sorted(raw_ids)
             candidate_id = "agent-" + digest(identity)[:20]
-            rationale = args.rationale.strip()
             gates = {"_attack": techniques, "_agent_claim_kind": args.claim_kind, "_agent_rationale": rationale,
                      "_notes": validation_notes}
             if raw_ids:
                 gates[RAW_GATE] = raw_ids
             candidate = {
                 "id": candidate_id, "hunt_id": self.hunt_id, "rule_id": "agent.finding", "rule_version": "1",
-                "claim": args.claim.strip(), "claim_type": claim_type, "event_ids": evidence_ids,
+                "claim": claim, "claim_type": claim_type, "event_ids": evidence_ids,
                 "context_event_ids": [], "predicate_fields": [], "entities": [list(item) for item in entity_values],
                 "ts": min(timestamps) if timestamps else None, "severity": "high" if lane == "high" else "medium",
                 "confidence": "low", "lane": lane, "priority": 1.0 if lane == "high" else 0.25,
@@ -697,8 +746,9 @@ class AgentAdmission:
             self.repo.save_candidate(candidate, max_agent_findings=self.settings.agent_max_findings,
                                      owner_token=self.owner_token)
             finding_alias = self.aliases.alias_for("F", candidate_id)
-            return _ok({"finding": finding_alias, "lane": lane, "claim_type": claim_type,
-                        "validation_notes": validation_notes, "rationale": rationale})
+            return _ok(_with_changes({"finding": finding_alias, "lane": lane, "claim_type": claim_type,
+                                      "validation_notes": validation_notes, "rationale": rationale},
+                                     text_changes))
         except (ValueError, AliasError) as exc:
             if "agent finding limit reached" in str(exc):
                 self.limits_hit.add("cap:findings")
@@ -713,6 +763,8 @@ class AgentAdmission:
             source_kind, source_id = self._resolve_many([args.from_], {"F", "N"}, "from")[0]
             target_kind, target_id = self._resolve_many([args.to], {"F", "N"}, "to")[0]
             cites = self._resolve_many(args.cites, {"E", "F", "L", "Q"}, "cites[]")
+            text_changes: list[dict] = []
+            rationale = checked_text(args, "rationale", text_changes)
             hypothesis_id = self.hypothesis_id
             link_id = _id("alink")
             self.repo.save_agent_output("agent_link", {
@@ -721,10 +773,11 @@ class AgentAdmission:
                 "from_id": source_id, "to_kind": "finding" if target_kind == "F" else "entity",
                 "to_id": target_id, "relation": args.relation,
                 "cites": [{"kind": kind, "id": target} for kind, target in cites],
-                "rationale": args.rationale.strip(), "created_at": utcnow(),
+                "rationale": rationale, "created_at": utcnow(),
             }, max_count=self.settings.agent_max_links, owner_token=self.owner_token)
             alias = self.aliases.alias_for("A", link_id)
-            return _ok({"link": alias, "relation": args.relation, "incident_role": "hypothesis"})
+            return _ok(_with_changes({"link": alias, "relation": args.relation, "incident_role": "hypothesis"},
+                                     text_changes))
         except (ValueError, AliasError) as exc:
             if "agent link limit reached" in str(exc):
                 self.limits_hit.add("cap:links")
@@ -746,10 +799,11 @@ class AgentAdmission:
             evidence_rows = self.repo.citation_events(self.hunt_id, evidence_ids) if evidence_ids else []
             suspicious = (any(injection_flags({"event": row["event"]}) for row in evidence_rows)
                           or (bool(raw_ids) and self._raw_suspicious(list(dict.fromkeys(raw_ids)))))
+            text_changes: list[dict] = []
             note_id = self._save_note({"F": "finding", "I": "incident", "N": "entity", "H": "hypothesis",
-                                       "A": "agent_link"}[target_kind], target_id, args.text.strip(),
-                                      citations, suspicious)
-            return _ok({"note_id": note_id, "suspicious_content": suspicious})
+                                       "A": "agent_link"}[target_kind], target_id,
+                                      checked_text(args, "text", text_changes), citations, suspicious)
+            return _ok(_with_changes({"note_id": note_id, "suspicious_content": suspicious}, text_changes))
         except (ValueError, AliasError) as exc:
             return _refused(str(exc), code="cap" if "limit reached" in str(exc) else "validation",
                             why=_reason_of(exc))
@@ -773,4 +827,6 @@ class AgentAdmission:
 
     @staticmethod
     def finish_session(args: FinishSessionArgs) -> dict:
-        return _ok({"finished": True, "summary": args.summary.strip()})
+        text_changes: list[dict] = []
+        summary = checked_text(args, "summary", text_changes)
+        return _ok(_with_changes({"finished": True, "summary": summary}, text_changes))
