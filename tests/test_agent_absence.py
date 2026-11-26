@@ -362,6 +362,26 @@ def test_notes_hypotheses_links_and_summaries_are_kept_without_their_absence_sta
     assert "text_changes" not in plain["data"]
 
 
+def test_a_triage_rationale_keeps_its_verdict_without_its_absence_statement():
+    from romulus.agent.triage import validate
+
+    answer = {"groups": [
+        {"group_id": "g1", "assessment": "likely_benign", "incident_label": "",
+         "rationale": f"Routine package setup by the installer. {SEEN}", "cites": ["f1"]},
+        {"group_id": "g2", "assessment": "possible_attack", "incident_label": "web-shell",
+         "rationale": "No outbound connection was seen.", "cites": []},
+        {"group_id": "g3", "assessment": "likely_attack", "incident_label": "",
+         "rationale": "The web account ran a shell, not a scheduled job.", "cites": ["f3"]}]}
+    verdicts, drops = validate(answer, {"g1": ["f1"], "g2": ["f2"], "g3": ["f3"]})
+    # no verdict is dropped or counted as dropped for its wording
+    assert not drops and {key: value["assessment"] for key, value in verdicts.items()} == {
+        "g1": "likely_benign", "g2": "possible_attack", "g3": "likely_attack"}
+    assert verdicts["g1"]["rationale"] == f"Routine package setup by the installer. {MARKER}"
+    assert verdicts["g2"]["rationale"] == f"{LABEL} No outbound connection was seen."
+    assert verdicts["g3"]["rationale"] == "The web account ran a shell, not a scheduled job."
+    assert (verdicts["g1"]["cites"], verdicts["g2"]["incident_label"]) == (["f1"], "web-shell")
+
+
 def test_every_checked_field_has_a_length_limit_the_check_can_respect():
     for model, field in ((ProposeFindingArgs, "claim"), (ProposeFindingArgs, "rationale"),
                          (OpenHypothesisArgs, "statement"), (UpdateHypothesisArgs, "note"), (AddNoteArgs, "text"),
