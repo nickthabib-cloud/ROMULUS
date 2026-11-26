@@ -9,6 +9,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from romulus.agent.absence import LABEL as ABSENCE_LABEL
+from romulus.agent.absence import MARKER as ABSENCE_MARKER
 from romulus.agent.absence import WHY as ABSENCE_WHY
 from romulus.agent.absence import neutralise
 from romulus.agent.aliases import AliasBook, AliasError
@@ -132,8 +134,8 @@ class FinishSessionArgs(_Args):
 
 # The free-text fields a model's over-length text is kept in, cut to fit and marked, after it was told the limit and
 # its length once and wrote one over it again: narrative a session would otherwise lose. Claims, rationales and rule
-# descriptions are never cut: a shortened claim could say something the model did not. (A whole sentence stating an
-# absence is replaced wherever it is written: see `checked_text`.)
+# descriptions are never cut: a shortened claim could say something the model did not. (A sentence that is only an
+# absence statement is replaced wherever it is written, and never part of a sentence: see `checked_text`.)
 CUTTABLE_TEXT = {"finish_session": ("summary", FinishSessionArgs), "update_hypothesis": ("note", UpdateHypothesisArgs),
                  "add_note": ("text", AddNoteArgs)}
 
@@ -171,17 +173,19 @@ def truncated_summary(text: str) -> str:
 
 
 ABSENCE_REMOVED = "removed"
-ABSENCE_LABELLED = "kept whole and labelled as unconfirmed"
+ABSENCE_LABELLED = "kept as written and labelled"
 
 
-def checked_text(args: BaseModel, field: str, changes: list[dict], *, floor: int = 1) -> str:
-    """A free-text argument as it is stored: stripped, and with every sentence stating that something was absent
-    from the telemetry replaced by a fixed marker (romulus.agent.absence). The action itself is never refused for
-    it. Each field changed is added to `changes`, which the tool result returns to the model. When fewer than
-    `floor` characters of the model's own text would be left, the text is kept whole behind a label instead."""
-    checked = neutralise(getattr(args, field).strip(), limit=text_limit(type(args), field), floor=floor)
+def checked_text(args: BaseModel, field: str, changes: list[dict]) -> str:
+    """A free-text argument as it is stored and shown: stripped, and checked for statements that something was
+    absent from the telemetry (romulus.agent.absence). A sentence that is only such a statement is replaced by a
+    fixed marker; when one is part of a longer sentence, or too little would be left, the whole text is kept
+    behind a fixed label instead. The action itself is never refused for it, and the text as the model wrote it
+    stays what identities and duplicate checks are derived from. Each field changed is added to `changes`, which
+    the tool result returns to the model."""
+    checked = neutralise(getattr(args, field).strip(), limit=text_limit(type(args), field))
     if checked.changed:
-        changes.append({"field": field, "sentences": list(checked.removed),
+        changes.append({"field": field, "sentences": list(checked.sentences),
                         "action": ABSENCE_LABELLED if checked.labelled else ABSENCE_REMOVED,
                         "stored_text": checked.text})
     return checked.text
@@ -193,16 +197,18 @@ def _with_changes(data: dict, changes: list[dict]) -> dict:
 
 
 def absence_notes(changes: list[dict]) -> list[str]:
-    """What a finding's notes say about its edited wording, so the analyst sees the AI's text was changed."""
+    """What a finding's notes say about its checked wording, so the analyst sees what was done to the AI's text:
+    sentences removed, or the text kept as written behind the label."""
     notes = []
     for change in changes:
         count = len(change["sentences"])
+        statements = f"{count} absence statement{'s' if count != 1 else ''}"
         if change["action"] == ABSENCE_LABELLED:
-            notes.append(f"AI wording labelled: the {change['field']} states only an absence, which ROMULUS did "
-                         "not confirm")
+            notes.append(f"AI wording labelled: the {change['field']} contains {statements} the AI did not "
+                         "support; kept as written and labelled")
         else:
-            notes.append(f"AI wording edited: {count} absence statement{'s' if count != 1 else ''} removed from the "
-                         f"{change['field']}; zero hits or unread records do not confirm an absence")
+            notes.append(f"AI wording edited: {statements} removed from the {change['field']}; zero hits or "
+                         "unread records do not confirm an absence")
     return notes
 
 
@@ -506,10 +512,18 @@ class AgentAdmission:
                               "link L); open the hypothesis without techniques, or cite typed evidence",
                               "techniques", "needs_typed_citation")
             text_changes: list[dict] = []
-            statement = checked_text(args, "statement", text_changes, floor=10)
+            written = args.statement.strip()
+            statement = checked_text(args, "statement", text_changes)
+            # A hypothesis is the same one when the model wrote the same statement (as before the wording check
+            # existed), or sends a stored statement back; two statements that only read the same once checked
+            # stay two.
+            written_digest = digest(written.casefold()) if statement != written else None
             support_key = {(kind, target) for kind, target in supporting}
             for existing in self.repo.agent_hypotheses(self.hunt_id):
-                if existing["statement"].strip().casefold() != statement.casefold():
+                stored = existing["statement"].strip().casefold()
+                if stored != written.casefold() and not (
+                        written_digest and stored == statement.casefold()
+                        and self._statement_digest(existing["id"]) == written_digest):
                     continue
                 existing_support = {(row["target_kind"], row["target_id"])
                                     for row in self.repo.agent_hypothesis_cites(hypothesis_id=existing["id"])
@@ -534,7 +548,9 @@ class AgentAdmission:
                      "payload": {"by": "agent", "statement": row["statement"], "techniques": techniques,
                                  "entity_ids": row["entity_ids"], "questions": row["questions"],
                                  "supporting": [{"kind": _CITE_KINDS[kind], "id": value}
-                                                for kind, value in supporting]},
+                                                for kind, value in supporting],
+                                 # what the model wrote, when the stored statement differs from it
+                                 **({"statement_digest": written_digest} if written_digest else {})},
                      "created_at": now}
             cites = [{"hunt_id": self.hunt_id, "hypothesis_id": hypothesis_id, "role": "support",
                       "target_kind": _CITE_KINDS[kind], "target_id": value} for kind, value in supporting]
@@ -547,6 +563,13 @@ class AgentAdmission:
             if "hypothesis limit reached" in str(exc):
                 self.limits_hit.add("cap:hypotheses")
             return _refused(str(exc), why=_reason_of(exc))
+
+    def _statement_digest(self, hypothesis_id: str) -> str | None:
+        """The digest of the statement a hypothesis was opened with, kept when the wording check changed it."""
+        for event in self.repo.agent_hypothesis_events(hypothesis_id):
+            if event["kind"] == "opened":
+                return (event.get("payload") or {}).get("statement_digest")
+        return None
 
     def create_controller_hypothesis(self, statement: str, *, finding_id: str, alias: str) -> str:
         now = utcnow()
@@ -664,9 +687,12 @@ class AgentAdmission:
             techniques = self._check_techniques(args.techniques)
             hypothesis_id = self._hypothesis_id(args.hypothesis)
             # The wording is checked before anything is stored, so a proposal recorded as a note on an existing
-            # finding is checked too. It changes sentences only: the lane, cites and techniques are untouched.
+            # finding is checked too. The checked text is what is stored and shown; the claim as written stays
+            # what the finding's identity is derived from, so the check changes no finding's id, and the lane,
+            # cites and techniques are untouched.
             text_changes: list[dict] = []
-            claim = checked_text(args, "claim", text_changes, floor=10)
+            written = args.claim.strip()
+            claim = checked_text(args, "claim", text_changes)
             rationale = checked_text(args, "rationale", text_changes)
             claim_type = {"mention": "mention", "network": "network_observation"}.get(
                 args.claim_kind, "observed_action")
@@ -711,7 +737,7 @@ class AgentAdmission:
                 suspicious = (any(injection_flags({"event": row["event"]}) for row in rows)
                               or any(row["suspicious_content"] for row in raws))
                 note_id = self._save_note("finding", duplicate["id"], text[:1000], note_cites, suspicious)
-                return _ok(_with_changes({"duplicate": target_alias, "note_id": note_id,
+                return _ok(_with_changes({"duplicate": target_alias, "lane": duplicate["lane"], "note_id": note_id,
                                           "message": "proposal recorded as a note on the existing finding"},
                                          text_changes))
             # entities and times come from typed fields only; a raw record never adds an entity, and its source time
@@ -719,13 +745,20 @@ class AgentAdmission:
             entity_values = sorted({entity for event in events for entity in event.entities()})
             timestamps = ([_aware(event.ts) for event in events] if events
                           else [_aware(row["ts"]) for row in raws if row["ts"] is not None])
-            identity = {"hunt_id": self.hunt_id, "evidence": sorted(citations), "claim": claim,
+            identity = {"hunt_id": self.hunt_id, "evidence": sorted(citations), "claim": written,
                         "kind": args.claim_kind}
             group = {"evidence": sorted(citations), "kind": args.claim_kind}
             if raw_ids:
                 # only a proposal citing raw records names them, so every other finding keeps its id
                 identity["raw_records"] = group["raw_records"] = sorted(raw_ids)
             candidate_id = "agent-" + digest(identity)[:20]
+            if ABSENCE_MARKER in written or written.startswith(ABSENCE_LABEL):
+                # a stored text sent back (it carries the marker or the label): the finding it came from, with
+                # the same cites and kind, is the same finding, whatever the model first wrote
+                resent = next((row for row in self.repo.candidates(self.hunt_id, provenance="agent")
+                               if row["group_key"] == digest(group) and row["claim"] == claim), None)
+                if resent is not None:
+                    return self._recorded(resent, text_changes)
             gates = {"_attack": techniques, "_agent_claim_kind": args.claim_kind, "_agent_rationale": rationale,
                      "_notes": validation_notes}
             if raw_ids:
@@ -743,8 +776,11 @@ class AgentAdmission:
                 "source_case_id": None, "source_anchor_id": None, "source_link_id": None,
                 "provenance": "agent", "agent_hypothesis_id": hypothesis_id,
             }
-            self.repo.save_candidate(candidate, max_agent_findings=self.settings.agent_max_findings,
-                                     owner_token=self.owner_token)
+            if not self.repo.save_candidate(candidate, max_agent_findings=self.settings.agent_max_findings,
+                                            owner_token=self.owner_token):
+                # the same claim on the same cites is already a finding: nothing was written, so the result
+                # reports the stored finding, never the lane this proposal asked for
+                return self._recorded(self.repo.candidate(candidate_id), text_changes)
             finding_alias = self.aliases.alias_for("F", candidate_id)
             return _ok(_with_changes({"finding": finding_alias, "lane": lane, "claim_type": claim_type,
                                       "validation_notes": validation_notes, "rationale": rationale},
@@ -754,6 +790,16 @@ class AgentAdmission:
                 self.limits_hit.add("cap:findings")
             return _refused(str(exc), code="cap" if "limit reached" in str(exc) else "validation",
                             why=_reason_of(exc))
+
+    def _recorded(self, stored: dict, text_changes: list[dict]) -> dict:
+        """The result for a proposal that is already a finding: the stored finding as it is, lane included."""
+        gates = stored.get("gate_results") or {}
+        return _ok(_with_changes({
+            "finding": self.aliases.alias_for("F", stored["id"]), "lane": stored["lane"],
+            "claim_type": stored["claim_type"], "validation_notes": list(gates.get("_notes") or []),
+            "rationale": gates.get("_agent_rationale", ""), "already_recorded": True,
+            "message": "this finding is already recorded; its stored lane and text are unchanged",
+        }, text_changes))
 
     def propose_link(self, args: ProposeLinkArgs) -> dict:
         try:
