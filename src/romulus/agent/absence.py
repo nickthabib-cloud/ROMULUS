@@ -6,11 +6,13 @@ rules (no model call) and either replaces them with a fixed marker or keeps the 
 
 A sentence is replaced only when it holds nothing but the absence statement ("No session to that address was
 seen."). A sentence that also says something else (it has a comma, a bracket, a dash, a colon, a word that joins or
-opens a clause such as "but", "so" or "after", a quoted span, a second sentence run into it with no space, or more
-than a short lead-in before the negative) is never cut: cutting it would remove an observed action or the caveat
-that made it honest. When any absence statement in a text is of that mixed
-kind, when too few of the model's own words would be left, or when the markers would not fit the field, nothing is
-cut: the whole text is kept and prefixed with the label. Either way the text carries a trace of the check.
+opens a clause such as "but", "so" or "after", a quoted span, a second sentence run into it with no space, or any
+words before the negative other than "there is" or a short finder such as "the analysis found") is never cut:
+cutting it would remove an observed action or the caveat that made it honest. A sentence whose negative is "not"
+or "never" has its subject before it ("the login was not seen"), so it is never cut either. When any absence
+statement in a text is of that mixed kind, when too few of the model's own words would be left, or when the
+markers would not fit the field, nothing is cut: the whole text is kept and prefixed with the label. Either way the
+text carries a trace of the check.
 
 What counts as an absence statement is narrow on purpose. A sentence is one only when a negative ("no", "nothing",
 "none", "not", "never") is bound to an existence predicate about the telemetry (seen, found, observed, recorded,
@@ -154,8 +156,8 @@ _SEARCH_VERBS = frozenset({"find", "see", "observe", "detect"})
 _CAN_WORDS = _DO_WORDS | {"could", "can"}
 # How far past a quantifier its predicate is looked for, in words.
 REACH = 14
-# How many words may stand before the negative of a sentence that is only an absence statement: a subject ("a
-# second login was not seen") or a finder ("the stream analysis found no ...").
+# How many words a finder before the negative of a sentence that is only an absence statement may have ("the
+# stream analysis found no ...").
 LEAD_IN = 5
 
 
@@ -345,9 +347,8 @@ def _mixed(masked: str, tokens: list[str], index: int) -> bool:
     body = masked.strip().rstrip(";.!?")
     if _MASK in masked or _PARTS.search(body) or _RUN_ON.search(body) or _JOINING_WORDS.intersection(tokens):
         return True
+    # before "not" or "never" stands the subject and its auxiliary ("the login was not seen"): never a finder
     before = tokens[:index]
-    if tokens[index] in _NEGATIONS:
-        return len(before) > LEAD_IN
     return bool(before) and not (
         (len(before) == 2 and before[0] == "there" and before[1] in _AUXILIARIES)
         or (len(before) <= LEAD_IN and before[-1] in _FINDER_VERBS | _SHOW_VERBS))

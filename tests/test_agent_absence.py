@@ -252,6 +252,26 @@ def test_a_clause_after_an_absence_statement_keeps_the_whole_text(joined, alone)
     assert alone_result.text == f"{FACT} {MARKER}" and not alone_result.labelled
 
 
+# An absence statement with words before its negative (a subject, an auxiliary), beside the same statement led by
+# "No", "There was no" or a finder.
+LED = (
+    ("A successful login was not seen.", "No successful login was seen."),
+    ("Outbound traffic was never observed.", "No outbound traffic was observed."),
+    ("A second connection did not occur.", "There was no second connection."),
+    ("The search could not find a parent process.", "The search found no parent process."),
+    ("The host had no outbound connections recorded.", "The auth log shows no logins from that address."),
+)
+
+
+@pytest.mark.parametrize(("led", "alone"), LED)
+def test_words_before_the_negative_keep_the_whole_text(led, alone):
+    assert states_absence(led) and states_absence(alone)
+    result = neutralise(f"{FACT} {led}", limit=400)
+    assert result.text == f"{LABEL} {FACT} {led}" and result.labelled and result.sentences == (led,)
+    alone_result = neutralise(f"{FACT} {alone}", limit=400)
+    assert alone_result.text == f"{FACT} {MARKER}" and not alone_result.labelled
+
+
 @pytest.mark.parametrize("text", RECORD_CLAIMS)
 def test_record_statements_and_quoted_record_text_are_stored_as_written(text):
     result = neutralise(text, limit=400)
