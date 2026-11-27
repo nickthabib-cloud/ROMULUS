@@ -577,7 +577,7 @@ class AccessLogWebShell(Playbook):
             return
         kinds = dict(query(f"SELECT strength, count(*) FROM web_shell_singles WHERE {rolled} GROUP BY strength",
                            p).fetchall())
-        members =query(_MEMBERS.format(rolled=rolled, limit=max(self.ROLLUP, self.ROLLUP_NAMED)), p).fetchall()
+        members = query(_MEMBERS.format(rolled=rolled, limit=max(self.ROLLUP, self.ROLLUP_NAMED)), p).fetchall()
         cited, addresses = [], set()
         for path, address in members[:self.ROLLUP]:
             match = self._rebuild(host, path)
@@ -620,8 +620,9 @@ class AccessLogWebShell(Playbook):
                      "script there, though a site that answers every path may answer a write the same way"
                      if kinds.get(3) else "")),
                  ("a script requested more than once (answered twice, answered beside a 500, or sent more than one "
-                  "command) keeps a finding of its own and is never in this group; the group holds the scripts each requested once of any client that requested "
-                  "more than five of them, and of all other clients too when those requested more than five in all")]
+                  "command) keeps a finding of its own and is never in this group; the group holds the scripts each "
+                  "requested once of any client that requested more than five of them, and of all other clients too "
+                  "when those requested more than five in all")]
         if refused:
             notes.append(f"{refused} further script(s) requested once on this host were not held for grouping (the "
                          "stage volume refused them), so they are not counted or named here")
