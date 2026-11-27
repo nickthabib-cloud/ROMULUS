@@ -358,6 +358,60 @@ def test_the_alert_rules_fire_once_on_relayed_alerts_indexed_twice(tmp_path, mon
     assert states[second] - {"split"} == {"not_applicable_no_events"}
 
 
+@pytest.mark.parametrize("order", ["syslog_first", "alerts_first"])
+def test_an_alert_index_holding_weeks_outside_the_window_changes_nothing_inside_it(tmp_path, monkeypatch, order):
+    """The alert index keeps weeks of alert lines beside the hunt window's (the syslog index holds only the window's
+    days). Records outside the window are never read, the same line at the same time of another day is another
+    alert, and each alert inside the window is one event whose copy is counted, whichever index is read first."""
+    monkeypatch.setattr(sw, "PARTITION_MAX_DOCS", 50)
+    low, high = rf.window(30)
+    inside = [(rf.T0 + timedelta(minutes=n), rf.alert_line(2000001 + n, prio=1, src=f"203.0.113.9:{4000 + n}"))
+              for n in range(5)]
+    syslog = [rf.alert_doc(line, when=when, native_id=f"s{n}", index=rf.SYSLOG_INDEX, variant="text")
+              for n, (when, line) in enumerate(inside)]
+    syslog += [rf.relay_doc("made-up-daemon", "started", when=rf.T0 + timedelta(seconds=n), native_id=f"u{n}")
+               for n in range(3)]
+    alert_index = [rf.alert_doc(line, when=when, native_id=f"a{n}", index=rf.ALERT_INDEX, variant="numeric")
+                   for n, (when, line) in enumerate(inside)]
+    outside = 0
+    for day in (*range(-20, 0), *range(1, 9)):
+        for n, (when, line) in enumerate(inside):
+            # the very same lines at the same time of day, on days the hunt does not cover
+            alert_index.append(rf.alert_doc(line, when=when + timedelta(days=day), native_id=f"o{day}-{n}",
+                                            index=rf.ALERT_INDEX, variant="numeric"))
+            outside += 1
+        for n in range(40):
+            alert_index.append(rf.alert_doc(
+                rf.alert_line(2001000 + n, msg="TEST made-up alert of another day", prio=1),
+                when=rf.T0 + timedelta(days=day, seconds=17 * n), native_id=f"x{day}-{n}", index=rf.ALERT_INDEX,
+                variant="numeric"))
+            outside += 1
+    assert outside == 28 * 45 and len(alert_index) == 5 + outside
+    docs = ({rf.SYSLOG_INDEX: syslog, rf.ALERT_INDEX: alert_index} if order == "syslog_first"
+            else {rf.ALERT_INDEX: alert_index, rf.SYSLOG_INDEX: syslog})
+    offered: list[tuple[int, int]] = []
+    unique = stage_mod.EventStage.unique_windows
+
+    def counting(self, events, producers=("windows-",), **kwargs):
+        fresh, duplicates = unique(self, events, producers, **kwargs)
+        if producers == (RELAY_ALERT_NORMALIZER,):
+            offered.append((sum(1 for event in fresh if event.normalizer == RELAY_ALERT_NORMALIZER), len(duplicates)))
+        return fresh, duplicates
+
+    monkeypatch.setattr(stage_mod.EventStage, "unique_windows", counting)
+    result = rf.run_sweep(tmp_path, docs, _contracts(), start=low, end=high)
+    stats = result["stats"]
+    assert stats["records"] == len(syslog) + 5 and stats["errors"] == 0 and not result["partial"]
+    assert stats["linux_shapes"][rf.ALERT_INDEX] == {"linux.text:syslog relay": 5}
+    assert stats["skips"][DUPLICATE_SKIP] == 5
+    [finding] = _stack(result)
+    assert "Suricata raised 5 'Made Up Classification' alert(s)" in finding["claim"]
+    assert "across 5 distinct signature(s)" in finding["claim"] and "another day" not in finding["claim"]
+    # the id store was offered the window's alerts only, once new and once as copies: nothing outside the window
+    # was read or remembered
+    assert (sum(new for new, _copies_seen in offered), sum(copies for _new, copies in offered)) == (5, 5)
+
+
 def test_a_window_boundary_alert_is_inside_at_the_start_and_outside_at_the_end(tmp_path):
     low, high = rf.window(10)
     docs = [rf.alert_doc(rf.alert_line(2000001, msg="TEST at the start", prio=1), when=low, native_id="b1"),
