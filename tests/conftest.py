@@ -8,7 +8,8 @@ import pytest
 # captured results of whole-stack tests must not move when the curated corpus changes, nor with a shell's
 # ROMULUS_MENTION_DIR. Both the environment value (read by load_settings) and the default directory are forced at
 # import, before any module-scoped fixture runs a hunt. tests/test_mention_sweep.py covers the sweep with its own
-# fixtures and loads the shipped corpus by its path.
+# fixtures and loads the shipped corpus by its path. The directory exists and holds no pattern file: a pattern
+# directory that does not exist is an error, not an empty set.
 NO_MENTION_PATTERNS = Path(__file__).parent / "data" / "mentions-none"
 os.environ["ROMULUS_MENTION_DIR"] = str(NO_MENTION_PATTERNS)
 

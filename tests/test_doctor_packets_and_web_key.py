@@ -86,7 +86,7 @@ def _quiet_with(monkeypatch, scope_targets, arkime, tshark):
     for function in ("check_es", "check_linux_text_sources", "check_site_networks", "check_ollama", "check_agent",
                      "check_triage_model", "check_secret_lengths", "check_secret_strength", "check_site",
                      "check_db_space", "check_mention_patterns", "check_web_tls", "check_session_secret",
-                     "check_index_patterns"):
+                     "check_index_patterns", "check_shipped_content"):
         monkeypatch.setattr(doctor, function, lambda *_a, _n=function, **_k: Check(_n, "ok"))
     monkeypatch.setattr(doctor, "check_arkime_auth", lambda _s: None)
     monkeypatch.setattr(doctor, "check_paths", lambda *_a: [Check("disk.free", "ok")])

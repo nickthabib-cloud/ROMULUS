@@ -38,9 +38,15 @@ build-backend = "hatchling.build"
 packages = ["src/romulus"]
 
 [tool.hatch.build.targets.wheel.force-include]
-# the prompts ship with the package itself (src/romulus/agent/prompts); naming them here too adds each file twice,
-# which the build backend refuses
+# The content ROMULUS reads at run time ships inside the package, where romulus.content.shipped finds it; a checkout
+# or an editable install reads the same directories from content/. Each directory is named on its own: content/
+# also holds local working files that never ship. The prompts ship with the package itself
+# (src/romulus/agent/prompts); naming them here too adds each file twice, which the build backend refuses.
+"content/attack" = "romulus/content/attack"
+"content/catalog" = "romulus/content/catalog"
+"content/indicators" = "romulus/content/indicators"
 "content/mentions" = "romulus/content/mentions"
+"content/network" = "romulus/content/network"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

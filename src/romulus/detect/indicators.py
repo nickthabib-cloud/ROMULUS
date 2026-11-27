@@ -15,8 +15,8 @@ gives them meaning. Each match is worded by its role:
 
 Matching is exact (case-insensitive for names and domains), never a substring of free text, and every rule
 here is positive-only: a renamed tool or a new address is a false negative, so absence proves nothing.
-Lists live in content/indicators/*.yaml; their digest is part of this playbook's version, so a hunt manifest
-records exactly which lists it used.
+Lists live in content/indicators/*.yaml (or the directory ROMULUS_INDICATOR_DIR names); their digest is part of
+this playbook's version, so a hunt manifest records exactly which lists it used.
 """
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ import yaml
 
 from romulus.content.indicator_values import KINDS as SUPPORTED_KINDS
 from romulus.content.indicator_values import normalize_value
+from romulus.content.shipped import shipped_dir
 from romulus.detect.base import SEVERITIES, Match, Playbook, basename, pf
 from romulus.detect.bounded import HOT_COUNT, HeldExamples, KeyedStore
 from romulus.detect.citing import (
@@ -111,7 +112,7 @@ class IndicatorSet:
 
 
 def _shipped_dir() -> Path:
-    return Path(__file__).resolve().parents[3] / "content" / "indicators"
+    return shipped_dir("indicators")
 
 
 def indicator_dir() -> Path:
@@ -120,14 +121,19 @@ def indicator_dir() -> Path:
 
 
 def load_indicators(directory: Path | None = None) -> IndicatorSet:
+    """Every list in `directory` (by default ROMULUS_INDICATOR_DIR, else the shipped lists). A directory that does
+    not exist is an error, never an empty set: loading nothing would let a hunt run that silently matches no
+    indicator. An existing directory without lists is a deliberate choice and loads as an empty set."""
+    override = os.environ.get("ROMULUS_INDICATOR_DIR") if directory is None else None
     root = directory or indicator_dir()
-    if directory is None and not os.environ.get("ROMULUS_INDICATOR_DIR") and not root.is_dir():
-        # The shipped lists are part of the install. Without their directory the install is incomplete, and loading
-        # nothing would let a hunt run that silently matches no indicator. An existing directory without lists is a
-        # deliberate choice and stays valid.
+    if not root.is_dir():
+        if directory is not None:
+            raise IndicatorFileError(f"the indicator directory {root} does not exist")
+        if override:
+            raise IndicatorFileError(f"the indicator directory {root} (ROMULUS_INDICATOR_DIR) does not exist")
         raise IndicatorFileError(f"the indicator directory {root} does not exist: this install is missing its "
-                                 "content/ directory, which ROMULUS reads beside its source tree")
-    files = sorted(root.glob("*.yaml")) if root.is_dir() else []
+                                 "shipped indicator lists")
+    files = sorted(root.glob("*.yaml"))
     h = hashlib.sha256()
     out: list[Indicator] = []
     seen: set[str] = set()
@@ -198,7 +204,13 @@ def script_operand(argv: list[str]) -> str | None:
     return None
 
 
-_SET = load_indicators()
+# The lists a hunt matches by default, loaded once at import: their digest is part of IndicatorMatch's version. When
+# they cannot be loaded (a missing directory, a malformed list) the error is kept, not raised here, so the package
+# still imports and `romulus doctor` can report it; building the rule (every hunt does) raises it.
+try:
+    _SET, _SET_ERROR = load_indicators(), None
+except IndicatorFileError as _error:
+    _SET, _SET_ERROR = IndicatorSet(digest="unloaded"), _error
 
 
 class IndicatorMatch(Playbook):
@@ -222,6 +234,8 @@ class IndicatorMatch(Playbook):
 
     def __init__(self, indicators: IndicatorSet | None = None):
         super().__init__()
+        if indicators is None and _SET_ERROR is not None:
+            raise IndicatorFileError(str(_SET_ERROR))
         self.set = indicators or _SET
         self.names: dict[str, Indicator] = {}
         self.ips: dict[str, Indicator] = {}
