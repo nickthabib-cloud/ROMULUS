@@ -77,7 +77,9 @@ def test_resume_refuses_each_changed_producer_before_claiming(producer, tmp_path
 
 
 @pytest.mark.parametrize("manifest", [{}, {"normalizer": NORMALIZER_VERSION, "normalizers": VERSIONS},
-    {"normalizers": VERSIONS}, {"normalizers": {"windows-ecs": WINDOWS_NORMALIZER}}])
+    {"normalizers": VERSIONS}, {"normalizers": {"windows-ecs": WINDOWS_NORMALIZER}},
+    # a hunt started before relayed alert lines were typed: its staged events hold no such identity
+    {"normalizers": {key: value for key, value in VERSIONS.items() if key != "suricata-syslog"}}])
 def test_old_or_equal_recorded_producers_pass_the_version_gate(manifest, tmp_path, monkeypatch):
     with pytest.raises(VersionsAccepted):
         resume(manifest, tmp_path, monkeypatch)
