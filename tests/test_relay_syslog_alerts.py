@@ -12,6 +12,9 @@ from datetime import timedelta
 
 import pytest
 
+from romulus.detect import netdef
+from romulus.detect.correlation import external
+from romulus.detect.netdef import SiteNetworks
 from romulus.evidence.normalize import RELAY_ALERT_DUPLICATE, normalize_hits
 from romulus.evidence.syslog_relay import (
     AMBIGUOUS_ENDPOINT_CAVEAT,
@@ -90,6 +93,32 @@ def test_a_relayed_alert_equals_the_eve_alert_on_every_field_the_alert_rules_rea
             "network.community_id")
     assert {name: relayed.get(name) for name in read} == {name: from_eve.get(name) for name in read}
     assert {type(relayed.get(name)) for name in read} == {type(from_eve.get(name)) for name in read}
+
+
+@pytest.mark.parametrize("internal,expected", [
+    (["192.0.2.0/24"], (True, False)),                     # from outside to the site: inbound
+    (["203.0.113.0/24"], (False, True)),                   # from the site to outside: outbound
+    (["192.0.2.0/24", "203.0.113.0/24"], (False, False)),  # inside the site
+])
+def test_a_relayed_alert_takes_its_direction_from_the_site_networks_as_the_eve_alert_does(internal, expected):
+    """Neither form types a direction: a rule judges it from the endpoints under the site's internal networks, so
+    the relayed alert and the EVE alert of one packet are inbound, or not, alike."""
+    eve = {"timestamp": "2024-11-18T14:00:03.123456+0000", "event_type": "alert", "src_ip": "203.0.113.9",
+           "src_port": 4444, "dest_ip": "192.0.2.20", "dest_port": 80, "proto": "TCP",
+           "alert": {"action": "allowed", "gid": 1, "signature_id": 2000001, "rev": 3,
+                     "signature": "TEST made-up scan of a made-up service",
+                     "category": "Made Up Classification", "severity": 2}}
+    hit = {"_index": "i", "_id": "e1", "_source": {"@timestamp": "2024-11-18T14:00:03Z", "message": json.dumps(eve),
+                                                   "event": {"dataset": "suricata.eve.alert"}}}
+    [from_eve], _skips, _errors = normalize_hits([hit])
+    [relayed], _skips = _alerts([rf.alert_doc()])
+    netdef.install(SiteNetworks.from_lists(internal, []))
+
+    def judged(event):
+        return external(event.get("source.ip")), external(event.get("destination.ip"))
+
+    assert judged(relayed) == judged(from_eve) == expected
+    assert "network.direction" not in relayed.fields and "network.direction" not in from_eve.fields
 
 
 @pytest.mark.parametrize("parts,expected,absent", [

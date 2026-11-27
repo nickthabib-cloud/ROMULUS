@@ -17,7 +17,7 @@ from romulus.detect.netdef import SiteNetworks
 from romulus.doctor import check_linux_text_sources, relay_inventory_text
 from romulus.errors import SourceError
 from romulus.evidence.linux_catalog import LINUX_LOGICAL_DATASETS
-from romulus.evidence.syslog_relay import is_relay_syslog
+from romulus.evidence.syslog_relay import RELAY_ALERT_NORMALIZER, is_relay_syslog
 from romulus.hunt import sweep as sw
 from romulus.hunt.site_networks import check_host_addresses
 from romulus.sources.compile import _pred
@@ -407,3 +407,28 @@ def test_a_relay_only_target_is_read_whole_and_other_documents_stay_counted(tmp_
     assert scanner.stats["records_offered"] == 16 and scanner.stats["no_patterns"] == 16
     assert scanner.stats["residue_offered"] == 0                     # nothing is outside an unrestricted selection
     assert not scanner.not_scanned and not scanner.in_part and not scanner.no_free_text
+
+
+def test_an_alert_feed_the_preflight_makes_network_telemetry_is_read_whole_and_its_alerts_reported(tmp_path):
+    """The role and contract the preflight gives an index of only relayed alert lines (network alert telemetry,
+    selected by no dataset) read every line in the sweep: each is typed under the relayed-alert producer and the
+    existing alert rule reports them, with nothing unread, skipped or partial."""
+    docs = _alert_docs()
+    client = TinyIndex({rf.ALERT_INDEX: (rf.relay_mapping_body("numeric"), copy.deepcopy(docs))})
+    profile, contract = build_profile(client, rf.ALERT_INDEX)
+    assert (profile.role, contract.role, contract.relay_syslog) == ("network", "network", True)
+    stored = {**profile.model_dump(mode="json"), "target": rf.ALERT_INDEX}
+    result = rf.run_sweep(tmp_path, {rf.ALERT_INDEX: docs}, {rf.ALERT_INDEX: contract},
+                          profiles={rf.ALERT_INDEX: stored})
+    stats = result["stats"]
+    assert stats["records"] == len(docs) and stats["errors"] == 0 and not result["partial"]
+    assert stats["linux_shapes"] == {rf.ALERT_INDEX: {"linux.text:syslog relay": len(docs)}}
+    assert not stats["skips"]
+    assert rf.ALERT_INDEX not in stats.get("dataset_filter", {})          # a network target is read whole
+    [finding] = [row for row in result["candidates"] if row["rule_id"] == "net.suricata_alert_stack"]
+    assert f"Suricata raised {len(docs)} 'Made Up Classification' alert(s)" in finding["claim"]
+    assert f"across {len(docs)} distinct signature(s) for traffic from 203.0.113.9 to 192.0.2.20" in finding["claim"]
+    cells = {(row["rule_id"], row["target"]): row for row in result["cells"] if row["partition"] == "window"}
+    assert cells[("net.suricata_alert_stack", "*")]["evaluated"] == len(docs)
+    stored_alerts = [row for row in result["events"] if row["family"] == "net_alert"]
+    assert stored_alerts and {row["normalizer"] for row in stored_alerts} == {RELAY_ALERT_NORMALIZER}
