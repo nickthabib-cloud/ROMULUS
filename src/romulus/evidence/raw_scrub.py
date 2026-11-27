@@ -5,10 +5,12 @@ verifies against the stored one. Any other record is returned as it is (the same
 from __future__ import annotations
 
 from romulus.evidence import surrogates
-from romulus.evidence.arkime_protocols import scrub_arkime_source
+from functools import lru_cache
+
+from romulus.evidence.arkime_protocols import _CREDENTIAL_HEADERS, scrub_arkime_source
 from romulus.evidence.suricata_protocols import scrub_suricata_source
 from romulus.evidence.typed import TypedEvent
-from romulus.evidence.zeek import scrub_zeek_source
+from romulus.evidence.zeek import _SECRET_KEY, credential_field_paths, scrub_zeek_source
 from romulus.store import cleaning as store_cleaning
 
 
@@ -39,6 +41,46 @@ def clean_source(source):
     # exclusive producer identity; compose each recognized producer's cleaning.
     sanitized = scrub_arkime_source(scrub_suricata_source(sanitized))
     return scrub_zeek_source(sanitized) if might_be_zeek(sanitized) else sanitized
+
+
+# Where the Suricata scrubber masks a credential in an EVE payload: an FTP credential command's argument and the
+# server's reply, an SNMP community, and an LDAP bind's password, SASL credentials or a password attribute's values.
+_SURICATA_WHOLE = {"ftp": frozenset({"command_data", "filename", "reply"}),
+                   "ftp_data": frozenset({"command_data", "filename", "reply"}),
+                   "snmp": frozenset({"community"}),
+                   "ldap": frozenset({"password", "credentials", "server_sasl_creds", "values", "attribute_values",
+                                      "value"})}
+
+
+@lru_cache(maxsize=1)
+def _arkime_fields() -> tuple[frozenset[str], frozenset[str]]:
+    """The Arkime session paths the Arkime scrubber masks whole (credential headers, and the unpaired header values
+    beside them) and those whose URI userinfo it strips."""
+    whole = {f"http.{direction}-{name}" for direction in ("request", "response") for name in _CREDENTIAL_HEADERS}
+    whole.update({"http.requestHeaderValue", "http.responseHeaderValue"})
+    return frozenset(whole), frozenset({"http.request-referer", "http.request-origin"})
+
+
+@lru_cache(maxsize=4096)
+def credential_field(name: str) -> str | None:
+    """How a value read from the field `name` without its record (an aggregation bucket's key, a top hit whose
+    source was cut to some fields) is shown so that it matches what the stored form would show: "whole" when a
+    producer scrubber can mask the field's value as a credential (it is withheld), "text" when the field's text can
+    carry one inside it (a URI, a kept original line: it is masked as text), None otherwise. The field and each of
+    its parents are read (a multi-field such as url.original.keyword is its parent's value)."""
+    zeek_whole, zeek_text = credential_field_paths()
+    arkime_whole, arkime_text = _arkime_fields()
+    parts = name.split(".")
+    found = None
+    for end in range(len(parts), 0, -1):
+        path = ".".join(parts[:end])
+        if path in zeek_whole or path in arkime_whole or _SECRET_KEY.search(path):
+            return "whole"
+        if any(parts[end - 1] in _SURICATA_WHOLE.get(parent, ()) for parent in parts[:end - 1]):
+            return "whole"
+        if path in zeek_text or path in arkime_text:
+            found = "text"
+    return found
 
 
 def clean_sources(raw_sources: dict[str, dict]) -> dict[str, dict]:
