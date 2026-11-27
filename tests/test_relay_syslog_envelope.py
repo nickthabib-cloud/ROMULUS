@@ -494,6 +494,22 @@ def test_work_does_not_grow_with_adversarial_bodies_within_the_line_bound(progra
     assert run(16_000) == run(2_000)
 
 
+def test_an_alert_whose_signature_nests_brackets_and_trailers_is_typed_with_work_independent_of_their_number():
+    """A signature is free text: brackets nested thousands deep and a classification and priority block of its
+    own stay part of it (the trailer is found from the right), and the work does not grow with them."""
+    def message(n):
+        return "TEST " + "[" * n + "made-up" + "]" * n + " [Classification: inner] [Priority: 9]"
+
+    def doc(n):
+        return rf.alert_doc(rf.alert_line(msg=message(n)))
+
+    [event], skips, errors = _normalize([doc(8_000)])
+    assert not skips and not errors and event.family == "net_alert"
+    assert event.get("alert.signature") == message(8_000)
+    assert (event.get("alert.category"), event.get("alert.severity")) == ("Made Up Classification", 2)
+    assert _calls(_normalize, [doc(16_000)]) == _calls(_normalize, [doc(2_000)])
+
+
 def test_surrogates_in_a_relayed_record_are_replaced_and_named_never_a_crash():
     line = "Accepted password for user1 from 203.0.113.9 port 1 ssh2"
     hit = rf.relay_doc("sshd", line, native_id="g1")

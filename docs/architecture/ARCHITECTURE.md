@@ -273,7 +273,8 @@ site indexes in two targets is read once: copies in one batch merge into one eve
 read in a later partition or target is recognized by the stage's disk-backed id store (one short id per alert,
 charged to the hunt's state budget) and counted as a duplicate; its record is added to the citation when the alert
 is already cited. Identical lines within one index (one signature firing twice on one flow in a millisecond) are
-separate alerts, numbered in document-id order so each pairs with its own copy in the other index. If the store is
+separate alerts, numbered in document-id order so each pairs with its own copy in the other index; the sweep reads a
+partition (a time range) in one batch, so lines of one millisecond are always numbered together. If the store is
 refused, nothing is withheld: later copies are evaluated again, and every rule reading alerts is partial on those
 partitions with the reason.
 
