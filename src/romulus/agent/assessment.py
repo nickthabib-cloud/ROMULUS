@@ -330,8 +330,9 @@ def _suspicious_alias(aliases: AliasBook, row: dict, cache: dict[str, bool]) -> 
 
 def _non_observed_alias(aliases: AliasBook, alias_row: dict) -> bool:
     kind, target_id = alias_row["kind"], alias_row["target_id"]
-    # a raw record shows that a record with its text exists, never an observed action
-    if kind in {"A", "H", "Q"}:
+    # a raw record shows that a record with its text exists, never an observed action; an entity is a name and an
+    # incident a grouping, neither of them a record of the action
+    if kind in {"A", "H", "Q", "N", "I"}:
         return True
     if kind == "L":
         link = aliases.repo.expansion_link(target_id)
