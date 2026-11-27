@@ -99,7 +99,7 @@ openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj "/CN=romulus" -addext 
 # .env: ROMULUS_WEB_BIND=0.0.0.0:8443  ROMULUS_WEB_TLS_CERT=$ROMULUS_HOME/cert.pem  ROMULUS_WEB_TLS_KEY=$ROMULUS_HOME/key.pem
 ```
 
-List every name and address people will type for the UI in `subjectAltName`: browsers match a certificate against that list and ignore the CN, so one without it is never trusted. `romulus web` refuses to start with a key that every local user can read, accepts TLS 1.2 and 1.3 only, and sends `Strict-Transport-Security` under built-in TLS and under `ROMULUS_COOKIE_SECURE=1`.
+List every name and address people will type for the UI in `subjectAltName`: browsers match a certificate against that list and ignore the CN, so one without it is never trusted. `romulus web` refuses to start with a key that every local user can read, accepts TLS 1.2 and 1.3 only, and sends `Strict-Transport-Security` under built-in TLS and under `ROMULUS_COOKIE_SECURE=1` (for one day by default; `ROMULUS_WEB_HSTS` sets another time or turns it off, see the operator guide).
 
 Behind a TLS reverse proxy instead, keep the loopback bind, list the proxy's IP address in `ROMULUS_WEB_TRUSTED_PROXIES` (single addresses, comma-separated; `127.0.0.1` for a proxy on the same host) so the client address it forwards is used for the login throttle and the audit log, and set `ROMULUS_COOKIE_SECURE=1`. `ROMULUS_WEB_ALLOW_PLAINTEXT=1` accepts plain HTTP on the network for an isolated lab; `doctor` warns about it.
 
@@ -125,8 +125,8 @@ Behind a TLS reverse proxy instead, keep the loopback bind, list the proxy's IP 
 | `user disable\|enable\|passwd\|logout <name>` / `user role <name> --role lead\|analyst` | Disable or re-enable an account, change its password or role, or end its web sessions. Each change ends the account's open sessions |
 | `web` | Serve the browser UI |
 | `db compact` | Return the space freed by deleted hunts to the disk |
-| `db backup <dir> [--with-env]` | Copy the database (one consistent snapshot, taken while the web UI and hunts run), the reports and the site file into a new directory, with checksums. `.env` is copied only with `--with-env` |
-| `db restore <dir> --home <home> [--force]` | Verify a backup and put it into a home; `--force` replaces the database the home already has. See [Backup and restore](docs/OPERATOR_GUIDE.md#9-backup-and-restore) |
+| `db backup <dir> [--with-env]` | Copy the database (one consistent snapshot, taken while the web UI and hunts run, and checked with SQLite's full integrity check), the reports and the site file into a new directory, with checksums. `.env` is copied only with `--with-env` |
+| `db restore <dir> --home <home> [--force]` | Verify a backup and put it into a home that no process is using; `--force` replaces the database the home already has. See [Backup and restore](docs/OPERATOR_GUIDE.md#9-backup-and-restore) |
 
 Add `--json` before the command (`romulus --json findings <id>`) for machine-readable output; `--env-file` goes there too.
 
@@ -135,7 +135,7 @@ Add `--json` before the command (`romulus --json findings <id>`) for machine-rea
 All settings live in `$ROMULUS_HOME/.env` (template: [`.env.example`](.env.example)). Keep it `chmod 600` and never commit it. The main groups:
 
 - **ROMULUS:** `ROMULUS_HOME`, `ROMULUS_WEB_BIND`, `ROMULUS_SECRET_KEY`, `MISSION_TIMEZONE`
-- **Web UI exposure:** `ROMULUS_WEB_TLS_CERT` and `ROMULUS_WEB_TLS_KEY` (built-in TLS), `ROMULUS_WEB_TRUSTED_PROXIES`, `ROMULUS_COOKIE_SECURE`, `ROMULUS_WEB_ALLOW_PLAINTEXT` (see the browser UI notes above)
+- **Web UI exposure:** `ROMULUS_WEB_TLS_CERT` and `ROMULUS_WEB_TLS_KEY` (built-in TLS), `ROMULUS_WEB_TRUSTED_PROXIES`, `ROMULUS_COOKIE_SECURE`, `ROMULUS_WEB_HSTS`, `ROMULUS_WEB_ALLOW_PLAINTEXT` (see the browser UI notes above)
 - **Elasticsearch/OpenSearch:** `ES_URL`, `ES_FLAVOR`, credentials or `ES_API_KEY`, TLS options, `ES_INDEX_PATTERNS`, `ES_READ_ONLY_ROLES` (OpenSearch)
 - **Arkime and packets:** `ARKIME_URL`, `ARKIME_BASE_PATH`, `ARKIME_AUTH`, credentials, `PCAP_ALLOWED_DIRS`, `TSHARK_BIN`
 - **Model (optional):** see below

@@ -1,5 +1,7 @@
 """`romulus db backup` and `romulus db restore`: one consistent database snapshot taken while the store is written,
-streamed copying and hashing, what a backup holds, and every refusal of a restore."""
+streamed copying and hashing, what a backup holds, the watch on the source's write-ahead log, and every refusal of a
+restore (a store in use, a damaged copy, a changed or foreign checksum list)."""
+import errno
 import hashlib
 import json
 import os
@@ -107,6 +109,8 @@ def test_a_paged_snapshot_is_the_store_at_its_start_while_another_connection_com
 
     def commit_between_steps(done, total, page_size):
         progress.append((done, total, page_size))
+        # a copy that does not hold its snapshot starts again at every commit: it must fail, never run on
+        assert len(progress) <= 1000, "the copy does not end"
         writer.execute("BEGIN")
         number = writer.execute("SELECT count(*) FROM first").fetchone()[0]
         writer.execute("INSERT INTO first VALUES (?, ?)", (number, "q" * 1000))
@@ -127,7 +131,7 @@ def test_a_paged_snapshot_is_the_store_at_its_start_while_another_connection_com
     assert counts == [3000, 3000]                    # the snapshot, not one row of the writes made during the copy
     assert writer.execute("SELECT count(*) FROM first").fetchone()[0] == 3000 + len(progress)
     writer.close()
-    assert backup.quick_check(copy) == "ok"
+    assert backup.integrity_verdict(copy) == "ok"
     assert sorted(path.name for path in tmp_path.iterdir() if path.name.startswith("copy")) == ["copy.db"]
     if POSIX:
         assert _mode(copy) == 0o600
@@ -191,7 +195,7 @@ def test_a_backup_taken_while_the_store_is_written_restores_whole(home, tmp_path
 
     def keep_writing():
         number = 1000
-        while not stop.is_set():
+        while not stop.is_set() and number < 6000:   # bounded, so a copy that kept restarting would still end
             _pair(repo.engine, number)
             written.append(number)
             number += 1
@@ -257,7 +261,10 @@ def test_a_backup_during_a_running_hunt_says_what_it_does_not_hold(home, tmp_pat
     assert cli.main(["--env-file", str(env), "db", "backup", str(tmp_path / "out")]) == cli.EXIT_OK
     printed = capsys.readouterr()
     assert "h1" in printed.out and "stage directory" in printed.out and "unfinished" in printed.out
-    assert "quick_check" in printed.out and "copying the database" in printed.err
+    assert "full integrity check" in printed.out and "copying the database" in printed.err
+    # said before the copy, because a running hunt's writes pile up in the write-ahead log until it ends
+    assert "a hunt is running: the store's write-ahead log" in printed.err and "GB free" in printed.err
+    assert "write-ahead log was" in printed.out and "when the copy began" in printed.out
     assert "hunts_running: h1" in (tmp_path / "out" / "BUILD").read_text(encoding="utf-8")
 
     assert cli.main(["db", "restore", str(tmp_path / "out"), "--home", str(tmp_path / "new")]) == cli.EXIT_OK
@@ -360,14 +367,71 @@ def test_a_backup_names_what_it_did_not_copy(home, tmp_path):
     assert "files_not_copied: 1" in (tmp_path / "out" / "BUILD").read_text(encoding="utf-8")
 
 
-def test_a_failed_copy_check_leaves_no_finished_backup(home, tmp_path, monkeypatch):
-    root, _repo, _password = home
-    monkeypatch.setattr(backup, "quick_check", lambda path: "row 3 missing from index")
-    with pytest.raises(backup.BackupRefused, match="failed its check"):
-        backup.create_backup(root, tmp_path / "out")
-    assert not (tmp_path / "out" / backup.SUMS_NAME).exists()
+def _damaged_index(path: Path) -> None:
+    """Give the database a table whose index disagrees with it: `quick_check` passes it, `integrity_check` does
+    not. (An index is declared over another column after it was built.)"""
+    connection = sqlite3.connect(path, isolation_level=None)
+    connection.execute("CREATE TABLE damaged(n INTEGER PRIMARY KEY, v TEXT)")
+    connection.execute("CREATE INDEX damaged_v ON damaged(v)")
+    connection.executemany("INSERT INTO damaged VALUES (?, ?)", [(number, f"v{number}") for number in range(500)])
+    connection.execute("PRAGMA writable_schema=ON")
+    connection.execute("UPDATE sqlite_schema SET sql = 'CREATE INDEX damaged_v ON damaged(n)' WHERE name = 'damaged_v'")
+    connection.close()
+    check = sqlite3.connect(path)
+    try:
+        assert check.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        assert "missing from index" in check.execute("PRAGMA integrity_check(1)").fetchone()[0]
+    finally:
+        check.close()
+
+
+def test_a_backup_fails_when_its_copy_would_fail_the_check_restore_runs(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "home"
+    (root / "db").mkdir(parents=True)
+    database = root / "db" / "romulus.db"
+    setup = sqlite3.connect(database)
+    setup.execute("PRAGMA journal_mode=WAL")
+    setup.close()
+    _damaged_index(database)
+    said = []
+    with pytest.raises(backup.BackupRefused, match="NOT BACKED UP.*integrity check.*missing from index") as refused:
+        backup.create_backup(root, tmp_path / "out", say=said.append)
+    kept = tmp_path / "out" / "db" / ("romulus.db" + backup.FAILED_SUFFIX)
+    assert str(kept) in str(refused.value) and "not a backup" in str(refused.value)
+    # nothing that could be taken for a backup is left: no checksum list, no database under its real name
+    assert _files(tmp_path / "out") == {"db/romulus.db" + backup.FAILED_SUFFIX}
+    assert any("full integrity check" in line and "minutes" in line for line in said)
     with pytest.raises(backup.BackupRefused, match="not a finished ROMULUS backup"):
         backup.restore_backup(tmp_path / "out", tmp_path / "new")
+    env = tmp_path / "home.env"
+    env.write_text(f"ROMULUS_HOME={root.as_posix()}\n", encoding="utf-8")
+    monkeypatch.delenv("ROMULUS_HOME", raising=False)
+    assert cli.main(["--env-file", str(env), "db", "backup", str(tmp_path / "out2")]) == cli.EXIT_FAIL
+    assert "romulus db backup: NOT BACKED UP" in capsys.readouterr().err
+
+
+def test_a_restore_refuses_a_copy_that_fails_the_integrity_check(taken, tmp_path):
+    out, _source = taken
+    database = out / "db" / "romulus.db"
+    setup = sqlite3.connect(database)
+    setup.execute("PRAGMA journal_mode=DELETE")
+    setup.close()
+    _damaged_index(database)                          # damaged after the backup was taken, checksum list updated
+    _write_sums(out, {**_sums(out), "db/romulus.db": backup.hash_file(database)[0]})
+    backup.verify_backup(out)                         # the checksums agree: only the integrity check can refuse it
+    target = tmp_path / "target"
+    repo = _existing_home(target)
+    repo.engine.dispose()
+    for home, force in ((tmp_path / "new", False), (target, True)):
+        with pytest.raises(backup.BackupRefused, match="failed its integrity check.*missing from index.*nothing in"):
+            backup.restore_backup(out, home, force=force)
+    assert _files(tmp_path / "new") <= {"db/romulus.db.maintenance.lock"}
+    engine = make_engine(target / "db" / "romulus.db")
+    try:
+        assert _count(engine, "older.store") == 1     # the home's own database is still the one in place
+    finally:
+        engine.dispose()
+    assert not (target / "db" / ("romulus.db" + backup.PARTIAL_SUFFIX)).exists()
 
 
 # ---------------------------------------------------------------- refusals of a restore
@@ -393,7 +457,7 @@ def test_a_restore_replaces_an_existing_database_only_with_force(taken, tmp_path
     repo.engine.dispose()
     database = target / "db" / "romulus.db"
     kept = database.read_bytes()
-    with pytest.raises(backup.BackupRefused, match="--force"):
+    with pytest.raises(backup.BackupRefused, match=r"back this home up first.*--force"):
         backup.restore_backup(out, target)
     assert database.read_bytes() == kept
     assert cli.main(["db", "restore", str(out), "--home", str(target)]) == cli.EXIT_FAIL
@@ -402,8 +466,13 @@ def test_a_restore_replaces_an_existing_database_only_with_force(taken, tmp_path
     # a write-ahead log of the replaced database must not survive beside the new one
     for suffix in ("-wal", "-shm"):
         database.with_name(database.name + suffix).write_bytes(b"left by the old database" * 100)
+    (target / "reports" / "old-hunt").mkdir(parents=True)
+    (target / "reports" / "old-hunt" / "1.json").write_text("{}", encoding="utf-8")
     done = backup.restore_backup(out, target, force=True)
     assert done["replaced_database"] and done["integrity_check"] == "ok"
+    # what the replaced store left behind is not removed, and restore says so
+    assert (target / "reports" / "old-hunt" / "1.json").exists()
+    assert any("left where they are" in note and "stage directory" in note for note in done["notes"])
     assert not database.with_name(database.name + "-wal").exists()
     assert not database.with_name(database.name + backup.PARTIAL_SUFFIX).exists()
     engine = make_engine(database)
@@ -447,9 +516,16 @@ def test_a_restore_refuses_while_the_homes_web_ui_is_running(taken, tmp_path):
     target = tmp_path / "target"
     target.mkdir()
     (target / backup.WEB_PID_FILE).write_text(f"{os.getpid()}\n", encoding="ascii")
-    with pytest.raises(backup.BackupRefused, match=f"web UI.*pid {os.getpid()}"):
+    with pytest.raises(backup.BackupRefused, match=f"web UI.*pid {os.getpid()}.*remove .*web.pid"):
         backup.restore_backup(out, target, force=True)
     assert not (target / "db").exists()
+    # anything but one process id names no process, and never raises
+    for content in ("99999999999999999999", "4294967297", "2147483648", "-5", "0", " 12 34", "", "1e3", "\x00",
+                    "0x10", "\u0661\u0662"):
+        (target / backup.WEB_PID_FILE).write_bytes(content.encode("utf-8"))
+        assert backup.live_web_pid(target, alive=lambda pid: True) is None, content
+        assert backup.live_web_pid(target) is None, content
+    assert backup.pid_alive(2**63) is False and backup.pid_alive(2**31) is False
     # a pid file left by a web UI that has ended does not block
     ended = subprocess.Popen([sys.executable, "-c", "pass"])
     ended.wait()
@@ -498,7 +574,8 @@ def test_a_restore_refuses_a_changed_database_copy(taken, tmp_path):
 
 @pytest.mark.parametrize("name", ["../outside.txt", "reports/../../outside.txt", "/etc/passwd", "reports//x.json",
                                   "C:/Windows/win.ini", "reports\\..\\..\\outside.txt", "./BUILD", "db/other.db",
-                                  "venv/bin/python", "app/src/romulus/cli.py", "web.pid", "reports"])
+                                  "venv/bin/python", "app/src/romulus/cli.py", "web.pid", "reports",
+                                  "reports/a\x00b", "reports/h1/\x01.json", "site/\x7f", "reports/h1/x\ty"])
 def test_a_restore_refuses_a_checksum_list_that_names_anything_but_backup_files(taken, tmp_path, name):
     out, _source = taken
     (tmp_path / "outside.txt").write_text("outside the backup\n", encoding="utf-8")
@@ -541,7 +618,7 @@ def test_a_restore_refuses_what_is_not_a_finished_backup(taken, tmp_path):
         _write_sums(out, {name: digest for name, digest in sums.items() if name != missing})
         with pytest.raises(backup.BackupRefused, match=f"does not list {missing}"):
             backup.restore_backup(out, tmp_path / "new")
-    (out / backup.SUMS_NAME).write_text("this is not a checksum line\n", encoding="utf-8")
+    (out / backup.SUMS_NAME).write_bytes(b"this is not a checksum line\n")
     with pytest.raises(backup.BackupRefused, match="line 1 is not a checksum line"):
         backup.restore_backup(out, tmp_path / "new")
     (out / backup.SUMS_NAME).write_text("", encoding="utf-8")
@@ -666,3 +743,378 @@ def test_opening_an_existing_database_keeps_its_content(tmp_path):
     again = open_repo(Settings(home=tmp_path))
     assert _count(again.engine, "kept") == 1
     again.engine.dispose()
+
+
+# ---------------------------------------------------------------- a store another process has open
+
+HOLDER = ("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('PRAGMA journal_mode=WAL'); "
+          "c.execute('SELECT count(*) FROM sqlite_schema').fetchone(); print('idle', flush=True); sys.stdin.read()")
+
+
+class _Holder:
+    """Another process with an idle connection to a database: no pid file, no lease, no transaction."""
+
+    def __init__(self, database: Path):
+        self.process = subprocess.Popen([sys.executable, "-c", HOLDER, str(database)], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, text=True)
+        assert self.process.stdout.readline().strip() == "idle"
+
+    def end(self) -> None:
+        if self.process.poll() is None:
+            self.process.communicate("", timeout=30)
+
+
+def test_a_restore_refuses_while_another_process_has_the_database_open(taken, tmp_path, monkeypatch):
+    out, _source = taken
+    target = tmp_path / "target"
+    repo = _existing_home(target)
+    repo.engine.dispose()
+    database = target / "db" / "romulus.db"
+    assert backup.open_elsewhere(database) is None
+    verified = []
+    verify = backup.verify_backup
+    monkeypatch.setattr(backup, "verify_backup", lambda directory, say=None: verified.append(directory) or verify(directory))
+    holder = _Holder(database)
+    try:
+        assert backup.open_elsewhere(database)
+        with pytest.raises(backup.BackupRefused, match="another process has .*romulus.db open.*service manager"):
+            backup.restore_backup(out, target, force=True)
+        # refused at the first look, before the long verification of the backup was begun
+        assert verified == []
+        assert not database.with_name(database.name + backup.PARTIAL_SUFFIX).exists()
+    finally:
+        holder.end()
+    engine = make_engine(database)
+    try:
+        assert _count(engine, "older.store") == 1 and _count(engine, "pair.first") == 0      # nothing was replaced
+    finally:
+        engine.dispose()
+    assert backup.restore_backup(out, target, force=True)["replaced_database"]
+
+
+def test_a_restore_looks_again_for_another_process_at_the_moment_it_replaces(taken, tmp_path, monkeypatch):
+    out, _source = taken
+    target = tmp_path / "target"
+    repo = _existing_home(target)
+    repo.engine.dispose()
+    database = target / "db" / "romulus.db"
+    holders = []
+    verify = backup.verify_backup
+
+    def opened_during_verification(directory, say=None):
+        holders.append(_Holder(database))            # the first look has passed: the store is opened only now
+        return verify(directory)
+
+    monkeypatch.setattr(backup, "verify_backup", opened_during_verification)
+    try:
+        with pytest.raises(backup.BackupRefused, match="another process has .*open.*nothing in .* was replaced"):
+            backup.restore_backup(out, target, force=True)
+        assert len(holders) == 1
+        assert not database.with_name(database.name + backup.PARTIAL_SUFFIX).exists()
+    finally:
+        for holder in holders:
+            holder.end()
+    monkeypatch.setattr(backup, "verify_backup", verify)
+    engine = make_engine(database)
+    try:
+        assert _count(engine, "older.store") == 1 and _count(engine, "pair.first") == 0
+    finally:
+        engine.dispose()
+    assert backup.restore_backup(out, target, force=True)["replaced_database"]
+
+
+def test_a_restore_asks_about_the_web_ui_and_leases_again_before_it_replaces(taken, tmp_path, monkeypatch):
+    out, _source = taken
+    target = tmp_path / "target"
+    repo = _existing_home(target)
+    repo.engine.dispose()
+    verify = backup.verify_backup
+
+    def web_ui_started_during_verification(directory, say=None):
+        (target / backup.WEB_PID_FILE).write_text(f"{os.getpid()}\n", encoding="ascii")
+        return verify(directory)
+
+    monkeypatch.setattr(backup, "verify_backup", web_ui_started_during_verification)
+    with pytest.raises(backup.BackupRefused, match=f"web UI.*pid {os.getpid()}.*nothing in .* was replaced"):
+        backup.restore_backup(out, target, force=True)
+    (target / backup.WEB_PID_FILE).unlink()
+
+    def hunt_started_during_verification(directory, say=None):
+        started = open_repo(Settings(home=target))
+        started.create_hunt("h7", {}, "d", "t")
+        with started.engine.begin() as connection:
+            connection.exec_driver_sql("UPDATE hunt SET lease_until = ? WHERE id = 'h7'",
+                                       ((datetime.now(UTC) + timedelta(minutes=5)).replace(tzinfo=None),))
+        started.engine.dispose()
+        return verify(directory)
+
+    monkeypatch.setattr(backup, "verify_backup", hunt_started_during_verification)
+    with pytest.raises(backup.BackupRefused, match="active lease.*h7.*nothing in .* was replaced"):
+        backup.restore_backup(out, target, force=True)
+    engine = make_engine(target / "db" / "romulus.db")
+    try:
+        assert _count(engine, "older.store") == 1
+    finally:
+        engine.dispose()
+
+
+def test_a_database_that_cannot_be_copied_in_is_a_refusal_that_replaces_nothing(taken, tmp_path, monkeypatch, capsys):
+    out, _source = taken
+    target = tmp_path / "target"
+    repo = _existing_home(target)
+    repo.engine.dispose()
+    copy = backup.copy_file
+
+    def no_room(source, destination, chunk_bytes=backup.CHUNK_BYTES):
+        if destination.name.startswith("romulus.db"):
+            Path(destination).write_bytes(b"partial")
+            raise backup.TargetWriteError(errno.ENOSPC, "No space left on device", str(destination))
+        return copy(source, destination, chunk_bytes)
+
+    monkeypatch.setattr(backup, "copy_file", no_room)
+    assert cli.main(["db", "restore", str(out), "--home", str(target), "--force"]) == cli.EXIT_FAIL
+    error = capsys.readouterr().err
+    assert "could not be copied into" in error and "No space left" in error and "Traceback" not in error
+    assert not (target / "db" / ("romulus.db" + backup.PARTIAL_SUFFIX)).exists()
+    monkeypatch.setattr(backup, "copy_file", copy)
+    engine = make_engine(target / "db" / "romulus.db")
+    try:
+        assert _count(engine, "older.store") == 1
+    finally:
+        engine.dispose()
+
+
+# ---------------------------------------------------------------- the source's write-ahead log
+
+def _writes_between_steps(monkeypatch, engine, limit=2000):
+    """Make every step of the database copy be followed by a commit to the source, as a busy hunt would."""
+    snapshot = backup.snapshot_database
+    commits = []
+
+    def with_a_writer(source, target, *, step_pages, progress=None):
+        def step(done, total, page_size):
+            assert len(commits) < limit, "the copy does not end"
+            _pair(engine, 100_000 + len(commits))
+            commits.append(done)
+            if progress is not None:
+                progress(done, total, page_size)
+        return snapshot(source, target, step_pages=step_pages, progress=step)
+
+    monkeypatch.setattr(backup, "snapshot_database", with_a_writer)
+    return commits
+
+
+def _low_source_volume(monkeypatch, root, free=0):
+    """The volume of the home's database reports `free` bytes free; every other volume its real figure."""
+    real = backup._free_bytes
+    monkeypatch.setattr(backup, "_free_bytes",
+                        lambda path: free if Path(path) == (root / "db").resolve() else real(path))
+    monkeypatch.setattr(backup, "SOURCE_HEADROOM", 0)
+
+
+def test_a_backup_stops_itself_when_the_write_ahead_log_grows_on_a_volume_at_its_reserve(home, tmp_path, monkeypatch):
+    root, repo, _password = home
+    with repo.engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+    commits = _writes_between_steps(monkeypatch, repo.engine)
+    _low_source_volume(monkeypatch, root)
+    before = _count(repo.engine, "pair.first")
+    with pytest.raises(backup.BackupRefused, match="write-ahead log grew from .* MB to .* MB.*cut back") as stopped:
+        backup.create_backup(root, tmp_path / "out", step_pages=2, source_reserve=1024 * 1024,
+                             wal_allowance=64 * 1024)
+    assert "0.0 GB free" in str(stopped.value)
+    assert 0 < len(commits) < 200                    # stopped soon after the log outgrew its allowance
+    assert not (tmp_path / "out").exists()           # what the stopped backup wrote is gone
+    # the source is as usable as before: the copy's snapshot is released (a checkpoint runs to the end, the log is
+    # emptied), writes go on, and nothing is damaged
+    with repo.engine.connect() as connection:
+        busy, _log, _checkpointed = connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").one()
+    assert busy == 0 and (root / "db" / "romulus.db-wal").stat().st_size == 0
+    _pair(repo.engine, 999_999)
+    assert _count(repo.engine, "pair.first") == before + len(commits) + 1
+    assert integrity_check(repo.engine) == "ok"
+
+    # an empty directory the operator made is emptied again, not removed
+    (tmp_path / "made").mkdir()
+    with pytest.raises(backup.BackupRefused, match="write-ahead log grew"):
+        backup.create_backup(root, tmp_path / "made", step_pages=2, source_reserve=1024 * 1024,
+                             wal_allowance=64 * 1024)
+    assert (tmp_path / "made").is_dir() and not any((tmp_path / "made").iterdir())
+
+
+def test_a_low_volume_does_not_stop_a_backup_that_adds_nothing_to_it(home, tmp_path, monkeypatch):
+    root, repo, _password = home
+    _low_source_volume(monkeypatch, root)
+    # no writer: the log does not grow, so a store on a full volume can still be backed up to another one
+    done = backup.create_backup(root, tmp_path / "idle", step_pages=2, source_reserve=1024 * 1024,
+                                wal_allowance=64 * 1024)
+    assert done["source_wal_bytes"]["peak"] - done["source_wal_bytes"]["start"] <= 64 * 1024
+    # a writer, but growth within the allowance (the log's own usual size) is not the backup's doing
+    commits = _writes_between_steps(monkeypatch, repo.engine)
+    done = backup.create_backup(root, tmp_path / "busy", step_pages=2, source_reserve=1024 * 1024)
+    assert commits and done["source_wal_bytes"]["peak"] > done["source_wal_bytes"]["start"]
+    build = (tmp_path / "busy" / "BUILD").read_text(encoding="utf-8")
+    for key in ("source_wal_bytes_start", "source_wal_bytes_peak", "source_wal_bytes_end"):
+        assert f"{key}: " in build
+    assert f"source_wal_bytes_peak: {done['source_wal_bytes']['peak']}" in build
+
+
+def test_room_on_the_source_volume_does_not_stop_a_backup_under_a_writer(home, tmp_path, monkeypatch):
+    root, repo, _password = home
+    commits = _writes_between_steps(monkeypatch, repo.engine)
+    real = backup._free_bytes
+    monkeypatch.setattr(backup, "_free_bytes",
+                        lambda path: 2**50 if Path(path) == (root / "db").resolve() else real(path))
+    done = backup.create_backup(root, tmp_path / "out", step_pages=2, source_reserve=2**30, wal_allowance=1024)
+    assert len(commits) >= 50 and done["source_wal_bytes"]["peak"] - done["source_wal_bytes"]["start"] > 1024
+
+
+def test_a_backup_onto_the_stores_own_volume_must_leave_the_reserve_free(home, tmp_path):
+    root, _repo, _password = home
+    with pytest.raises(backup.BackupRefused, match="on the volume of the store itself.*another volume"):
+        backup.create_backup(root, tmp_path / "out", source_reserve=2**60)
+    assert not (tmp_path / "out").exists()
+    assert backup.create_backup(root, tmp_path / "out", source_reserve=1)["files"] == 5
+
+
+# ---------------------------------------------------------------- what is written, and what is left out
+
+def test_a_target_that_cannot_be_written_stops_the_backup(home, tmp_path, monkeypatch, capsys):
+    root, _repo, _password = home
+    copy = backup.copy_file
+
+    def target_full(source, destination, chunk_bytes=backup.CHUNK_BYTES):
+        if source.name == "1.md":
+            raise backup.TargetWriteError(errno.ENOSPC, "No space left on device", str(destination))
+        return copy(source, destination, chunk_bytes)
+
+    monkeypatch.setattr(backup, "copy_file", target_full)
+    with pytest.raises(backup.BackupRefused, match=r"1\.md could not be written \(No space left on device\).*removed"):
+        backup.create_backup(root, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+    env = tmp_path / "home.env"
+    env.write_text(f"ROMULUS_HOME={root.as_posix()}\n", encoding="utf-8")
+    monkeypatch.delenv("ROMULUS_HOME", raising=False)
+    assert cli.main(["--env-file", str(env), "db", "backup", str(tmp_path / "out")]) == cli.EXIT_FAIL
+    assert "could not be written" in capsys.readouterr().err and not (tmp_path / "out").exists()
+
+
+def test_a_source_file_that_cannot_be_read_is_named_by_the_backup_and_by_the_restore(home, tmp_path, monkeypatch):
+    root, _repo, _password = home
+    copy = backup.copy_file
+
+    def unreadable(source, destination, chunk_bytes=backup.CHUNK_BYTES):
+        if source.name == "1.md":
+            raise OSError(errno.EIO, "Input/output error", str(source))
+        return copy(source, destination, chunk_bytes)
+
+    monkeypatch.setattr(backup, "copy_file", unreadable)
+    done = backup.create_backup(root, tmp_path / "out")
+    monkeypatch.setattr(backup, "copy_file", copy)
+    assert done["not_copied"] == 1 and done["files"] == 4
+    assert any("1.md" in note and "cannot be read: Input/output error" in note for note in done["notes"])
+    build = (tmp_path / "out" / "BUILD").read_text(encoding="utf-8")
+    assert "files_not_copied: 1\n" in build and "not_copied: " in build and "1.md (cannot be read" in build
+    assert not (tmp_path / "out" / "reports" / "h1" / "1.md").exists()
+    restored = backup.restore_backup(tmp_path / "out", tmp_path / "new")
+    assert any("taken without 1 file(s)" in note and "1.md (cannot be read" in note for note in restored["notes"])
+
+
+class _ShortWrites:
+    """A file that takes at most a third of what it is given in one call, as a pipe or a full disk may."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def write(self, data):
+        return self.raw.write(bytes(data[:max(1, len(data) // 3)]))
+
+    def fileno(self):
+        return self.raw.fileno()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.raw.close()
+
+
+def test_a_short_write_never_leaves_a_shorter_copy_under_the_sources_checksum(tmp_path, monkeypatch):
+    source = tmp_path / "source.bin"
+    source.write_bytes(os.urandom(300_000))
+    fdopen = os.fdopen
+    monkeypatch.setattr(backup.os, "fdopen", lambda descriptor, *args, **kw: _ShortWrites(fdopen(descriptor, *args, **kw)))
+    digest, size = backup.copy_file(source, tmp_path / "copy.bin", chunk_bytes=65536)
+    monkeypatch.undo()
+    assert (tmp_path / "copy.bin").read_bytes() == source.read_bytes()
+    assert (digest, size) == (hashlib.sha256(source.read_bytes()).hexdigest(), 300_000)
+
+
+def test_a_write_failure_and_a_read_failure_are_told_apart(tmp_path):
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 10)
+    with pytest.raises(backup.TargetWriteError):
+        backup.copy_file(source, tmp_path / "no-such-directory" / "copy.bin")
+    with pytest.raises(OSError) as missing:
+        backup.copy_file(tmp_path / "absent.bin", tmp_path / "copy.bin")
+    assert not isinstance(missing.value, backup.TargetWriteError)
+
+
+def test_files_the_report_writer_has_not_finished_are_left_out(home, tmp_path):
+    root, _repo, _password = home
+    reports = root / "reports" / "h1"
+    for name in (".report-k3j2.tmp", ".fleet-9x.tmp", ".visibility-ab.tmp"):
+        (reports / name).write_bytes(b"half a file")
+    (reports / "notes.tmp").write_bytes(b"an operator's own file")
+    done = backup.create_backup(root, tmp_path / "out")
+    copied = _files(tmp_path / "out" / "reports")
+    assert copied == {"h1/1.json", "h1/1.md", "h1/notes.tmp"}
+    assert done["in_flight_left_out"] == 3 and done["not_copied"] == 0
+    assert any("3 report file(s) were still being written" in note for note in done["notes"])
+    assert "files_in_flight_left_out: 3" in (tmp_path / "out" / "BUILD").read_text(encoding="utf-8")
+    restored = backup.restore_backup(tmp_path / "out", tmp_path / "new")
+    assert any("3 report file(s) were still being written" in note for note in restored["notes"])
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX permission bits")
+def test_an_empty_target_directory_that_exists_is_made_private(home, tmp_path):
+    root, _repo, _password = home
+    target = tmp_path / "out"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    backup.create_backup(root, target)
+    assert _mode(target) == 0o700
+
+
+def test_a_checksum_list_that_is_not_text_of_lines_is_refused_with_a_message(taken, tmp_path):
+    out, _source = taken
+    listing = out / backup.SUMS_NAME
+    original = listing.read_bytes()
+    for content, message in ((original.replace(b"\n", b"\r\n"), "carriage return"),
+                             (original + b"\xff\xfe not text\n", "not UTF-8 text"),
+                             (original + b"0" * 64 + b"  reports/" + b"a" * 9000 + b"\n", "longer than a checksum line"),
+                             (original + b"0" * 64 + b"  reports/a\x00b\n", "not a file a ROMULUS backup holds")):
+        listing.write_bytes(content)
+        with pytest.raises(backup.BackupRefused, match=message):
+            backup.restore_backup(out, tmp_path / "new")
+        assert not (tmp_path / "new").exists()
+    listing.write_bytes(original)
+    assert backup.restore_backup(out, tmp_path / "new")["integrity_check"] == "ok"
+
+
+def test_side_files_left_in_a_home_without_a_database_are_not_read_against_the_restored_one(taken, tmp_path):
+    out, _source = taken
+    target = tmp_path / "target"
+    (target / "db").mkdir(parents=True)
+    database = target / "db" / "romulus.db"
+    for suffix in ("-wal", "-shm"):
+        database.with_name(database.name + suffix).write_bytes(b"left by a database that is gone" * 100)
+    done = backup.restore_backup(out, target)
+    assert not done["replaced_database"]
+    assert not database.with_name(database.name + "-wal").exists()
+    assert not database.with_name(database.name + "-shm").exists()
+    engine = make_engine(database)
+    try:
+        assert integrity_check(engine) == "ok" and _count(engine, "pair.first") == 150
+    finally:
+        engine.dispose()

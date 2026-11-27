@@ -602,6 +602,7 @@ def check_web_tls(s: Settings, posix: bool | None = None) -> Check:
                                         "for built-in TLS, or neither")
     try:
         web_exposure.trusted_proxies(s)
+        web_exposure.hsts_seconds(s)
         state = web_exposure.plaintext_state(s)
     except ValueError as exc:
         return Check("web.tls", "fail", str(exc))
@@ -609,7 +610,8 @@ def check_web_tls(s: Settings, posix: bool | None = None) -> Check:
         problems = web_exposure.tls_file_problems(s, posix)
         if problems:
             return Check("web.tls", "fail", "; ".join(problems) + "; `romulus web` refuses to start")
-        return Check("web.tls", "ok", f"built-in TLS on {s.web_bind}, TLS 1.2 or later")
+        return Check("web.tls", "ok", f"built-in TLS on {s.web_bind}, TLS 1.2 or later; "
+                                      f"{web_exposure.hsts_summary(s)}")
     if state == "loopback":
         proxies = web_exposure.trusted_proxies(s)
         missing = [name for name, value in (("ROMULUS_WEB_TRUSTED_PROXIES (the proxy's address)", proxies),
@@ -618,7 +620,8 @@ def check_web_tls(s: Settings, posix: bool | None = None) -> Check:
         if not missing:
             return Check("web.tls", "ok", f"{detail}, set up for a TLS reverse proxy in front: forwarded headers are "
                                           f"trusted from {', '.join(proxies)} (ROMULUS_WEB_TRUSTED_PROXIES) and the "
-                                          "session cookie is marked Secure (ROMULUS_COOKIE_SECURE=1)")
+                                          "session cookie is marked Secure (ROMULUS_COOKIE_SECURE=1); "
+                                          f"{web_exposure.hsts_summary(s)}")
         return Check("web.tls", "ok", f"{detail}; to reach it from other machines, use built-in TLS or put a TLS "
                                       f"reverse proxy in front and set {' and '.join(missing)}")
     if state == "allowed":

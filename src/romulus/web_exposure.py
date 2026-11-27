@@ -15,8 +15,13 @@ PLAINTEXT_SWITCH = "ROMULUS_WEB_ALLOW_PLAINTEXT=1"
 # The oldest protocol version built-in TLS accepts. ROMULUS sets it on its own context, so it holds on a host whose
 # OpenSSL configuration would allow older versions.
 TLS_FLOOR = ssl.TLSVersion.TLSv1_2
-# One year, for this host only: the UI may share a domain with services that are not served over HTTPS.
-HSTS_VALUE = "max-age=31536000"
+# Strict-Transport-Security max-age when ROMULUS_WEB_HSTS does not set one: a day. A browser that has trusted the
+# certificate applies the header to the host name on every port, not only this one, so plain-HTTP tools reached by
+# the same name (a packet viewer, a dashboard) are upgraded to HTTPS for as long as it lasts. A day keeps a
+# mistake short; a site whose host serves nothing over plain HTTP can raise it, and any site can turn it off.
+HSTS_DEFAULT_SECONDS = 86_400
+HSTS_MAX_SECONDS = 63_072_000         # two years, the longest any browser list asks for
+HSTS_SETTING = "ROMULUS_WEB_HSTS"
 
 
 def bind_address(s: Settings) -> tuple[str, int]:
@@ -94,6 +99,7 @@ def refusal(s: Settings, posix: bool | None = None) -> str | None:
         return "set both ROMULUS_WEB_TLS_CERT and ROMULUS_WEB_TLS_KEY for built-in TLS, or neither"
     try:
         trusted_proxies(s)
+        hsts_seconds(s)
         state = plaintext_state(s)
     except ValueError as exc:
         return str(exc)
@@ -168,12 +174,37 @@ def run(config) -> bool:
     return bool(server.started)
 
 
+def hsts_seconds(s: Settings) -> int | None:
+    """The Strict-Transport-Security max-age ROMULUS_WEB_HSTS asks for: a number of seconds (HSTS_DEFAULT_SECONDS
+    when it is not set; 0 tells browsers to forget an earlier header), or None for `off`. Raises ValueError for
+    anything else."""
+    value = s.web_hsts.strip().lower()
+    if not value:
+        return HSTS_DEFAULT_SECONDS
+    if value == "off":
+        return None
+    if value.isascii() and value.isdigit() and len(value) <= 9 and int(value) <= HSTS_MAX_SECONDS:
+        return int(value)
+    raise ValueError(f"{HSTS_SETTING} must be off or a number of seconds from 0 to {HSTS_MAX_SECONDS}, not "
+                     f"{s.web_hsts!r}")
+
+
 def strict_transport_security(s: Settings) -> str | None:
     """The Strict-Transport-Security value to send, or None. Sent only when every browser reaches the UI over HTTPS:
-    under built-in TLS, or under ROMULUS_COOKIE_SECURE=1 (the operator's statement that a TLS proxy is in front). On
-    any other plain-HTTP setup it is not sent: a browser must never be told to insist on HTTPS for a host that does
-    not offer it."""
-    return HSTS_VALUE if s.web_tls_enabled or s.web_cookie_secure else None
+    under built-in TLS, or under ROMULUS_COOKIE_SECURE=1 (the operator's statement that a TLS proxy is in front),
+    and not when ROMULUS_WEB_HSTS turns it off. On any other plain-HTTP setup it is not sent: a browser must never
+    be told to insist on HTTPS for a host that does not offer it. No includeSubDomains: the UI may share a domain
+    with services that are not served over HTTPS."""
+    if not (s.web_tls_enabled or s.web_cookie_secure):
+        return None
+    seconds = hsts_seconds(s)
+    return None if seconds is None else f"max-age={seconds}"
+
+
+def hsts_summary(s: Settings) -> str:
+    """How doctor describes the header: its value, or that it is off."""
+    value = strict_transport_security(s)
+    return f"Strict-Transport-Security {value}" if value else f"Strict-Transport-Security off ({HSTS_SETTING})"
 
 
 def cookie_secure(s: Settings, scheme: str) -> bool:

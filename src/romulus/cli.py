@@ -633,21 +633,31 @@ def _say(message: str) -> None:
 
 
 def _db_backup(args) -> int:
-    """`db backup <dir>`: nothing in the home is written (no migration, no audit record)."""
+    """`db backup <dir>`: ROMULUS writes nothing in the home (no migration, no audit record)."""
+    from romulus.hunt.sweep import state_budget
     from romulus.store import backup
     env = _env_file(args)
     s = load_settings(env)
+    # What a hunt needs left free on the volume of the database: the reserve its sweep keeps on the stage volume
+    # (ROMULUS_STATE_DISK_RESERVE_GB, or 15% of the volume when that is more), since the stage is on this volume
+    # unless ROMULUS_STAGE_DIR moves it. The copy's write-ahead log growth stops short of it.
+    reserve = state_budget(s, s.db_path.parent).reserve
     try:
         with backup.private_umask():
-            done = backup.create_backup(s.home, Path(args.directory), env_file=env, with_env=args.with_env, say=_say)
-    except backup.BackupRefused as exc:
+            done = backup.create_backup(s.home, Path(args.directory), env_file=env, with_env=args.with_env, say=_say,
+                                        source_reserve=reserve)
+    except (backup.BackupRefused, OSError) as exc:
         print(f"romulus db backup: {exc}", file=sys.stderr)
         return EXIT_FAIL
     if args.json:
         print(json.dumps(done, indent=2))
         return EXIT_OK
+    log = done["source_wal_bytes"]
     print(f"backup written to {done['directory']}: {done['files']} file(s), {done['bytes'] / 1e6:,.0f} MB; the "
-          f"database copy passed quick_check; checksums are in {backup.SUMS_NAME}")
+          f"database copy passed SQLite's full integrity check ({done['check_seconds']:,.0f} s); checksums are in "
+          f"{backup.SUMS_NAME}")
+    print(f"the store's write-ahead log was {log['start'] / 1e6:,.0f} MB when the copy began, at most "
+          f"{log['peak'] / 1e6:,.0f} MB during it and {log['end'] / 1e6:,.0f} MB when it ended")
     for note in done["notes"]:
         print(f"NOTE: {note}")
     if done["env_included"]:
@@ -662,7 +672,7 @@ def _db_restore(args) -> int:
     try:
         with backup.private_umask():
             done = backup.restore_backup(Path(args.directory), home, force=args.force, say=_say)
-    except backup.BackupRefused as exc:
+    except (backup.BackupRefused, OSError) as exc:
         print(f"romulus db restore: {exc}", file=sys.stderr)
         return EXIT_FAIL
     if args.json:
@@ -892,14 +902,14 @@ def main(argv: list[str] | None = None) -> int:
     dp = sub.add_parser("db", help="database maintenance")
     dp.add_argument("action", choices=["compact", "backup", "restore"],
                     help="compact: return space freed by deleted hunts to the disk. backup <dir>: copy the database "
-                         "(one consistent snapshot, taken while the web UI or a hunt runs), the reports and the "
-                         "site file into a new directory, with checksums. restore <dir> --home <home>: verify a "
-                         "backup and put it into a home")
+                         "(one consistent snapshot, taken while the web UI or a hunt runs, then checked in full), "
+                         "the reports and the site file into a new directory, with checksums. restore <dir> --home "
+                         "<home>: verify a backup and put it into a home that no process is using")
     dp.add_argument("directory", nargs="?", help="backup: a new or empty directory to write; restore: the backup")
     dp.add_argument("--home", help="restore: the ROMULUS home to restore into (it may be new)")
     dp.add_argument("--force", action="store_true",
-                    help="restore: replace the database the home already has (never while a hunt or the web UI of "
-                         "that home is running)")
+                    help="restore: replace the database the home already has (never while a hunt, the web UI or "
+                         "any other process is using that home)")
     dp.add_argument("--with-env", action="store_true",
                     help="backup: also copy the .env file (mode 600). The backup then holds every secret")
     args = p.parse_args(argv)

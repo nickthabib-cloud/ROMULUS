@@ -170,7 +170,7 @@ def _web(tmp_path, monkeypatch, lines, *, started=True):
                               f"ROMULUS_SECRET_KEY={secrets.token_urlsafe(32)}", *lines]) + "\n", encoding="utf-8")
     for name in ("ROMULUS_HOME", "ROMULUS_SECRET_KEY", "ROMULUS_WEB_BIND", "ROMULUS_WEB_TLS_CERT",
                  "ROMULUS_WEB_TLS_KEY", "ROMULUS_WEB_ALLOW_PLAINTEXT", "ROMULUS_WEB_TRUSTED_PROXIES",
-                 "ROMULUS_COOKIE_SECURE"):
+                 "ROMULUS_COOKIE_SECURE", "ROMULUS_WEB_HSTS"):
         monkeypatch.delenv(name, raising=False)
     ran = []
     monkeypatch.setattr(serve, "run", lambda config: ran.append(config) or started)
@@ -223,22 +223,56 @@ def test_web_reports_tls_files_it_cannot_use_as_a_message(tmp_path, monkeypatch,
 
 # ---------------------------------------------------------------- Strict-Transport-Security
 
-@pytest.mark.parametrize("extra, sent", [
-    ({}, False),
-    ({"web_bind": "0.0.0.0:8443", "web_allow_plaintext": True}, False),
-    ({"web_trusted_proxies": "127.0.0.1"}, False),
-    ({"web_cookie_secure": True}, True),
-    ({"web_tls_cert": "cert.pem", "web_tls_key": "key.pem"}, True),
+TLS_ON = {"web_tls_cert": "cert.pem", "web_tls_key": "key.pem"}
+
+
+@pytest.mark.parametrize("extra, value", [
+    ({}, None),
+    ({"web_bind": "0.0.0.0:8443", "web_allow_plaintext": True}, None),
+    ({"web_trusted_proxies": "127.0.0.1"}, None),
+    # a day by default: a browser applies the header to the host name on every port
+    ({"web_cookie_secure": True}, "max-age=86400"),
+    (TLS_ON, "max-age=86400"),
+    # the setting raises or shortens it, or turns it off; it never turns it on where the UI is plain HTTP
+    ({**TLS_ON, "web_hsts": "31536000"}, "max-age=31536000"),
+    ({**TLS_ON, "web_hsts": " 3600 "}, "max-age=3600"),
+    ({**TLS_ON, "web_hsts": "0"}, "max-age=0"),
+    ({**TLS_ON, "web_hsts": "off"}, None),
+    ({"web_cookie_secure": True, "web_hsts": "OFF"}, None),
+    ({"web_hsts": "31536000"}, None),
+    ({"web_bind": "0.0.0.0:8443", "web_allow_plaintext": True, "web_hsts": "600"}, None),
 ])
-def test_hsts_is_sent_only_under_tls_or_the_secure_cookie_setting(tmp_path, extra, sent):
+def test_hsts_is_sent_only_under_tls_or_the_secure_cookie_setting(tmp_path, extra, value):
     s = _settings(tmp_path, **extra)
-    assert (serve.strict_transport_security(s) == "max-age=31536000") is sent
+    assert serve.strict_transport_security(s) == value
     client = TestClient(web.create_app(s))
     for path in ("/login", "/static/missing.css", "/"):
         response = client.get(path, follow_redirects=False)
-        assert response.headers.get("strict-transport-security") == ("max-age=31536000" if sent else None), path
+        assert response.headers.get("strict-transport-security") == value, path
         assert response.headers["x-content-type-options"] == "nosniff"
     assert "Strict-Transport-Security" not in web.SECURITY_HEADERS       # never unconditional
+
+
+@pytest.mark.parametrize("bad", ["forever", "-1", "1.5", "63072001", "99999999999999999999", "on", "1 day",
+                                 "\u0661\u0662"])
+def test_a_malformed_hsts_setting_is_refused_by_the_server_and_failed_by_doctor(tmp_path, monkeypatch, capsys, bad):
+    s = _settings(tmp_path, web_hsts=bad)
+    with pytest.raises(ValueError, match="ROMULUS_WEB_HSTS must be off or a number of seconds"):
+        serve.hsts_seconds(s)
+    assert "ROMULUS_WEB_HSTS must be off or a number of seconds from 0 to 63072000" in serve.refusal(s)
+    check = doctor.check_web_tls(s)
+    assert check.status == "fail" and "ROMULUS_WEB_HSTS" in check.detail
+    code, ran = _web(tmp_path, monkeypatch, ["ROMULUS_WEB_BIND=127.0.0.1:8443", f"ROMULUS_WEB_HSTS={bad}"])
+    assert code == cli.EXIT_FAIL and not ran and "romulus web: ROMULUS_WEB_HSTS" in capsys.readouterr().err
+
+
+def test_the_hsts_setting_is_read_from_the_env_file(tmp_path):
+    from romulus.config import load_settings
+    env = tmp_path / "x.env"
+    env.write_text("ROMULUS_COOKIE_SECURE=1\nROMULUS_WEB_HSTS=off\n", encoding="utf-8")
+    s = load_settings(env, environ={})
+    assert s.web_hsts == "off" and serve.hsts_seconds(s) is None and serve.strict_transport_security(s) is None
+    assert serve.hsts_seconds(_settings(tmp_path)) == serve.HSTS_DEFAULT_SECONDS == 86400
 
 
 # ---------------------------------------------------------------- doctor texts
@@ -260,14 +294,17 @@ def test_doctor_names_the_proxy_settings_on_a_plain_loopback_bind(tmp_path):
                                           web_cookie_secure=True))
     assert both.status == "ok" and "TLS reverse proxy" in both.detail
     assert "127.0.0.1, 10.0.0.7 (ROMULUS_WEB_TRUSTED_PROXIES)" in both.detail
-    assert "marked Secure (ROMULUS_COOKIE_SECURE=1)" in both.detail
+    assert "marked Secure (ROMULUS_COOKIE_SECURE=1); Strict-Transport-Security max-age=86400" in both.detail
 
 
 def test_doctor_says_which_tls_versions_built_in_tls_serves(tmp_path):
     cert, key = _placeholders(tmp_path)
     tls = _settings(tmp_path, web_bind="0.0.0.0:8443", web_tls_cert=str(cert), web_tls_key=str(key))
     check = doctor.check_web_tls(tls, posix=False)
-    assert check.status == "ok" and check.detail == "built-in TLS on 0.0.0.0:8443, TLS 1.2 or later"
+    assert check.status == "ok" and check.detail == ("built-in TLS on 0.0.0.0:8443, TLS 1.2 or later; "
+                                                     "Strict-Transport-Security max-age=86400")
+    off = doctor.check_web_tls(tls.model_copy(update={"web_hsts": "off"}), posix=False)
+    assert off.status == "ok" and off.detail.endswith("Strict-Transport-Security off (ROMULUS_WEB_HSTS)")
 
 
 SUMMARY = "Internal networks:"
