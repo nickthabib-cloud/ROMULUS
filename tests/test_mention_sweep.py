@@ -41,8 +41,12 @@ from romulus.sources.models import Window
 from romulus.sources.profile import contract_from_types
 from romulus.store.db import make_engine, migrate
 from romulus.store.repo import Repo
+from tests.cost_support import reference_cpu
 
 FIXTURES = Path(__file__).parent / "data" / "mentions"
+# The most CPU a scan of 20,000 distinct matching lines may cost, in reference passes (`tests.cost_support`): it costs
+# under 50; this is about the 2,000 lines a second a quiet host must sustain.
+FLOOD_PASSES = 130
 T0 = datetime(2024, 11, 18, 14, 0, tzinfo=UTC)
 WINDOW = Window(start=T0, end=T0 + timedelta(minutes=5))
 TARGET = "logs-linux-x"
@@ -515,7 +519,8 @@ def test_a_flood_of_distinct_matching_lines_keeps_the_stage_bounded_and_counts_e
     began = time.process_time()
     for start in range(0, count, 2_000):
         scanner.scan(TARGET, CONTRACT, batch[start:start + 2_000], None)
-    rate = count / max(time.process_time() - began, 1e-9)
+    # the scan's CPU time in reference passes of CPU time, so a contended or throttled host slows both alike
+    passes = (time.process_time() - began) / reference_cpu()
     summary = scanner.summary()
     assert summary["lines_matched"] == count and summary["groups_kept"] == 100
     assert summary["lines_not_kept"] == count - 100                 # every line counted exactly
@@ -523,7 +528,8 @@ def test_a_flood_of_distinct_matching_lines_keeps_the_stage_bounded_and_counts_e
     with scanner.db as db:
         assert db.execute("SELECT count(*) FROM gone").fetchone()[0] <= 500
         assert db.execute("SELECT count(*) FROM seen").fetchone()[0] <= 300
-    assert rate > 2_000, rate
+    print(f"{count} matching lines scanned in {passes:.1f} reference passes")
+    assert passes <= FLOOD_PASSES, passes
     kept = sum(row[3] for row in scanner.ranked())
     assert kept + summary["lines_not_kept"] == count
     scanner.close()
