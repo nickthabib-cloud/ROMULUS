@@ -47,6 +47,9 @@ FIXTURES = Path(__file__).parent / "data" / "mentions"
 # The most CPU a scan of 20,000 distinct matching lines may cost, in reference passes (`tests.cost_support`): it costs
 # under 50; this is about the 2,000 lines a second a quiet host must sustain.
 FLOOD_PASSES = 130
+# The most CPU a stream of 200,000 lines may cost, in reference passes: it costs about 220; this is about the 5,000
+# lines a second a quiet host must sustain.
+STREAM_PASSES = 500
 T0 = datetime(2024, 11, 18, 14, 0, tzinfo=UTC)
 WINDOW = Window(start=T0, end=T0 + timedelta(minutes=5))
 TARGET = "logs-linux-x"
@@ -922,7 +925,9 @@ def test_a_streamed_hunt_keeps_memory_bounded_and_counts_every_line(tmp_path):
     assert summary["lines_scanned"] == 200_000 and summary["lines_matched"] == 400
     assert summary["groups_kept"] <= 5_000
     assert peak < 64 * 2**20, peak
-    assert rate > 5_000, rate
+    # the scan's CPU time in reference passes of CPU time, so a contended or throttled host slows both alike
+    passes = 200_000 / rate / reference_cpu()
+    assert passes <= STREAM_PASSES, passes
 
 
 @pytest.mark.slow
