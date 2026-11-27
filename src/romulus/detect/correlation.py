@@ -854,6 +854,7 @@ class InterpreterExternalConnection(Playbook):
         if match.proposed_lane == "high" and all(o == Outcome.failure for o in info["outcomes"]):
             match.proposed_lane = "lead"
             notes.append("lane lowered to lead: every connect() call failed")
+        match.outcome_judged = True
         match.entities = [("host", host, "host"), *(("ip", ip, "dst") for ip in sorted(info["dests"]))]
         match.notes.extend(notes)
         match.claim = f"Group {key} recorded {info['count']} external connection call(s). " + match.notes[0]

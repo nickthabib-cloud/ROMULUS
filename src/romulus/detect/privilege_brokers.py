@@ -766,11 +766,31 @@ _WRAPPER_VALUES = {
     "stdbuf": ({"-i", "-o", "-e"}, 0),
     "chrt": (set(), 1),
     "taskset": ({"-c"}, 0),
-    "xargs": ({"-n", "-I", "-i", "-d", "-P", "-L", "-l", "-s", "-E", "-e", "-a", "--arg-file"}, 0),
+    "xargs": ({"-n", "-I", "-i", "-d", "-P", "-L", "-l", "-s", "-E", "-e", "-a"}, 0),
     "nohup": (set(), 0), "setsid": (set(), 0), "time": ({"-f", "-o"}, 0), "command": (set(), 0),
     "exec": ({"-a"}, 0), "busybox": (set(), 0), "sudo": ({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}, 0),
     "doas": ({"-u", "-C"}, 0), "pkexec": ({"--user"}, 0),
 }
+
+
+_XARGS_VALUED = "adEILnPseil"        # xargs's short options that take a value (attached or the next word)
+
+
+def _xargs_option(rest: list[str]) -> tuple[list[str], str]:
+    """Steps over the xargs option at rest[0] (a cluster such as `-0a FILE`, or `--arg-file=FILE`) and its value;
+    returns the words after it and the file it reads its input from ('' when the option is not -a/--arg-file)."""
+    word = rest[0]
+    if word.startswith("--"):
+        key, sep, value = word.partition("=")
+        if key == "--arg-file":
+            return (rest[1:], value) if sep else (rest[2:], rest[1] if len(rest) > 1 else "")
+        return rest[1:], ""
+    for k, flag in enumerate(word[1:], start=1):
+        if flag in _XARGS_VALUED:
+            attached = word[k + 1:]
+            value = attached or (rest[1] if len(rest) > 1 else "")
+            return (rest[1:] if attached else rest[2:]), (value if flag == "a" else "")
+    return rest[1:], ""
 
 
 def _unwrap(words: list[str], reads: list[str] | None = None) -> list[str]:
@@ -783,15 +803,11 @@ def _unwrap(words: list[str], reads: list[str] | None = None) -> list[str]:
         rest = words[1:]
         while rest:
             word = rest[0]
-            if name == "xargs" and reads is not None:
-                if word in ("-a", "--arg-file") and len(rest) > 1:
-                    reads.append(rest[1])
-                elif word.startswith("--arg-file="):
-                    reads.append(word.split("=", 1)[1])
-                elif word.startswith("-a") and len(word) > 2 and not word.startswith("--"):
-                    reads.append(word[2:])
-            env_assignment = name == "env" and "=" in word and not word.startswith("-")
-            if env_assignment or name == "xargs" and word.startswith(("--arg-file=", "-a")) and word not in valued:
+            if name == "xargs" and word.startswith("-") and word != "-":
+                rest, read = _xargs_option(rest)
+                if read and reads is not None:
+                    reads.append(read)
+            elif name == "env" and "=" in word and not word.startswith("-"):
                 rest = rest[1:]
             elif word.startswith("-") and word != "-":
                 rest = rest[2:] if word in valued else rest[1:]
@@ -803,13 +819,14 @@ def _unwrap(words: list[str], reads: list[str] | None = None) -> list[str]:
     return words
 
 
-def _statements(words: list[str], cwd=None) -> list[list[str]]:
+def _statements(words: list[str], cwd=None, selected: dict[str, str] | None = None) -> list[list[str]]:
     """A logged command as statements. A shell's `-c` script (sudo logs the words joined by spaces, so its quoting
     is gone) is parsed with the shell grammar (`romulus.evidence.shellparse`), so unspaced pipes, separators and
     redirects (`cat</etc/shadow|base64`) are read; a script the grammar cannot model is split on spaced separators.
     Each command's input redirects are kept as `<` operands; wrappers are stepped over, and a file a wrapper reads
     (`xargs -a FILE`) is a `<` operand of the wrapper. The commands a find runs on the files it selects (-exec,
-    -execdir, -ok, -okdir) are statements of their own, with `{}` replaced by each file selected."""
+    -execdir, -ok, -okdir) are statements of their own, with `{}` replaced by each file selected (those find
+    selected without the command naming them are added to `selected`)."""
     reads: list[str] = []
     words = _unwrap(words, reads)
     out_reads = [["xargs", "<", read] for read in reads]
@@ -817,10 +834,10 @@ def _statements(words: list[str], cwd=None) -> list[list[str]]:
         return out_reads
     name = basename(words[0])
     if name == "find":
-        return [*out_reads, words, *(statement for command in _find_commands(words[1:], cwd)
-                                     for statement in _statements(command, cwd))]
+        return [*out_reads, words, *(statement for command in _find_commands(words[1:], cwd, selected)
+                                     for statement in _statements(command, cwd, selected))]
     if out_reads:
-        return [*out_reads, *_statements(words, cwd)]
+        return [*out_reads, *_statements(words, cwd, selected)]
     if name in SHELLS and "-c" in words[1:]:
         script = " ".join(words[words.index("-c", 1) + 1:])
         if len(script) > 1 and script[0] == script[-1] and script[0] in "'\"":
@@ -835,7 +852,7 @@ def _statements(words: list[str], cwd=None) -> list[list[str]]:
                     if read:
                         argv += ["<", read]
                 if argv:
-                    out.extend(_statements(argv, cwd))
+                    out.extend(_statements(argv, cwd, selected))
             return out
         out, current = [], []
         for word in [*words[words.index("-c", 1) + 1:], ";"]:
@@ -843,7 +860,7 @@ def _statements(words: list[str], cwd=None) -> list[list[str]]:
                 if word.endswith(";") and word not in _SCRIPT_SEPARATORS:
                     current.append(word[:-1])
                 if current:
-                    out.extend(_statements([w.strip("'\"") for w in current], cwd))
+                    out.extend(_statements([w.strip("'\"") for w in current], cwd, selected))
                 current = []
             else:
                 current.append(word)
@@ -911,20 +928,20 @@ _KNOWN_CREDENTIAL_FILES = ("/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/
                            "/etc/sudoers", "/etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_ecdsa_key",
                            "/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_dsa_key")
 _GLOB = re.compile(r"[*?\[]")
-_MAX_FIND_TARGETS = 32          # a find naming more files is judged on its first ones (a logged command is bounded)
 
 
 def _unquoted(word: str) -> str:
     return word[1:-1] if len(word) > 1 and word[0] == word[-1] and word[0] in "'\"" else word
 
 
-def _find_targets(args: list[str], cwd) -> list[str]:
-    """The files a find command can hand its actions that this rule can name: each starting point its name and path
-    tests accept (every starting point when it has no such test), and the well-known system credential files below
-    a starting point that a test selects. A literal name test (`-name id_rsa`) also names that file at any depth
-    below each starting point (`/home/.../id_rsa`). A negated test selects nothing here, and a find over a whole tree
-    with no name or path test is not taken to name the files in it (an administrator's search of /etc reads every
-    file in it)."""
+def _find_targets(args: list[str], cwd) -> dict[str, str]:
+    """The files a find command can hand its actions that this rule can name, each with how the claim words it ('' for
+    a starting point the command names itself): each starting point its name and path tests accept (every starting
+    point when it has no such test), and the well-known system credential files below a starting point that a test
+    selects. A literal name test (`-name id_rsa`) also stands for every file of that name at any depth below each
+    starting point (`/home/.../id_rsa`). A negated test selects nothing here, and a find over a whole tree with no
+    name or path test is not taken to name the files in it (an administrator's search of /etc reads every file in
+    it). The targets are bounded by the logged command's own words."""
     i = 0
     while i < len(args) and (args[i] in ("-H", "-L", "-P", "-D") or args[i].startswith("-O")):
         i += 2 if args[i] == "-D" else 1
@@ -944,19 +961,25 @@ def _find_targets(args: list[str], cwd) -> list[str]:
         return False
 
     if not tests:
-        return starts[:_MAX_FIND_TARGETS]
-    found = [start for start in starts if selected(start)]
+        return dict.fromkeys(starts, "")
+    found = dict.fromkeys((start for start in starts if selected(start)), "")
     for start in starts:
-        found += [known for known in _KNOWN_CREDENTIAL_FILES
-                  if known != start and is_under(known, (start,)) and selected(known)]
-        found += [f"{start.rstrip('/')}/.../{pattern}" for pattern, whole, _fold in tests
-                  if not whole and not _GLOB.search(pattern) and "/" not in pattern]
-    return list(dict.fromkeys(found))[:_MAX_FIND_TARGETS]
+        for known in _KNOWN_CREDENTIAL_FILES:
+            if known != start and is_under(known, (start,)) and selected(known):
+                found.setdefault(known, f"the files its name or path test selects below {start}, which include "
+                                        "{description}")
+        for pattern, whole, _fold in tests:
+            if not whole and not _GLOB.search(pattern) and "/" not in pattern:
+                found.setdefault(f"{start.rstrip('/')}/.../{pattern}",
+                                 f"every file named {_quote(pattern)} below {start}, a name its test selects")
+    return found
 
 
-def _find_commands(args: list[str], cwd) -> list[list[str]]:
+def _find_commands(args: list[str], cwd, selected: dict[str, str] | None = None) -> list[list[str]]:
     """The commands a find's -exec, -execdir, -ok and -okdir actions run, once for each file `_find_targets` names,
-    with `{}` replaced by that file wherever it appears in a word (as GNU find replaces it)."""
+    with `{}` replaced by that file wherever it appears in a word (as GNU find replaces it); a command is kept once
+    as logged when no file is named. The files find selected without naming them are added to `selected`, with how
+    a claim words them."""
     args = [_unquoted(word) for word in args]
     commands, i = [], 0
     while i < len(args):
@@ -974,9 +997,11 @@ def _find_commands(args: list[str], cwd) -> list[list[str]]:
     if not commands:
         return []
     targets = _find_targets(args, cwd)
+    if selected is not None:
+        selected.update({path: phrase for path, phrase in targets.items() if phrase})
     out = []
     for command in commands:
-        if any("{}" in word for word in command):
+        if targets and any("{}" in word for word in command):
             out += [[word.replace("{}", target) for word in command] for target in targets]
         else:
             out.append(command)
@@ -1092,7 +1117,7 @@ def _ownership_changed(name: str, args: list[str], cwd) -> list[tuple[str, str, 
     return found
 
 
-_SETFACL_SHORT_VALUED = frozenset("mMxX")
+_SETFACL_SHORT_VALUED = frozenset("mMxXsS")      # -s/-S: --set and --set-file where the build accepts them
 _SETFACL_LONG_VALUED = frozenset({"--modify", "--modify-file", "--remove", "--remove-file", "--set", "--set-file",
                                   "--restore"})
 
@@ -1135,9 +1160,9 @@ def _acl_granted(name: str, args: list[str], cwd) -> list[tuple[str, str, str]]:
                     recursive = True
                 elif flag in _SETFACL_SHORT_VALUED:
                     value = arg[k + 1:] or next(words, "")
-                    if flag == "m":
+                    if flag in "ms":
                         entries += value.split(",")
-                    elif flag == "M":
+                    elif flag in "MS":
                         from_files.append(value)
                     break
         else:
@@ -1178,12 +1203,16 @@ def _names_from_file(args: list[str], cwd) -> list[tuple[str, str, str]]:
     found, words = [], iter(args)
     for arg in words:
         value = None
-        if arg in ("-f", "--files-from"):
+        if arg == "--files-from":
             value = next(words, "")
         elif arg.startswith("--files-from="):
             value = arg.split("=", 1)[1]
-        elif arg.startswith("-f") and len(arg) > 2:
-            value = arg[2:]
+        elif arg.startswith("-") and not arg.startswith("--") and "f" in arg[1:]:
+            # a cluster (`-bf FILE`); file's other short options that take a value (-e, -F, -m, -P) end it first
+            cluster = arg[1:]
+            stop = min((cluster.index(flag) for flag in "eFmP" if flag in cluster), default=len(cluster))
+            if cluster.index("f") < stop:
+                value = cluster[cluster.index("f") + 1:] or next(words, "")
         path = normalize_path(value, cwd) if value else ""
         if path and broker_credential_class(path):
             found.append(("file", path, "read"))
@@ -1333,7 +1362,9 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
             self.missing_required += 1      # the command was not recorded: it cannot be judged
             return []
         cwd = e.get("process.cwd")
-        hits = [hit for statement in _statements(command.split(), cwd) for hit in _named_paths(statement, cwd)]
+        selected: dict[str, str] = {}       # files a find handed its action without the command naming them
+        hits = [hit for statement in _statements(command.split(), cwd, selected)
+                for hit in _named_paths(statement, cwd)]
         if not hits:
             return []
         if e.outcome == Outcome.unknown:
@@ -1361,7 +1392,10 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
                  f"a command of {len(command)} characters beginning `{show(command, 300)}`")
         claim = (f"On {e.host}, {said} {_quote(actor)} to run as {_quote(target)} {shown}"
                  + (f" from terminal {tty}" if on_tty else " without a terminal") + ". ")
-        if how == "read":
+        if how == "read" and path in selected:
+            claim += (f"'{program}' reads the files it is given, and find hands it "
+                      + selected[path].replace("{description}", description) + ".")
+        elif how == "read":
             claim += f"'{program}' reads the files it is given, and its arguments name {description}."
         elif how == "widened":
             claim += f"Its mode makes {description} readable by every account on the host."
@@ -1370,6 +1404,9 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
         else:
             claim += (f"An argument of '{program}', a program not known here to read its arguments, names "
                       f"{description}.")
+        if how != "read" and path in selected:
+            claim += (" The command does not name the file: find hands it "
+                      + selected[path].replace("{description}", "it") + ".")
         claim += " The record shows the broker's decision, not that the command ran to completion or read the file."
         others = sorted({hit[1] for hit in hits[1:] if hit[1] != path})
         if others:

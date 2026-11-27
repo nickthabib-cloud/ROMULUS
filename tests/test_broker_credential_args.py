@@ -279,10 +279,19 @@ def test_unspaced_shell_syntax_and_wrapper_option_values_are_read(command):
     ("/usr/bin/find /etc/shadow -exec /bin/cat {} ;", "/etc/shadow"),
     ("/usr/bin/find /etc/shadow -exec cat '{}' \\;", "/etc/shadow"),
     ("/usr/bin/find /etc/gshadow -execdir base64 {} ;", "/etc/gshadow"),
-    ("/usr/bin/find /etc -maxdepth 1 -name shadow -exec cat {} +", "/etc/shadow"),  # selected by its name test
-    ("/usr/bin/find /etc -iname 'SHADOW*' -ok head {} ;", "/etc/shadow"),
-    ("/usr/bin/find /etc/ssh -name 'ssh_host_*_key' -exec cat {} +", "/etc/ssh/ssh_host_"),
-    ("/usr/bin/find / -name id_ed25519 -exec cat {} ;", "/.../id_ed25519"),       # a literal name at any depth
+    # selected by a name test: worded as find's selection, never as a path the command names
+    ("/usr/bin/find /etc -maxdepth 1 -name shadow -exec cat {} +",
+     ("find hands it the files its name or path test selects below /etc, which include the local password-hash file "
+     "/etc/shadow")),
+    ("/usr/bin/find /etc -iname 'SHADOW*' -ok head {} ;", "selects below /etc, which include the local password-hash"),
+    ("/usr/bin/find /etc/ssh -name 'ssh_host_*_key' -exec cat {} +",
+     "selects below /etc/ssh, which include the private key file /etc/ssh/ssh_host_"),
+    ("/usr/bin/find / -name id_ed25519 -exec cat {} ;", "find hands it every file named 'id_ed25519' below /"),
+    ("/usr/bin/find . -name '*.bak' -exec cat /etc/shadow {} ;", "its arguments name the local password-hash file"),
+    (("/usr/bin/find /tmp/a1 /tmp/a2 /tmp/a3 /tmp/a4 /tmp/a5 /tmp/a6 /tmp/a7 /tmp/a8 /tmp/a9 /tmp/a10 /tmp/a11 "
+     "/tmp/a12 /tmp/a13 /tmp/a14 /tmp/a15 /tmp/a16 /tmp/a17 /tmp/a18 /tmp/a19 /tmp/a20 /tmp/a21 /tmp/a22 /tmp/a23 "
+     "/tmp/a24 /tmp/a25 /tmp/a26 /tmp/a27 /tmp/a28 /tmp/a29 /tmp/a30 /tmp/a31 /tmp/a32 /etc/shadow -exec cat {} +"),
+     "its arguments name the local password-hash file /etc/shadow"),             # the file after many others
     ("/usr/bin/find /etc/shadow -exec sh -c cat {} ;", "/etc/shadow"),
     ("/usr/bin/find . -exec /bin/sh -c cat /etc/shadow ;", "/etc/shadow"),
     ("/bin/sh -c find /etc/shadow -exec cat {} \\;", "/etc/shadow"),
@@ -290,6 +299,8 @@ def test_unspaced_shell_syntax_and_wrapper_option_values_are_read(command):
     ("/usr/bin/file --files-from=/etc/gshadow", "/etc/gshadow"),
     ("/usr/bin/xargs -a /etc/shadow -0", "/etc/shadow"),                            # GTFOBins xargs, file read
     ("/usr/bin/xargs --arg-file=/root/.ssh/id_rsa echo", "/root/.ssh/id_rsa"),
+    ("/usr/bin/xargs -0a /etc/shadow", "/etc/shadow"),                              # a grouped short option
+    ("/usr/bin/file -bf /etc/shadow", "/etc/shadow"),
 ])
 def test_reads_through_find_actions_file_and_xargs_are_high_from_a_terminal(command, path):
     rule, [m] = judge(sudo(command))
@@ -336,6 +347,9 @@ def test_find_file_and_xargs_lookalikes_are_not_reported(command):
     ("/usr/bin/setfacl -M /tmp/acl.txt /etc/shadow", "/etc/shadow", "from /tmp/acl.txt, which the record does not"),
     ("/bin/chmod o+w /etc/shadow", "/etc/shadow", "writable by every account"),
     ("/usr/bin/find /etc/shadow -exec chown alice {} ;", "/etc/shadow", "ownership to 'alice'"),
+    ("/usr/bin/find /etc -name gshadow -exec chown alice {} ;", "/etc/gshadow",
+     "The command does not name the file: find hands it the files its name or path test selects below /etc"),
+    ("/usr/bin/setfacl --set-file=/tmp/acl.txt /etc/shadow", "/etc/shadow", "from /tmp/acl.txt"),
     ("/bin/sh -c chown alice /etc/shadow && cat /etc/shadow", "/etc/shadow", "'cat' reads the files"),
 ])
 def test_ownership_acl_and_mode_changes_that_open_a_credential_file_are_reported(command, path, phrase):
@@ -394,8 +408,19 @@ def test_an_unknown_decision_on_an_access_change_is_a_positive_counted_as_incomp
     assert m.proposed_lane == "lead" and rule.missing_required == 1
 
 
-def test_a_find_naming_many_files_is_bounded():
-    # a long logged command: the files find can hand its action are capped, and a read among the first is found
+def test_a_find_over_many_files_is_judged_on_every_one():
+    # a long logged command: every starting point is a file the action may be given, the credential file last
     starts = " ".join(f"/srv/f{i}" for i in range(5000))
-    _rule, [m] = judge(sudo(f"/usr/bin/find /etc/shadow {starts} -exec cat {{}} +"))
+    _rule, [m] = judge(sudo(f"/usr/bin/find {starts} /etc/shadow -exec cat {{}} +"))
     assert m.proposed_lane == "high" and "/etc/shadow" in m.claim
+
+
+def test_access_changes_either_side_of_a_partition_boundary_fold_into_one_finding():
+    rule = PrivilegeBrokerCredentialArgs()
+    try:
+        first = rule.consume([sudo("/usr/bin/setfacl -m u:alice:r /etc/shadow", offset=3599)])
+        later = rule.consume([sudo("/usr/bin/setfacl -m u:alice:r /etc/shadow", offset=3600)])
+    finally:
+        rule.close_spill()
+    assert len(first) == 1 and later[0].group_key == first[0].group_key
+    assert later[0].aggregate_summary["count"] == 2 and later[0].proposed_lane == "lead"
