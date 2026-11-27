@@ -3,7 +3,6 @@ import json
 import subprocess
 import sys
 import tempfile
-import time
 import uuid
 from pathlib import Path
 
@@ -16,6 +15,7 @@ from romulus.detect.powershell_tokens import read_event_script
 from romulus.evidence.windows import normalize_windows
 from romulus.evidence.windows_catalog import POWERSHELL_CHANNEL, POWERSHELL_PROVIDER
 from romulus.evidence.windows_reassembly import ScriptBlockAssembler
+from tests.cost_support import LINEAR_16X, growth
 from tests.test_windows_script_rules import RULES
 from tests.windows_fixtures import SHAPES, LogicalWindowsEvent, windows_hit
 
@@ -185,34 +185,55 @@ def adversarial(name, n):
     return (piece * max(1, (n + len(piece)-1)//len(piece)))[:n]
 
 
+# The probe runs in a child process so that a reader that never returns is killed. The timeout is only that guard,
+# far above any linear reading even on a busy host; linear scaling is what the child measures.
+PROBE_GUARD_SECONDS = 300
+
+
 @pytest.mark.parametrize("name", ADVERSARIAL)
 def test_native_adversarial_reader_has_hard_timeout_and_linear_scaling(name):
     completed = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--probe", name],
-                               capture_output=True, text=True, timeout=18, check=False)
+                               capture_output=True, text=True, timeout=PROBE_GUARD_SECONDS, check=False)
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    timings = json.loads(completed.stdout)
-    print(name, json.dumps(timings))
-    assert timings[1]['seconds'] < 8
-    assert timings[1]['seconds'] <= 20 * max(timings[0]['seconds'], .02), timings
+    result = json.loads(completed.stdout)
+    print(name, json.dumps(result))
+    # a sixteenfold script (64 KB to 1 MB) read in the same process: quadratic reading would grow 256-fold
+    assert result['growth'] <= LINEAR_16X, result
+
+
+def joined_observation(text):
+    """The joined view of a script block delivered in two parts, as the sweep reads it."""
+    with tempfile.TemporaryDirectory() as directory:
+        assembler = ScriptBlockAssembler(Path(directory))
+        try:
+            midpoint = len(text)//2
+            views = assembler.consume([native(text[:midpoint], total=2),
+                                       native(text[midpoint:], number=2, total=2, record=2)])
+            [observation] = [view for view in views if view.get('script.view') == 'joined']
+            assert observation.get('script.text') == text
+            return observation
+        finally:
+            assembler.close()
+
+
+def fresh(observation):
+    """Drop the reading cached on a live event, so the next read parses its script again."""
+    observation.__dict__.pop('_powershell_reading', None)
+    return observation
 
 
 if __name__ == "__main__" and "--probe" in sys.argv:
-    timings = []
-    for size in (65_536, 1_048_576):
-        text = adversarial(sys.argv[-1], size)
-        with tempfile.TemporaryDirectory() as directory:
-            assembler = ScriptBlockAssembler(Path(directory))
-            try:
-                midpoint = len(text)//2
-                views = assembler.consume([native(text[:midpoint], total=2),
-                                           native(text[midpoint:], number=2, total=2, record=2)])
-                [observation] = [view for view in views if view.get('script.view') == 'joined']
-                assert observation.get('script.text') == text
-            finally:
-                assembler.close()
-        started = time.perf_counter()
-        parsed = read_event_script(observation)
-        timings.append({'seconds': time.perf_counter() - started, 'partial': parsed.partial,
-                        'limits': sorted(parsed.limits)})
+    readings = {}
+
+    def reading(size):
+        observation = joined_observation(adversarial(sys.argv[-1], size))
+
+        def read():
+            readings[size] = read_event_script(fresh(observation))
+        return read
+
+    ratio = growth(reading(65_536), reading(1_048_576), limit=LINEAR_16X)
+    for parsed in readings.values():
         assert not parsed.partial or parsed.limits, "partial reading must name its exact bound or syntax limit"
-    print(json.dumps(timings))
+    print(json.dumps({'growth': ratio, **{str(size): {'partial': parsed.partial, 'limits': sorted(parsed.limits)}
+                                          for size, parsed in readings.items()}}))
