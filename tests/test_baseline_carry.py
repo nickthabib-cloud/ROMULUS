@@ -324,7 +324,8 @@ def test_parent_observations_keep_only_the_boundaries_of_each_process_state_run(
 @pytest.mark.slow
 def test_parent_observation_chunk_cost_does_not_scale_with_untouched_history(tmp_path, monkeypatch):
     # The cost of a chunk is the SQLite work its write transactions run, counted in virtual-machine instructions
-    # (which a busy host cannot inflate): over twenty times the untouched history it grows only with the index depth.
+    # (which a busy host cannot inflate and which repeat exactly): over twenty times the untouched history it grows
+    # only with the index depth (about a tenth), never with the history itself.
     repo = Repo(make_engine(tmp_path / "parent-observations.db"))
     migrate(repo.engine)
     repo.create_hunt("hunt", {}, "d", "test")
@@ -361,7 +362,7 @@ def test_parent_observation_chunk_cost_does_not_scale_with_untouched_history(tmp
     large = steps(observations(500_000, 25_000))
     print(f"25k parent observations over 25k: {small}k VM steps; over 500k: {large}k")
 
-    assert large <= small * 2
+    assert large <= small * 1.3
 
 
 def test_parent_observation_compaction_plan_never_scans_the_observation_table():

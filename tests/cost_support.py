@@ -31,6 +31,10 @@ LINEAR_16X = 48
 # cost is the same at every size and growth cannot see work inside the cap; this bound can. The slowest adversarial
 # reading costs under 50 passes; a reader that rescans its tokens quadratically up to the token cap costs over 100.
 READ_1MB_PASSES = 75
+# The most normalizing one Zeek record with a 256 KB adversarial value may cost, in reference passes. The slowest
+# clean value costs about 1.2 passes and most well under one; a scan that copies the text before each match it finds
+# costs about 3.
+ZEEK_256KB_PASSES = 2.0
 
 
 # A call faster than this is repeated until its runs add up to it, and timed as their mean: a run of microseconds is

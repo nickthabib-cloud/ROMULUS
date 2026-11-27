@@ -22,7 +22,7 @@ from romulus.evidence.zeek_catalog import (
     lookup_log,
 )
 from romulus.evidence.zeek_credentials import LDAP_FILTER_WITHHELD
-from tests.cost_support import LINEAR_16X, growth
+from tests.cost_support import LINEAR_16X, ZEEK_256KB_PASSES, growth, relative_cost
 from tests.fixtures import zeek_logs as zl
 
 FAMILIES = {"smb_tx", "rpc_tx", "kerberos_tx", "ntlm_tx", "remote_session", "ldap_tx", "address_assignment",
@@ -553,4 +553,8 @@ def test_an_adversarial_256_kb_value_is_normalized_in_linear_time(row, columns, 
     assert json.dumps(event.model_dump(mode="json"))
     ratio = growth(lambda: normalize_plain_zeek(little, sensor=zl.SENSOR),
                    lambda: normalize_plain_zeek(h, sensor=zl.SENSOR), limit=LINEAR_16X)
+    # and the 256 KB record's own cost against a reference pass in this process: linear work too slow for its size
+    # fails here, however busy the machine is
+    passes = relative_cost(lambda: normalize_plain_zeek(h, sensor=zl.SENSOR), limit=ZEEK_256KB_PASSES)
+    assert passes <= ZEEK_256KB_PASSES, (round(passes, 2), round(ratio, 1))
     assert ratio <= LINEAR_16X, (row.log, list(columns), round(ratio, 1))
