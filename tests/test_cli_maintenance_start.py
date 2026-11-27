@@ -98,3 +98,16 @@ def test_cli_claim_failure_names_existing_hunt_and_recovery(monkeypatch, tmp_pat
     # Follow the documented recovery through the same repository operation used by the web delete route.
     repo.delete_hunt("h2", actor="web:test")
     assert repo.get_hunt("h2") is None
+
+
+def test_cli_missing_content_directory_creates_no_hunt(monkeypatch, tmp_path, capsys):
+    from romulus.content.shipped import ContentMissingError
+    repo, args, created, ran = setup(monkeypatch, tmp_path)
+
+    def missing(*args, **kwargs):
+        raise ContentMissingError(f"the mention patterns: the directory {tmp_path / 'absent'} does not exist")
+    monkeypatch.setattr(hunt_run, 'create_hunt', missing)
+    assert cli.cmd_hunt(args) == cli.EXIT_FAIL
+    assert ran == [] and repo.get_hunt('h2') is None
+    error = capsys.readouterr().err
+    assert 'hunt not created: the mention patterns' in error and 'Traceback' not in error
