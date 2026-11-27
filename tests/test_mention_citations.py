@@ -63,11 +63,11 @@ def test_the_store_reads_ai_findings_cited_raw_records_under_admissions_key():
 def test_the_link_reads_only_the_shown_records_linked_events_at_scale(tmp_path):
     """100,000 findings over 500,000 typed events, 200,000 of them on the mentions' busy host within a minute of the
     records: the page's lookup goes through the candidate-event index for its linked events, never a search."""
-    import time
     from datetime import timedelta
 
     from romulus.store import schema as t
     from romulus.store.repo import raw_id
+    from tests.cost_support import EngineSteps
     from tests.test_mention_sweep import _repo
     repo = _repo(tmp_path / "h.sqlite")
     hits = [_record(n, {"message": f"MIMIKATZ {n}"}, host="dc1") for n in range(50)]
@@ -88,14 +88,16 @@ def test_the_link_reads_only_the_shown_records_linked_events_at_scale(tmp_path):
             "priority": 1.0, "priority_reasons": [], "benign_alternatives": [], "next_checks": [], "gate_results": {},
             "provenance": "deterministic", "created_at": T0} for i in range(count)])
     mentions = repo.mentions("h1", limit=50)
-    began = time.perf_counter()
-    out = repo.mention_citations("h1", mentions)
-    took = time.perf_counter() - began
+    # the lookup's work is counted in SQLite virtual-machine instructions, which a busy host cannot inflate
+    with EngineSteps(repo.engine) as work:
+        out = repo.mention_citations("h1", mentions)
     # every mention's linked event is cited by exactly one finding (c<n>, whose first event it is)
     assert len(out) == 50 and all(found["count"] == 1 for found in out.values())
     first = next(row for row in mentions if row["native_id"] == "c7")
     assert out[first["id"]]["findings"] == [{"id": "c7", "rule_id": "r", "lane": "lead"}]
-    assert took < 0.25, took
+    # far less than one instruction per stored event: no search of the 500,000 events or 100,000 findings
+    print(f"mention citations over {count * per} events: {work.steps}k VM steps")
+    assert work.steps < count * per // 1000 // 10, work.steps
 
 
 def test_a_socket_finding_on_a_real_audit_group_links_the_process_title_mention(tmp_path):

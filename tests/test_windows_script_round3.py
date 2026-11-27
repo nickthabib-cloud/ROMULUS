@@ -15,7 +15,7 @@ from romulus.detect.powershell_tokens import read_event_script
 from romulus.evidence.windows import normalize_windows
 from romulus.evidence.windows_catalog import POWERSHELL_CHANNEL, POWERSHELL_PROVIDER
 from romulus.evidence.windows_reassembly import ScriptBlockAssembler
-from tests.cost_support import LINEAR_16X, growth
+from tests.cost_support import LINEAR_16X, READ_1MB_PASSES, growth, relative_cost
 from tests.test_windows_script_rules import RULES
 from tests.windows_fixtures import SHAPES, LogicalWindowsEvent, windows_hit
 
@@ -186,7 +186,8 @@ def adversarial(name, n):
 
 
 # The probe runs in a child process so that a reader that never returns is killed. The timeout is only that guard,
-# far above any linear reading even on a busy host; linear scaling is what the child measures.
+# far above any bounded reading even on a busy host; the child measures the reading's cost against work in its own
+# process.
 PROBE_GUARD_SECONDS = 300
 
 
@@ -199,6 +200,8 @@ def test_native_adversarial_reader_has_hard_timeout_and_linear_scaling(name):
     print(name, json.dumps(result))
     # a sixteenfold script (64 KB to 1 MB) read in the same process: quadratic reading would grow 256-fold
     assert result['growth'] <= LINEAR_16X, result
+    # and the 1 MB reading's own cost, which a cap keeps the same at every size, is bounded against a reference pass
+    assert result['passes'] <= READ_1MB_PASSES, result
 
 
 def joined_observation(text):
@@ -232,8 +235,10 @@ if __name__ == "__main__" and "--probe" in sys.argv:
             readings[size] = read_event_script(fresh(observation))
         return read
 
-    ratio = growth(reading(65_536), reading(1_048_576), limit=LINEAR_16X)
+    small, large = reading(65_536), reading(1_048_576)
+    ratio = growth(small, large, limit=LINEAR_16X)
+    passes = relative_cost(large, limit=READ_1MB_PASSES)
     for parsed in readings.values():
         assert not parsed.partial or parsed.limits, "partial reading must name its exact bound or syntax limit"
-    print(json.dumps({'growth': ratio, **{str(size): {'partial': parsed.partial, 'limits': sorted(parsed.limits)}
+    print(json.dumps({'growth': ratio, 'passes': passes, **{str(size): {'partial': parsed.partial, 'limits': sorted(parsed.limits)}
                                           for size, parsed in readings.items()}}))

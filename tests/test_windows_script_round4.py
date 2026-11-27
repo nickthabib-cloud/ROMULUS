@@ -20,7 +20,7 @@ from romulus.evidence.windows_catalog import (
     POWERSHELL_CHANNEL,
     POWERSHELL_PROVIDER,
 )
-from tests.cost_support import LINEAR_16X, growth
+from tests.cost_support import LINEAR_16X, READ_1MB_PASSES, growth, relative_cost
 from tests.test_windows_script_round3 import ADVERSARIAL, adversarial, fresh, joined_observation, native
 from tests.test_windows_script_rules import RULES
 from tests.windows_fixtures import LogicalWindowsEvent, windows_hit
@@ -332,7 +332,7 @@ def production_probe(name, size, memory=False):
 
 # The probe runs in a child process so that a rule that never returns is killed. The timeout is only that guard: the
 # slowest probe, a 1 MB script read under tracemalloc (which slows allocation-heavy reading many times over), takes
-# minutes, and the guard is set far above that. Linear scaling is what the child measures.
+# minutes, and the guard is set far above that. The child measures the rules' cost against work in its own process.
 PROBE_GUARD_SECONDS = 1200
 
 
@@ -346,11 +346,15 @@ def test_every_native_script_rule_is_time_and_memory_bounded(name):
     assert len(result['small']['rules']) == len(RULES)
     # a sixteenfold script (64 KB to 1 MB) through every rule in the same process: quadratic work would grow 256-fold
     assert result['growth'] <= LINEAR_16X, result
+    # and the 1 MB script's own cost through every rule, which a cap keeps the same at every size, is bounded against
+    # a reference pass (the rules share one reading, so this is the reading's bound)
+    assert result['passes'] <= READ_1MB_PASSES, result
     assert result['large']['peak'] <= 256*1024*1024
 
 
 if __name__ == '__main__' and '--production-probe' in sys.argv:
     small, large = observed(sys.argv[-1], 65536), observed(sys.argv[-1], 1048576)
     ratio = growth(lambda: run_rules(small), lambda: run_rules(large), limit=LINEAR_16X)
-    print(json.dumps({'growth': ratio, 'small': production_probe(sys.argv[-1], 65536),
+    passes = relative_cost(lambda: run_rules(large), limit=READ_1MB_PASSES)
+    print(json.dumps({'growth': ratio, 'passes': passes, 'small': production_probe(sys.argv[-1], 65536),
                       'large': production_probe(sys.argv[-1], 1048576, memory=True)}))

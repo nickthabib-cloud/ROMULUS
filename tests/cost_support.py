@@ -6,24 +6,19 @@ however loaded the host is:
 * `growth` times a small and a large input in the same process, interleaved, keeping the fastest run of each, and
   returns the ratio of the two. Another process's load slows both sides alike; super-linear work shows as a ratio
   far above the ratio of the input sizes.
-* `cpu_growth` does the same for runs long enough to time by this thread's CPU time, which a busy host cannot inflate
-  by descheduling the test.
+* `relative_cost` times one call against a fixed reference pass in the same process: a bound on work that does not
+  grow with the input (a capped reading) yet would not change under load either.
 * `WriteWork` records, for each write transaction the store runs, the rows it changed, the SQLite
   virtual-machine instructions it executed and the CPU time its thread spent in it: the work done while the write
   lock was held. It can also prove, after every transaction, that another connection could take the write lock at
   once.
-* `ReadWork` counts the virtual-machine instructions every statement on an engine executes: an indexed probe runs a
-  few thousand of them, a table scan at least one per row scanned.
 """
 from __future__ import annotations
 
 import sqlite3
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
 from dataclasses import dataclass
-
-from sqlalchemy import event
 
 # SQLite calls a progress handler once per this many virtual-machine instructions; counts are in these units.
 STEP = 1000
@@ -31,6 +26,11 @@ STEP = 1000
 # call has a fixed cost); quadratic work grows 256-fold. 48 leaves a threefold margin for timing noise and still
 # fails quadratic work fivefold.
 LINEAR_16X = 48
+# The most a 1 MB adversarial PowerShell script may cost to read (and to run every script rule over, which share
+# that one reading), in reference passes (`relative_cost`). Most reads stop at a token, depth or step cap, so their
+# cost is the same at every size and growth cannot see work inside the cap; this bound can. The slowest adversarial
+# reading costs under 50 passes; a reader that rescans its tokens quadratically up to the token cap costs over 100.
+READ_1MB_PASSES = 75
 
 
 # A call faster than this is repeated until its runs add up to it, and timed as their mean: a run of microseconds is
@@ -68,17 +68,33 @@ def growth(small: Callable[[], object], large: Callable[[], object], *, limit: f
     return min(larges) / max(min(smalls), 1e-9)
 
 
-def cpu_growth(small: Callable[[], object], large: Callable[[], object], *, limit: float, rounds: int = 2) -> float:
-    """`growth` by this thread's CPU time, for runs of a second or more (the CPU clock ticks coarsely on some
-    hosts). Descheduling does not count; one rerun of each side absorbs contention for a shared core."""
-    smalls = [_seconds(small, time.thread_time)]
-    larges = [_seconds(large, time.thread_time)]
-    for _ in range(rounds - 1):
-        if min(larges) / max(min(smalls), 1e-9) <= limit:
+_REFERENCE_TEXT = "ab(" * (1 << 20)
+
+
+def reference_pass() -> int:
+    """A fixed pure-Python pass over 3 MiB of text: the unit `relative_cost` measures in. It calls nothing under
+    test, so a slow reader cannot slow its own yardstick."""
+    count = 0
+    for character in _REFERENCE_TEXT:
+        if character == "(":
+            count += 1
+    return count
+
+
+def relative_cost(fn: Callable[[], object], *, limit: float, rounds: int = 3) -> float:
+    """fn's cost in reference passes, both timed in this process: the fastest of up to `rounds` runs of fn over the
+    fastest reference pass. A busy host slows both alike, so this bounds work that growth cannot see, such as work
+    that a cap keeps the same at every input size. fn is rerun, beside another reference pass, only while the cost
+    is above `limit`."""
+    references = [_seconds(reference_pass, time.perf_counter) for _ in range(2)]
+    runs: list[float] = []
+    for _ in range(rounds):
+        runs.append(_seconds(fn, time.perf_counter, MEASURED_SECONDS))
+        references.append(_seconds(reference_pass, time.perf_counter))
+        cost = min(runs) / min(references)
+        if cost <= limit:
             break
-        smalls.append(_seconds(small, time.thread_time))
-        larges.append(_seconds(large, time.thread_time))
-    return min(larges) / max(min(smalls), 1e-9)
+    return cost
 
 
 @dataclass(frozen=True)
@@ -171,49 +187,32 @@ class WriteWork:
         return max(item.cpu for item in self.transactions)
 
 
-class ReadWork:
-    """Counts the virtual-machine instructions every connection an engine hands out executes while active."""
+class EngineSteps:
+    """Counts the SQLite virtual-machine instructions (in units of STEP) that every connection an engine hands out
+    executes inside the block: an indexed probe runs a few thousand, a table scan at least one per row it reads."""
 
     def __init__(self, engine):
-        self.engine, self.steps, self.active = engine, 0, False
+        from sqlalchemy import event
+        self.steps, self.active = 0, False
 
-    def _tick(self):
-        if self.active:
-            self.steps += 1
-        return 0
+        def tick():
+            if self.active:
+                self.steps += 1
+            return 0
 
-    def _checkout(self, dbapi_connection, _record, _proxy):
-        dbapi_connection.set_progress_handler(self._tick, STEP)
+        def checkout(dbapi_connection, _record, _proxy):
+            dbapi_connection.set_progress_handler(tick, STEP)
 
-    def _checkin(self, dbapi_connection, _record):
-        if dbapi_connection is not None:
-            dbapi_connection.set_progress_handler(None, STEP)
+        def checkin(dbapi_connection, _record):
+            if dbapi_connection is not None:
+                dbapi_connection.set_progress_handler(None, STEP)
 
-    @contextmanager
-    def counting(self):
-        """Count the steps of every statement run inside the block; yields self (read `steps` after it)."""
-        event.listen(self.engine, "checkout", self._checkout)
-        event.listen(self.engine, "checkin", self._checkin)
+        event.listen(engine, "checkout", checkout)
+        event.listen(engine, "checkin", checkin)
+
+    def __enter__(self):
         self.steps, self.active = 0, True
-        try:
-            yield self
-        finally:
-            self.active = False
-            event.remove(self.engine, "checkout", self._checkout)
-            event.remove(self.engine, "checkin", self._checkin)
+        return self
 
-
-@contextmanager
-def connection_steps(connection: sqlite3.Connection):
-    """Count the virtual-machine instructions one raw sqlite3 connection executes inside the block."""
-    counter = {"steps": 0}
-
-    def tick():
-        counter["steps"] += 1
-        return 0
-
-    connection.set_progress_handler(tick, STEP)
-    try:
-        yield counter
-    finally:
-        connection.set_progress_handler(None, STEP)
+    def __exit__(self, *exc):
+        self.active = False

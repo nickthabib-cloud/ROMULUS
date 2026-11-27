@@ -10,7 +10,7 @@ if __name__ == "__main__":
 
 from romulus.detect import powershell_tokens as tokens
 from romulus.detect.windows_scripts import WINDOWS_SCRIPT_PLAYBOOKS
-from tests.cost_support import LINEAR_16X
+from tests.cost_support import LINEAR_16X, READ_1MB_PASSES
 from tests.test_windows_script_rules import RULES, script
 from tests.windows_event_support import run
 
@@ -24,6 +24,9 @@ def test_large_invalid_input_has_a_time_bound_and_honest_partial_result():
     # sixteen times the malformed script (64 KB to 1 MB), read in the same process: quadratic work grows 256-fold
     growth = float(result.stdout.split("growth=")[1].split()[0])
     assert growth <= LINEAR_16X, result.stdout
+    # both sizes stop at the reader's caps, so the 1 MB reading's own cost is bounded against a reference pass too
+    passes = float(result.stdout.split("passes=")[1].split()[0])
+    assert passes <= READ_1MB_PASSES, result.stdout
 
 
 def test_a_batch_is_parsed_once_per_event_shared_across_rules(monkeypatch):
@@ -150,9 +153,10 @@ def test_fragment_context_is_resolved_without_a_permanent_partial_limit():
 
 
 if __name__ == "__main__" and "--scale-probe" in sys.argv:
-    from tests.cost_support import growth
+    from tests.cost_support import growth, relative_cost
     small, text = "']'::b()," * 8192, "']'::b()," * 131072
     parsed = tokens.read_script(text)
     assert parsed.partial
     print("partial=True")
     print(f"growth={growth(lambda: tokens.read_script(small), lambda: tokens.read_script(text), limit=LINEAR_16X)}")
+    print(f"passes={relative_cost(lambda: tokens.read_script(text), limit=READ_1MB_PASSES)}")
