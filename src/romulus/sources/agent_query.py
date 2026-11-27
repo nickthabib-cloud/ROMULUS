@@ -8,15 +8,16 @@ writes is passed through. This module is the boundary:
   keys its entry allows (a field leaf's options too); an aggregation takes only the types in AGGREGATIONS, each with
   its own keys. Every number a cap applies to must be a JSON integer (never a string a cluster would coerce, a float
   or a boolean). Field names and labels (aggregation, filter and composite-source names) must match a strict name
-  pattern; every structural and option key is also checked against FORBIDDEN_KEYS.
+  pattern; every structural and option key is also checked against FORBIDDEN_KEYS. An option Elasticsearch reads as
+  one value takes a single JSON value (string, number, boolean or null), never an object or a list.
 - Lucene's own safety limits stay in force: no query may raise the regex determinization limit, an expansion count
   is capped, a rewrite is constant-score only, and a regular expression, wildcard or regex-bearing query string is
   at most MAX_REGEX_CHARS long. Their cost is paid while the query is built on each node, before any timeout. An
   Arkime expression holds at most MAX_ARKIME_REGEXES regular expressions of at most MAX_ARKIME_REGEX_CHARS each.
 - Nothing that runs code, reads another index or reads outside the query is accepted anywhere: scripts of every
-  kind, runtime mappings, percolation, wrapped (encoded) queries, terms lookups, more-like-this, indexed shapes,
-  inference clauses, global/children/parent aggregations, significant-terms background counts and empty-bucket
-  term lists (`min_doc_count: 0`).
+  kind (a sort or order key that names one, such as `_script`, included), runtime mappings, percolation, wrapped
+  (encoded) queries, terms lookups, more-like-this, indexed shapes, inference clauses, global/children/parent
+  aggregations, significant-terms background counts and empty-bucket term lists (`min_doc_count: 0`).
 - The body is built here, from validated parts only: the model's query becomes one `bool.filter` clause beside the
   hunt window's range on the source's time field, so it can only narrow what the source holds in the window. Size,
   timeout, terminate_after and track_total_hits are fixed caps, and aggregations are bounded by their own sizes and
@@ -81,6 +82,10 @@ FORBIDDEN_KEYS = frozenset({
     "has_child", "has_parent", "significant_terms", "significant_text", "background_filter", "geo_shape",
     "shape", "inference",
 })
+# The keys that name a script. A sort or order key is a field or aggregation name, so it is checked by pattern, not
+# against FORBIDDEN_KEYS (a field may be named "rule"); but one that names a script is refused there too: `_script`
+# sorts by a script's value.
+_SCRIPT_KEYS = frozenset(key for key in FORBIDDEN_KEYS if "script" in key)
 
 _SCALAR = (str, int, float, bool, type(None))
 _NAME = re.compile(r"^[A-Za-z0-9_@.\-]{1,256}$")              # a field name a sort or aggregation reads
@@ -141,6 +146,13 @@ def _forbid(key: str, path: str) -> None:
         _refuse(f"{path}.{key}", "forbidden_construct",
                 f"{key} is not accepted: it runs code, reads outside this source and window, or is not a read of "
                 "this source's records")
+
+
+def _names_script(key: str) -> bool:
+    """Whether a sort or order key names a script: it begins with `_script`, or is a script key (any case, any leading
+    underscores)."""
+    low = key.lower()
+    return low.startswith("_script") or low.lstrip("_") in _SCRIPT_KEYS
 
 
 def _field_name(name: Any, path: str) -> str:
@@ -426,6 +438,8 @@ def _sort(value: Any, path: str) -> None:
             name, options = item, None
         else:
             name, options = _one(item, where, "a sort key")
+        if _names_script(name):
+            _refuse(where, "forbidden_construct", "a sort key never names a script: sort by a field, _score or _doc")
         if not _NAME.fullmatch(name) or (name.startswith("_") and name not in ("_score", "_doc")):
             _refuse(where, "bad_field", "a sort key is a field name, _score or _doc")
         if isinstance(options, str):
@@ -496,6 +510,9 @@ def _aggs(node: Any, path: str, depth: int, counter: list[int], window_seconds: 
 def _agg_body(kind: str, body: dict, at: str, window_seconds: float) -> int:
     """Check one aggregation's options; return how many buckets it can produce (1 for a metric)."""
     if kind in ("terms", "multi_terms"):
+        # missing, execution_hint, value_type and the other plain options take one value each; order, include,
+        # exclude and the term sources are checked below
+        _scalars(body, [key for key in body if key not in ("order", "include", "exclude", "terms")], at)
         size = _int(body.get("size", 10), f"{at}.size", 1, MAX_TERMS_SIZE)
         if "shard_size" in body:
             _int(body["shard_size"], f"{at}.shard_size", 1, MAX_SHARD_SIZE)
@@ -517,6 +534,7 @@ def _agg_body(kind: str, body: dict, at: str, window_seconds: float) -> int:
             for index, item in enumerate(terms):
                 item = _keys(item, f"{at}.terms[{index}]", frozenset({"field", "missing"}), "a term source")
                 _field(item, f"{at}.terms[{index}]")
+                _scalars(item, item.keys(), f"{at}.terms[{index}]")
         _order(body, at)
         return size
     if kind == "composite":
@@ -602,6 +620,9 @@ def _order(body: dict, at: str) -> None:
     items = order if isinstance(order, list) else [order]
     for index, item in enumerate(items[:MAX_SORT_KEYS + 1]):
         key, direction = _one(item, f"{at}.order[{index}]", "an order")
+        if _names_script(key):
+            _refuse(f"{at}.order[{index}]", "forbidden_construct",
+                    "an order key never names a script: order by _key, _count or a sub-aggregation's name")
         if direction not in ("asc", "desc") or not _NAME.fullmatch(key.lstrip("_")):
             _refuse(f"{at}.order[{index}]", "bad_shape", "an order is {key: asc or desc}")
     if len(items) > MAX_SORT_KEYS:
