@@ -522,9 +522,8 @@ class AgentAdmission:
             text_changes: list[dict] = []
             written = args.statement.strip()
             statement = checked_text(args, "statement", text_changes, fit=True)
-            # A hypothesis is the same one when the model wrote the same statement (as before the wording check
-            # existed), or sends a stored statement back; two statements that only read the same once checked
-            # stay two.
+            # A hypothesis is the same one when the model wrote the same statement, or sends a stored statement
+            # back; two statements that only read the same once checked stay two.
             written_digest = digest(written.casefold()) if statement != written else None
             support_key = {(kind, target) for kind, target in supporting}
             for existing in self.repo.agent_hypotheses(self.hunt_id):

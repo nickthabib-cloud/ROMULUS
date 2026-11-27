@@ -625,7 +625,7 @@ def test_notes_hypotheses_links_and_summaries_are_checked_and_never_lost(tmp_pat
     for text in (f"{statement} {SEEN}", f"{statement} {MARKER}"):
         again = toolbox.execute("open_hypothesis", {"statement": text, "supporting": [finding]})
         assert again["data"].get("duplicate") is True and again["data"]["hypothesis"] == opened["data"]["hypothesis"]
-    # a statement that only reads the same once checked is another hypothesis, as it was before the check existed
+    # a statement that only reads the same once checked is another hypothesis: identity is the text as written
     other = toolbox.execute("open_hypothesis", {"statement": f"{statement} {LINK}", "supporting": [finding]})
     assert "duplicate" not in other["data"] and len(repo.agent_hypotheses("h1")) == 2
 
