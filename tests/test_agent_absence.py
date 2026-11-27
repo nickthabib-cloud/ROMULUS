@@ -523,6 +523,7 @@ def test_the_same_claim_proposed_again_at_a_stronger_lane_reports_the_lane_that_
         # the stored finding is not raised, and the result says what is stored, never the lane asked for
         assert again["data"]["finding"] == first["data"]["finding"] and again["data"]["already_recorded"] is True
         assert again["data"]["lane"] == "lead" == _stored(repo, first)["lane"]
+        assert "the lane asked for (high) was not applied" in again["data"]["message"]
     assert len(_agent_findings(repo)) == 2 and not repo.agent_notes("h1")
 
 

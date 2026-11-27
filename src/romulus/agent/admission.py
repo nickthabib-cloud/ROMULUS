@@ -767,7 +767,7 @@ class AgentAdmission:
                 resent = next((row for row in self.repo.candidates(self.hunt_id, provenance="agent")
                                if row["group_key"] == digest(group) and row["claim"] == claim), None)
                 if resent is not None:
-                    return self._recorded(resent, text_changes)
+                    return self._recorded(resent, text_changes, lane)
             gates = {"_attack": techniques, "_agent_claim_kind": args.claim_kind, "_agent_rationale": rationale,
                      "_notes": validation_notes}
             if raw_ids:
@@ -789,7 +789,7 @@ class AgentAdmission:
                                             owner_token=self.owner_token):
                 # the same claim on the same cites is already a finding: nothing was written, so the result
                 # reports the stored finding, never the lane this proposal asked for
-                return self._recorded(self.repo.candidate(candidate_id), text_changes)
+                return self._recorded(self.repo.candidate(candidate_id), text_changes, lane)
             finding_alias = self.aliases.alias_for("F", candidate_id)
             return _ok(_with_changes({"finding": finding_alias, "lane": lane, "claim_type": claim_type,
                                       "validation_notes": validation_notes, "rationale": rationale},
@@ -800,14 +800,19 @@ class AgentAdmission:
             return _refused(str(exc), code="cap" if "limit reached" in str(exc) else "validation",
                             why=_reason_of(exc))
 
-    def _recorded(self, stored: dict, text_changes: list[dict]) -> dict:
-        """The result for a proposal that is already a finding: the stored finding as it is, lane included."""
+    def _recorded(self, stored: dict, text_changes: list[dict], lane: str) -> dict:
+        """The result for a proposal that is already a finding: the stored finding as it is, lane included. An
+        agent finding is never revised once stored, so a lane asked for that differs from the stored one is said
+        to be not applied."""
         gates = stored.get("gate_results") or {}
+        message = "this finding is already recorded; its stored lane and text are unchanged"
+        if lane != stored["lane"]:
+            message += (f"; the lane asked for ({lane}) was not applied: a stored AI finding's lane is not changed "
+                        "by proposing it again")
         return _ok(_with_changes({
             "finding": self.aliases.alias_for("F", stored["id"]), "lane": stored["lane"],
             "claim_type": stored["claim_type"], "validation_notes": list(gates.get("_notes") or []),
-            "rationale": gates.get("_agent_rationale", ""), "already_recorded": True,
-            "message": "this finding is already recorded; its stored lane and text are unchanged",
+            "rationale": gates.get("_agent_rationale", ""), "already_recorded": True, "message": message,
         }, text_changes))
 
     def propose_link(self, args: ProposeLinkArgs) -> dict:
