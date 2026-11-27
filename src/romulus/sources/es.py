@@ -35,6 +35,7 @@ OpenSearch facts this module relies on (OpenSearch documentation and source):
 """
 from __future__ import annotations
 
+import random
 import re
 import threading
 import time
@@ -84,6 +85,37 @@ def surrogate_free(content: bytes) -> bool:
 def last_response_surrogate_free() -> bool:
     """surrogate_free for the last response this thread parsed (False when none was)."""
     return getattr(_response_text, "free", False)
+
+
+def retry_safe(method: str, path: str) -> bool:
+    """Whether a request may be sent again after a transient failure: every allowed read, but not the opening of a
+    point in time (a lost answer would leave a point in time open that nobody releases) and not a release."""
+    method = method.upper()
+    if method == "DELETE":
+        return False
+    return not (method == "POST" and (path.endswith("/_pit") or path.endswith("/_search/point_in_time")))
+
+
+def retry_pause(seconds: float) -> None:
+    """The wait between attempts of a client given no `sleep` of its own."""
+    time.sleep(seconds)
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """A Retry-After header in seconds (the delta form; an HTTP date is not read), or None."""
+    try:
+        value = float(response.headers.get("retry-after", ""))
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+class _Transient(SourceError):
+    """A failure worth another attempt, with the wait the cluster asked for (None: it asked for none)."""
+
+    def __init__(self, message: str, retry_after: float | None = None, status: int | None = None):
+        super().__init__(message, retryable=True, status=status)
+        self.retry_after = retry_after
 
 
 class WriteAttemptBlocked(RuntimeError):
@@ -146,6 +178,21 @@ OPENSEARCH_PIT_OPEN_FILTER_PATH = "pit_id"
 OPENSEARCH_PIT_CLOSE_FILTER_PATH = "pits.successful"
 PAGE_SIZE = 2000
 PIT_KEEP_ALIVE = "2m"
+# A read the cluster refused for load (429: a full search queue) or that a gateway could not deliver (502, 503, 504),
+# or whose connection failed before any answer, is sent again, unchanged: the same body, the same point in time and
+# the same search_after, so no page repeats and none is skipped. Opening a point in time is never sent again (a lost
+# answer would leave one open that nobody releases), nor is a release. Waits grow exponentially with jitter, follow
+# a Retry-After of up to RETRY_AFTER_MAX_SECONDS (a longer one is not waited for), and stay inside one point in
+# time's keep-alive in total. A read still refused after the last attempt fails, as any failed read does.
+RETRY_STATUSES = frozenset({429, 502, 503, 504})
+RETRY_ATTEMPTS = 4                     # the first request and three retries
+RETRY_BASE_SECONDS = 0.5
+RETRY_MAX_WAIT_SECONDS = 8.0
+RETRY_AFTER_MAX_SECONDS = 30.0
+RETRY_TOTAL_WAIT_SECONDS = 45.0        # inside PIT_KEEP_ALIVE
+# Connection failures where the request may not have reached the cluster, or got no answer. A read timeout is not
+# among them: a query too slow for the timeout would be slow again.
+RETRY_TRANSPORT_ERRORS = (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeout, httpx.PoolTimeout)
 # OpenSearch versions: point in time from 2.4; the _shard_doc tiebreaker from 3.3.
 OPENSEARCH_MIN_PIT = (2, 4)
 OPENSEARCH_SHARD_DOC = (3, 3)
@@ -267,8 +314,11 @@ def _scan_body(obj: Any) -> None:
 
 class ElasticClient:
     def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None,
-                 timeout: httpx.Timeout | float = 60.0):
+                 timeout: httpx.Timeout | float = 60.0, *, sleep: Callable[[float], None] | None = None,
+                 jitter: Callable[[], float] = random.random):
         self.settings = settings
+        self._sleep = sleep
+        self._jitter = jitter
         auth = None
         headers = {"Content-Type": "application/json"}
         if not settings.es_compression:
@@ -291,7 +341,12 @@ class ElasticClient:
         self._pit_ids: set[str] = set()
 
     # -- transport -------------------------------------------------------------------------
-    def request(self, method: str, path: str, body: dict | None = None, params: dict | None = None) -> dict:
+    def request(self, method: str, path: str, body: dict | None = None, params: dict | None = None, *,
+                deadline: float | None = None, clock: Callable[[], float] = time.monotonic,
+                on_retry: Callable[[], bool] | None = None) -> dict:
+        """One allowed request, sent again after a transient failure when `retry_safe` (see RETRY_STATUSES). A
+        retry is not sent when its wait would reach `deadline` (on `clock`) or when `on_retry` (the caller's query
+        budget, which counts every physical request) refuses it; the last failure is then raised."""
         check_allowed(method, path, self.flavor)
         if body is not None:
             _scan_body(body)
@@ -301,19 +356,54 @@ class ElasticClient:
             if self.flavor == "opensearch" and self.backend is None:
                 # the OpenSearch table and its point-in-time calls depend on the version: confirm it first
                 self.info()
-        # after info(): its own response must not stand for this one if this request fails
+        retry = retry_safe(method, path)
+        waited = 0.0
+        attempt = 1
+        while True:
+            try:
+                return self._send(method, path, body, params)
+            except _Transient as failure:
+                wait = self._retry_wait(failure, attempt, waited) if retry and attempt < RETRY_ATTEMPTS else None
+                if wait is not None and deadline is not None and clock() + wait >= deadline:
+                    wait = None
+                if wait is not None and on_retry is not None and not on_retry():
+                    wait = None
+                if wait is None:
+                    tried = f" (after {attempt} attempts)" if attempt > 1 else ""
+                    raise SourceError(f"{failure}{tried}", retryable=True, status=failure.status) from failure
+            (self._sleep or retry_pause)(wait)
+            waited += wait
+            attempt += 1
+
+    def _retry_wait(self, failure: _Transient, attempt: int, waited: float) -> float | None:
+        """The wait before attempt `attempt` + 1: exponential with jitter, at least what Retry-After asks; None when
+        the cluster asks for longer than RETRY_AFTER_MAX_SECONDS or the total would pass RETRY_TOTAL_WAIT_SECONDS."""
+        step = min(RETRY_MAX_WAIT_SECONDS, RETRY_BASE_SECONDS * 2 ** (attempt - 1))
+        wait = step / 2 + self._jitter() * step / 2
+        if failure.retry_after is not None:
+            if failure.retry_after > RETRY_AFTER_MAX_SECONDS:
+                return None
+            wait = max(wait, failure.retry_after)
+        return wait if waited + wait <= RETRY_TOTAL_WAIT_SECONDS else None
+
+    def _send(self, method: str, path: str, body: dict | None, params: dict | None) -> dict:
+        """One attempt. A transient failure raises _Transient; any other failure raises SourceError."""
+        # after info(), and on every attempt: no earlier response may stand for this one if this one fails
         _response_text.free = False
         try:
             r = self._http.request(method, path, json=body, params=params)
+        except RETRY_TRANSPORT_ERRORS as e:
+            raise _Transient(redact_text(f"transport error {method} {path}: {e}", self.settings)) from e
         except httpx.TimeoutException as e:
             raise SourceError(f"timeout {method} {path}", retryable=True) from e
         except httpx.HTTPError as e:
             raise SourceError(redact_text(f"transport error {method} {path}: {e}", self.settings),
                               retryable=True) from e
         if r.status_code >= 400:
-            retry = r.status_code in (429, 502, 503, 504)
-            raise SourceError(redact_text(f"HTTP {r.status_code} {method} {path}: {r.text[:300]}", self.settings),
-                              retryable=retry, status=r.status_code)
+            message = redact_text(f"HTTP {r.status_code} {method} {path}: {r.text[:300]}", self.settings)
+            if r.status_code in RETRY_STATUSES:
+                raise _Transient(message, _retry_after(r), r.status_code)
+            raise SourceError(message, retryable=False, status=r.status_code)
         try:
             result = r.json() if r.content else {}
         except ValueError as error:
@@ -386,7 +476,8 @@ class ElasticClient:
             "fields": fields, "filter_path": FIELD_CAPS_FILTER_PATH,
         })
 
-    def search(self, target: str | None, body: dict) -> dict:
+    def search(self, target: str | None, body: dict, *, deadline: float | None = None,
+               clock: Callable[[], float] = time.monotonic, on_retry: Callable[[], bool] | None = None) -> dict:
         path = f"/{target}/_search" if target is not None else "/_search"
         params = {"filter_path": SEARCH_FILTER_PATH}
         if "pit" not in body:
@@ -395,7 +486,7 @@ class ElasticClient:
             # reports as a failed search. A point-in-time search takes no such parameter; its point in time was
             # opened only with every shard present, and a shard lost afterwards fails in the response.
             params["allow_partial_search_results"] = "false"
-        return self.request("POST", path, body, params=params)
+        return self.request("POST", path, body, params=params, deadline=deadline, clock=clock, on_retry=on_retry)
 
     def search_partial(self, target: str | None, body: dict) -> dict:
         """A search answered from the shards the cluster has. Only for a caller that states the answer is
@@ -508,7 +599,7 @@ class ElasticClient:
                     raise SourceBudgetExhausted("source wall-clock budget exhausted")
                 if on_query is not None and not on_query():
                     raise SourceBudgetExhausted("source query budget exhausted")
-                d = self.search(None, body)
+                d = self.search(None, body, deadline=deadline, clock=clock, on_retry=on_query)
                 free = last_response_surrogate_free()
                 if deadline is not None and clock() >= deadline:
                     raise SourceBudgetExhausted("source wall-clock budget exhausted")
@@ -547,7 +638,7 @@ class ElasticClient:
             raise SourceBudgetExhausted("source wall-clock budget exhausted")
         if on_query is not None and not on_query():
             raise SourceBudgetExhausted("source query budget exhausted")
-        d = self.search(None, body)
+        d = self.search(None, body, deadline=deadline, clock=clock, on_retry=on_query)
         if deadline is not None and clock() >= deadline:
             raise SourceBudgetExhausted("source wall-clock budget exhausted")
         return d
