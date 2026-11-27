@@ -396,7 +396,7 @@ def test_a_large_partial_hunt_writes_streams_and_releases_its_material_with_shor
 
     from romulus.store.db import make_engine, migrate
     from romulus.store.repo import BASELINE_CHUNK, Repo
-    from tests.cost_support import WriteWork
+    from tests.cost_support import HOLD_PASSES, WriteWork, reference_cpu
 
     repo = Repo(make_engine(tmp_path / "large.db"))
     migrate(repo.engine)
@@ -439,12 +439,13 @@ def test_a_large_partial_hunt_writes_streams_and_releases_its_material_with_shor
 
     assert second["material"]["kept"] is False
     assert repo.baseline_window_material_pairs("hunt-a") == []
+    unit = reference_cpu()
     print(f"large writer: {hours * keys} rows written in {written_in:.1f}s, released in {released_in:.1f}s, "
-          f"{len(work.transactions)} write transactions, longest hold {work.most_cpu:.3f}s of CPU, "
-          f"at most {work.most_rows} rows")
+          f"{len(work.transactions)} write transactions, longest hold {work.most_cpu:.3f}s of CPU "
+          f"({work.most_cpu / unit:.1f} reference passes), at most {work.most_rows} rows")
     # every transaction changes at most one streamed chunk of rows (a cell of 5,000 keys is one chunk)
     assert work.most_rows <= BASELINE_CHUNK and len(work.transactions) >= hours * keys // BASELINE_CHUNK
-    assert work.most_cpu < 2.0
+    assert work.most_cpu <= HOLD_PASSES * unit, (work.most_cpu, unit)
 
 
 def test_a_running_hunts_material_is_never_charged_or_released():

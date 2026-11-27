@@ -7,7 +7,8 @@ however loaded the host is:
   returns the ratio of the two. Another process's load slows both sides alike; super-linear work shows as a ratio
   far above the ratio of the input sizes.
 * `relative_cost` times one call against a fixed reference pass in the same process: a bound on work that does not
-  grow with the input (a capped reading) yet would not change under load either.
+  grow with the input (a capped reading) yet would not change under load either. `Yardstick` does the same for
+  many calls against one reference.
 * `WriteWork` records, for each write transaction the store runs, the rows it changed, the SQLite
   virtual-machine instructions it executed and the CPU time its thread spent in it: the work done while the write
   lock was held. It can also prove, after every transaction, that another connection could take the write lock at
@@ -99,6 +100,45 @@ def relative_cost(fn: Callable[[], object], *, limit: float, rounds: int = 3) ->
         if cost <= limit:
             break
     return cost
+
+
+# The longest write-lock hold a test allows, in reference passes of this thread's CPU time (`reference_cpu`): about
+# two seconds on a quiet host. Holds that change one bounded chunk of rows cost under 10 passes; one transaction over
+# every row of a large build, or a quadratic comparison inside the hold, costs hundreds.
+HOLD_PASSES = 25
+
+
+def reference_cpu() -> float:
+    """This thread's CPU seconds for one reference pass, the cheapest of three: the unit a write-lock hold's CPU time
+    (`WriteWork`) is bounded in. A host whose cores are contended or throttled slows both alike."""
+    runs = []
+    for _ in range(3):
+        began = time.thread_time()
+        reference_pass()
+        runs.append(time.thread_time() - began)
+    return min(runs)
+
+
+class Yardstick:
+    """`relative_cost` for many calls: the reference pass is timed once up front and again only when a call looks
+    too costly, so a test can bound thousands of calls (each line of a corpus scan, say) without timing a reference
+    pass beside every one. A call above the limit is rerun, each time beside another reference pass, and its
+    cheapest run is kept, so neither a stall in the call nor a quiet moment while the yardstick was measured can fail
+    a call that is cheap."""
+
+    def __init__(self, rounds: int = 3):
+        self.rounds = rounds
+        self.reference = min(_seconds(reference_pass, time.perf_counter) for _ in range(2))
+
+    def cost(self, fn: Callable[[], object], *, limit: float) -> float:
+        """fn's cost in reference passes (the cheapest of up to `rounds` runs)."""
+        best = _seconds(fn, time.perf_counter, MEASURED_SECONDS)
+        for _ in range(self.rounds - 1):
+            if best / self.reference <= limit:
+                break
+            self.reference = min(self.reference, _seconds(reference_pass, time.perf_counter))
+            best = min(best, _seconds(fn, time.perf_counter, MEASURED_SECONDS))
+        return best / self.reference
 
 
 @dataclass(frozen=True)

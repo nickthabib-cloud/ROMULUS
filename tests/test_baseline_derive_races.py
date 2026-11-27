@@ -15,7 +15,7 @@ from romulus.baseline.lookback import LookbackBudget, LookbackWriter
 from romulus.hunt.baseline_writer import _derive_segment, apply_exclusion_changes, refresh_cited_exclusions
 from romulus.store import repo as repo_module
 from romulus.store.repo import Repo
-from tests.cost_support import WriteWork
+from tests.cost_support import HOLD_PASSES, WriteWork, reference_cpu
 from tests.test_baseline_agent_exclusions import _agent_finding, _finished_with_agent_pending
 from tests.test_baseline_held_history import (
     LATER_IMPLANT,
@@ -229,9 +229,10 @@ def test_the_activation_guard_holds_the_write_lock_briefly_over_a_large_union(mo
 
     (segment,) = repo.baseline_segments(statuses=["active"])
     assert len(segment["excluded_keys"]) >= 50_000
-    longest = timed_finalize.work.most_cpu
-    print(f"activation guard over {len(keys)} union keys: longest write-lock hold {longest:.3f}s of CPU")
-    assert longest < 2.0
+    longest, unit = timed_finalize.work.most_cpu, reference_cpu()
+    print(f"activation guard over {len(keys)} union keys: longest write-lock hold {longest:.3f}s of CPU "
+          f"({longest / unit:.1f} reference passes)")
+    assert longest <= HOLD_PASSES * unit, (longest, unit)
 
 
 def test_derivation_builds_are_stamped_when_they_begin(monkeypatch):

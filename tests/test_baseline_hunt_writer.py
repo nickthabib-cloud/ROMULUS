@@ -933,7 +933,7 @@ def test_a_multi_hour_cell_writes_what_hourly_lookback_writes_for_records_typed_
 def test_staleness_marking_over_thousands_of_overlapping_segments_holds_the_write_lock_briefly(
         monkeypatch, tmp_path):
     from romulus.store import schema
-    from tests.cost_support import WriteWork
+    from tests.cost_support import HOLD_PASSES, WriteWork, reference_cpu
 
     repo = Repo(make_engine(tmp_path / "stale.db"))
     migrate(repo.engine)
@@ -962,7 +962,8 @@ def test_staleness_marking_over_thousands_of_overlapping_segments_holds_the_writ
 
     assert stale == hours
     assert len(work.transactions) == hours // 500 and work.most_rows <= 500
+    unit = reference_cpu()
     print(f"staleness: {hours} segments, {len(work.transactions)} write transactions, longest hold "
-          f"{work.most_cpu:.3f}s of CPU")
-    assert work.most_cpu < 2.0
+          f"{work.most_cpu:.3f}s of CPU ({work.most_cpu / unit:.1f} reference passes)")
+    assert work.most_cpu <= HOLD_PASSES * unit, (work.most_cpu, unit)
     assert {row["status"] for row in repo.baseline_segments()} == {"stale"}
