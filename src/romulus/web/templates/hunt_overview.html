@@ -76,7 +76,7 @@
           <li class="l-{{ c.lane }}">
             <span class="t">{% if c.ts is not none %}{{ c.ts.strftime('%H:%M:%S') }}<small>{{ c.ts.strftime('%Y-%m-%d') }}</small>{% else %}time<small>not recorded</small>{% endif %}</span>
             <span class="node" aria-hidden="true"></span>
-            <div class="what"><a href="/findings/{{ c.id }}">{{ c.claim | truncate(160) }}</a>
+            <div class="what">{% if c.claim_type == "mention" %}<b class="mention-label">Mention (text a record contains, not an action)</b> {% endif %}<a href="/findings/{{ c.id }}">{{ c.claim | truncate(160) }}</a>
               <div class="meta">{{ c.lane }} · {{ c.rule_id }}{% if c.entity_label %} · {{ c.entity_label }}{% endif %}{% if c.provenance == 'agent' %} · <span class="ai-label">AI agent · unconfirmed</span>{% endif %}</div></div>
           </li>
           {% endfor %}

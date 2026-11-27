@@ -97,7 +97,10 @@ def test_failed_appendix_export_preserves_every_previous_report_file(tmp_path, m
     monkeypatch.setattr(repo, "report_hosts", interrupted)
     with pytest.raises(RuntimeError, match="interrupted"):
         write_reports(repo, manifest, tmp_path)
-    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+    # every earlier file is as it was; the failure is named in a note beside them
+    after = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    note = after.pop("h1-r1.report-error.txt").decode("utf-8")
+    assert after == before and "injected interrupted appendix read" in note
 
 
 def test_report_refuses_a_candidate_changed_before_membership_snapshot(monkeypatch):
@@ -127,9 +130,12 @@ def test_failed_render_retry_preserves_existing_report_bundle(tmp_path, monkeypa
         raise RuntimeError("injected renderer failure")
 
     monkeypatch.setattr(markdown, "iter_render", interrupted)
-    with pytest.raises(RuntimeError, match="renderer failure"):
-        write_reports(repo, manifest, tmp_path)
-    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+    paths = write_reports(repo, manifest, tmp_path)
+    # the Markdown failure costs only the Markdown: the earlier one is kept, the other files are written again (the
+    # same bytes) and a note names the failure
+    after = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    note = after.pop("h1-r1.md-error.txt").decode("utf-8")
+    assert after == before and "injected renderer failure" in note and "md" not in paths
 
 
 def test_cli_report_exports_all_formats_and_deleting_hunt_removes_snapshots(tmp_path, monkeypatch, capsys):

@@ -31,8 +31,8 @@ TABS = (("overview", "Overview", ""), ("findings", "Findings", "/findings"),
 LANES = ("urgent", "high", "lead", "context", "suppressed")
 PAGE_SIZE = 50
 TOP_FINDINGS = 10
-FINDING_COLUMNS = ("id", "lane", "severity", "confidence", "priority", "ts", "rule_id", "claim", "provenance",
-                   "agent_hypothesis_id", "entities")
+FINDING_COLUMNS = ("id", "lane", "severity", "confidence", "priority", "ts", "rule_id", "claim", "claim_type",
+                   "provenance", "agent_hypothesis_id", "entities")
 # Report-order segments that hold the Reported set: confirmed (ranked and late) and reported.
 REPORTED_SEGMENTS = (0, 1, 2)
 

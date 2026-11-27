@@ -15,6 +15,7 @@ from romulus.decide.policy import LANE_ORDER
 from romulus.detect.metadata import hunt_rule_metadata, is_sigma_id, pinned_rule_ids
 from romulus.detect.netdef import coverage_shown, recorded_view
 from romulus.detect.registry import ALL_PLAYBOOKS
+from romulus.evidence import surrogates
 from romulus.evidence.raw_citation import RAW_GATE, RAW_ID_PREFIX, RAW_LABEL_PLURAL, raw_record_view
 from romulus.hunt.publish import subject_event_ids
 from romulus.hunt.rank import PASS_FINAL, rank_summary, rank_unranked
@@ -45,6 +46,8 @@ REPORTABLE_LANES = ("urgent", "high", "lead")
 CONCLUDED_CASE_STATUSES = {"closed", "parked", "escalated"}
 LEGACY_AGENT_MODE_KEY = "agent_mode"
 MODEL_SWITCHES_SHOWN = 20
+# the paths of repaired text (lone surrogates replaced) a manifest names; the count beside them is exact
+UNENCODABLE_PATHS = 20
 
 
 def _jsonable(v):
@@ -992,9 +995,18 @@ def build_manifest(repo: Repo, hunt_id: str, actor: str, *, settings=None) -> di
     if fleet_gaps:
         m["integrity"]["incomplete_fleet_host_lists"] = fleet_gaps
         m["integrity"]["finalizable"] = False
-    # values seen in the findings' typed evidence, exported beside the report as STIX 2.1 and CSV
-    m["indicators"] = indicators_view(repo, hunt_id, findings, m["internal_networks"], settings)
-    return _jsonable(m)
+    # Every text the renderers read is made encodable here, once: a lone UTF-16 surrogate (stored model or telemetry
+    # text can hold one) is replaced with U+FFFD and counted, so the JSON, Markdown, DOCX and web show the same text.
+    m, repaired = surrogates.sanitize(_jsonable(m))
+    # values seen in the findings' typed evidence, exported beside the report as STIX 2.1 and CSV; read from the
+    # manifest's own findings, as the export reads them when the files are written
+    m["indicators"], more = surrogates.sanitize(_jsonable(indicators_view(
+        repo, hunt_id, m["findings"], m["internal_networks"], settings)))
+    repaired += [f"indicators.{path}" for path in more]
+    if repaired:
+        m["integrity"]["unencodable_text"] = {"fields": len(repaired), "paths": repaired[:UNENCODABLE_PATHS],
+                                              "replacement": "U+FFFD"}
+    return m
 
 
 def _apply_ranking(repo: Repo, hunt_id: str, findings: list[dict], candidates: list[dict]):

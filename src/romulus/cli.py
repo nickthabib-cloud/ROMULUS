@@ -313,7 +313,7 @@ def cmd_findings(args) -> int:
 
 def cmd_report(args) -> int:
     from romulus.hunt.run import open_repo
-    from romulus.report.bundle import write_reports
+    from romulus.report.bundle import REPORT_ERROR_SUFFIX, write_reports
     from romulus.report.manifest import publish_revision
     s = load_settings(_env_file(args))
     repo = open_repo(s)
@@ -321,16 +321,26 @@ def cmd_report(args) -> int:
     m = publish_revision(repo, args.hunt_id, actor=f"cli:{user}", settings=s)
     out_dir = s.reports_dir / args.hunt_id
     out_dir.mkdir(parents=True, exist_ok=True)
-    paths = write_reports(repo, m, out_dir, settings=s)
+    try:
+        paths = write_reports(repo, m, out_dir, settings=s)
+    except Exception as exc:  # noqa: BLE001 - the committed revision is named with the reason its files are missing
+        print(f"revision {m['revision']['number']} was recorded, but its report files were not all written "
+              f"({type(exc).__name__}: {exc}); the reason is in "
+              f"{out_dir / (m['revision']['id'] + '.' + REPORT_ERROR_SUFFIX)}".encode("utf-8", "backslashreplace")
+              .decode("utf-8"), file=sys.stderr)
+        return EXIT_FAIL
     print(f"revision {m['revision']['number']}: {len(m['findings'])} findings/leads, "
           f"broken citations={m['integrity']['broken_citations']}")
+    if repaired := m["integrity"].get("unencodable_text"):
+        print(f"text repaired: {repaired['fields']} field(s) held a lone UTF-16 surrogate, each replaced with "
+              "U+FFFD", file=sys.stderr)
     for path in paths.values():
         print(f"  {path}")
-    if "docx_error" in paths:
-        print(f"the executive DOCX was not written; the reason is in {paths['docx_error']}", file=sys.stderr)
-    if "iocs_error" in paths:
-        print(f"the indicator export was not written; the reason is in {paths['iocs_error']}", file=sys.stderr)
-    if "docx_error" in paths or "iocs_error" in paths:
+    for key, what in (("md_error", "the technical Markdown report"), ("docx_error", "the executive DOCX"),
+                      ("iocs_error", "the indicator export")):
+        if key in paths:
+            print(f"{what} was not written; the reason is in {paths[key]}", file=sys.stderr)
+    if any(key in paths for key in ("md_error", "docx_error", "iocs_error")):
         return EXIT_FAIL
     return EXIT_OK if m["integrity"]["finalizable"] else EXIT_FAIL
 

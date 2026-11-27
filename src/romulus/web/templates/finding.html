@@ -5,7 +5,7 @@
 <h1><span class="pill l-{{ c.lane }}">{{ c.lane }}</span> {{ c.rule_id }}</h1>
 {% if c.provenance == "agent" %}<p><b>AI agent · unconfirmed</b>{% if linked_hypothesis %} · <a href="/hunts/{{ c.hunt_id | urlencode }}/hypotheses/{{ linked_hypothesis.id | urlencode }}">Hypothesis ({{ linked_hypothesis.status }})</a>{% endif %}</p>{% endif %}
 <section class="card">
-  <p class="claim">{{ c.claim }}</p>
+  <p class="claim">{% if c.claim_type == "mention" %}<b class="mention-label">Mention (text a record contains, not an action)</b> {% endif %}{{ c.claim }}</p>
   <p><a href="/catalog/requests/new?candidate={{ c.id | urlencode }}{% if c.event_ids %}&amp;event={{ c.event_ids[0] | urlencode }}{% endif %}">Flag more like this</a></p>
   <div class="summary">
     <div><span class="label">Severity</span> {{ c.severity }}</div>
