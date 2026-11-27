@@ -2,6 +2,7 @@
 link windows, or none: get_finding, follow_link and the orient dossier answer honestly instead of failing."""
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 
 from romulus.agent.aliases import AliasBook
@@ -46,6 +47,10 @@ def test_an_anchor_ten_minutes_before_the_window_is_planned_on_its_wider_windows
     assert "anchor ±5 min window around the anchor lies outside the hunt window" in reason
     assert "no record was found or ruled out" in reason
     assert "anchor ±30 min" in reason and "anchor ±2 h" in reason
+    assert pivot.calls == [] and _agent_links(repo) == []
+    through_tool = toolbox.execute("follow_link", {"anchor": "F1", "link_type": "account"})
+    assert through_tool["status"] == "partial", through_tool
+    assert "lies outside the hunt window" in json.dumps(through_tool)
     assert pivot.calls == [] and _agent_links(repo) == []
 
     # a window that does reach the hunt is followed, clipped to the hunt window
