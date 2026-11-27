@@ -12,6 +12,7 @@ from romulus.detect.correlation import routable_remote
 from romulus.detect.netdef import EXTERNAL_SETTING, INTERNAL_SETTING, SiteNetworks
 from romulus.detect.registry import ALL_PLAYBOOKS
 from romulus.hunt.pivot import _is_network
+from romulus.sources.compile import date_text_format
 from romulus.sources.models import Window
 from romulus.sources.network_coverage import DOCTOR_LOOKBACK, outside_candidates
 from romulus.sources.profile import FieldContract
@@ -50,7 +51,8 @@ def _ip_order(text: str):
 def _recent_window(client, target: str, contract: FieldContract) -> dict | None:
     """The DOCTOR_LOOKBACK before the target's newest record, as a range clause; None for an empty target."""
     d = client.search(target, {"size": 0, "track_total_hits": False,
-                               "aggs": {"newest": {"max": {"field": contract.time_field}}}})
+                               "aggs": {"newest": {"max": {"field": contract.time_field,
+                                                                  **date_text_format(contract)}}}})
     newest = ((d.get("aggregations") or {}).get("newest") or {}).get("value_as_string")
     if not newest:
         return None
