@@ -266,8 +266,9 @@ class _Series:
 
 class _File:
     """Everything the rule holds for one (host, file): the non-root writes (commands and kernel records, at most
-    WRITE_CITE per account), the kernel change records, the root runs per executor, and per account the
-    write-capable command count and how many did not fail."""
+    WRITE_CITE per account), the kernel change records, the root runs per executor outside login sessions (scheduler,
+    service manager, daemon: a few per file), and per account the write-capable command count and how many did not
+    fail. Root runs in login sessions are held apart, one series per session (`login_runs`)."""
 
     __slots__ = ("changes", "counts", "kernel_writes", "runs", "writes")
 
@@ -281,6 +282,19 @@ class _File:
 
 def _written(state: _File) -> bool:
     return bool(state.writes or state.kernel_writes)
+
+
+def _series_of(state: _File, login: dict[tuple, _Series]) -> list[tuple[tuple, _Series]]:
+    """Every root-run series of a file, those held with it and its login-session series, ordered by executor."""
+    return sorted([*state.runs.items(), *login.items()], key=lambda item: str(item[0]))
+
+
+def _file_group(key: tuple) -> str:
+    """The group text of a login-session series' file (`login_runs`): texts sort as their (host, file) keys do, in
+    Python and in SQLite alike (hex of the UTF-8 bytes, which keeps code point order, and a separator below every hex
+    digit, so a host that is a prefix of another sorts first)."""
+    host, pkey = key[0], key[1]
+    return f"{host.encode('utf-8', 'surrogatepass').hex()}-{pkey.encode('utf-8', 'surrogatepass').hex()}"
 
 
 def _first_record(m: Match) -> TypedEvent:
@@ -349,12 +363,15 @@ class NonRootWriteRootExecutedFile(Playbook):
                      "only), a superset of what this evaluator reads",
     }
 
-    # Per-file state, scheduler sessions (by audit session id and by pid) and root execs outside any login are keyed
-    # stores: the HOT most recently used keys in memory, the rest on the rule's disk spill, read back when the key
-    # returns, never forgotten. A scheduler session is held for the whole hunt, so a job that runs for days is still
-    # attributed to the scheduler that opened it; joining a run reads the session back and makes it recent. Only a
-    # store's disk byte budget refuses a record, and coverage says so. A scheduler session's own record is staged when
-    # read, so a run joined to it can cite it however much later the run comes.
+    # Per-file state, root runs in login sessions, scheduler sessions (by audit session id and by pid) and root execs
+    # outside any login are keyed stores: the HOT most recently used keys in memory, the rest on the rule's disk
+    # spill, read back when the key returns, never forgotten. A scheduler session is held for the whole hunt, so a job
+    # that runs for days is still attributed to the scheduler that opened it; joining a run reads the session back
+    # and makes it recent. Only a store's disk byte budget refuses a record, and coverage says so. A scheduler
+    # session's own record is staged when read, so a run joined to it can cite it however much later the run comes.
+    # Each root login session that runs a file adds a series (a shell or a sudo target runs in every root login), so
+    # those series are keyed apart from the file: a run reads and updates its own session's series and the file's
+    # writes, never the file's other sessions, and the file's state stays the same size however many sessions run it.
     HOT = HOT_COUNT  # a count cap only: the hunt's memory budget sizes it in bytes
     DAEMON_CAPACITY = HOT_COUNT  # a count cap only: the hunt's memory budget sizes it in bytes
 
@@ -367,6 +384,9 @@ class NonRootWriteRootExecutedFile(Playbook):
         self.load = lambda ids: []
         # (host, file) -> _File; only files with a non-root write can be reported
         self.files = KeyedStore(self, "hijack_files", self.HOT, candidate=_written)
+        # (host, file, (boot id, audit session id), audit login uid) -> _Series of root runs in that login session
+        self.login_runs = KeyedStore(self, "hijack_login_runs", self.HOT, group=_file_group)
+        self._finalizing: tuple | None = None    # at finalize: (host, file) and its login series, being reported
         # (host, audit session id) and (host, pid) -> entries whose last element is the record's boot id
         self.sessions = KeyedStore(self, "hijack_sessions", self.HOT)
         self.session_pids = KeyedStore(self, "hijack_session_pids", self.HOT)
@@ -399,7 +419,7 @@ class NonRootWriteRootExecutedFile(Playbook):
                 self._file_change(event)
             else:
                 self._exec(event)
-        for store in (self.files, self.sessions, self.session_pids):
+        for store in (self.files, self.login_runs, self.sessions, self.session_pids):
             store.trim()
         self.daemons.trim()
         out, self._alone = self._alone, []
@@ -494,6 +514,8 @@ class NonRootWriteRootExecutedFile(Playbook):
             event.ts.timestamp(), event.id, normalize_path(str(path)), f"a kernel file-change record ({change})",
             account, _uid(event), (boot_of(event), session) if session is not None else None,
             event.get("process.user") in WEB_SERVICE_USERS, False, kernel=True))
+        # A login series counts the runs after this write when its next run arrives (`_root_run`) or at finalize: its
+        # held run times change only when a run is added, so the count is the same as one taken now.
         for series in state.runs.values():
             series.count_after(state.kernel_writes[-1])
 
@@ -565,7 +587,7 @@ class NonRootWriteRootExecutedFile(Playbook):
             state.writes.append(_Write(event.ts.timestamp(), event.id, items[0][0], " and ".join(forms),
                                        account, _uid(event), own_session,
                                        event.get("process.user") in WEB_SERVICE_USERS, assumed))
-            for series in state.runs.values():
+            for series in state.runs.values():          # login series count it later (see `_file_change`)
                 series.count_after(state.writes[-1])
         if refused:
             self.evaluated -= 1
@@ -641,7 +663,15 @@ class NonRootWriteRootExecutedFile(Playbook):
             if state is None:
                 refused = True
                 continue
-            series = state.runs.setdefault(executor, _Series(detail=detail))
+            if executor[0] == "login":
+                series = self.login_runs.setdefault((*key, executor[1], executor[2]), lambda: _Series(detail=detail))
+                if series is None:
+                    self.refuse("login_runs_disk", "the login-session root runs' disk budget is spent; a root run in "
+                                                   "a login session not yet held for its file is not evaluated")
+                    refused = True
+                    continue
+            else:
+                series = state.runs.setdefault(executor, _Series(detail=detail))
             forms = list(dict.fromkeys(form for _path, form in items))
             run = _Run(event.ts.timestamp(), event.id, items[0][0], " and ".join(forms), auth_id)
             cite = False
@@ -760,25 +790,49 @@ class NonRootWriteRootExecutedFile(Playbook):
             raise CitationUnavailable(f"{self.id}: {len(unique) - len(loaded)} cited event(s) absent from the stage")
         return {event.id: event for event in loaded}
 
+    def _login_series(self):
+        """A reader of the login-session series of files in key order: called with each (host, file) key in
+        ascending order, it gives that file's {executor: series}. The series are read once, file by file in the
+        store's group order (the same order), from memory and disk without moving anything (finalize writes nothing
+        to the spill); only the file asked for is held."""
+        rows = iter(self.login_runs.grouped_read())
+        pending = next(rows, None)
+
+        def read(key: tuple) -> dict[tuple, _Series]:
+            nonlocal pending
+            found: dict[tuple, _Series] = {}
+            while pending is not None and pending[0][:2] <= key:
+                (host, pkey, tag, auid), series = pending
+                if (host, pkey) == key:
+                    found[("login", tag, auid)] = series
+                pending = next(rows, None)
+            return found
+
+        return read
+
     def finalize(self):
         out = []
         own: dict[tuple[str, str], list[tuple[str, Match]]] = defaultdict(list)
-        for key in sorted(self.files.keys(candidates=True)):
+        keys = sorted(self.files.keys(candidates=True))
+        login = self._login_series()
+        for key in keys:
             state = self.files.peek(key)
             by_account: dict[str, list[_Write]] = defaultdict(list)
             for write in (*state.writes, *state.kernel_writes):
                 by_account[write.account].append(write)
+            self._finalizing = (key, login(key))
             for account in sorted(by_account):
                 actors = sorted(by_account[account], key=lambda w: (w.ts, w.event_id))
                 with citation_group(self, out, (*key, account), actors):
                     match = self._finding(key[0], key[1], account, [w for w in actors if not w.kernel],
-                                          [w for w in actors if w.kernel], state)
+                                          [w for w in actors if w.kernel], state, self._finalizing[1])
                     if match is None:
                         continue
                     if getattr(match, "own_path", None):
                         own[(key[0], account)].append((match.own_path, match))
                     else:
                         out.append(match)
+            self._finalizing = None
         # The same account name elevating its own files under the same layout on several hosts (configuration
         # management run against each of them) is one lead; a host whose layout differs keeps its own.
         layouts: dict[tuple[str, frozenset[str]], list[str]] = defaultdict(list)
@@ -795,14 +849,16 @@ class NonRootWriteRootExecutedFile(Playbook):
     def uncited_finding(self, key, actors, match):
         host, path, account = key
         state = self.files.peek((host, path), _File())
+        # the file being reported (finalize sets it); an own-elevation group's key names no file and has no series
+        login = self._finalizing[1] if self._finalizing is not None and self._finalizing[0] == (host, path) else {}
+        every = _series_of(state, login)
         writes = [w for w in actors if not w.kernel]
         kernel = [w for w in actors if w.kernel]
-        series = [(executor, s) for executor, s in state.runs.items()
-                  if not _own_elevation(executor, actors)]
+        series = [(executor, s) for executor, s in every if not _own_elevation(executor, actors)]
         config = schedule_config(path) if any(not w.assumed for w in writes) else None
         own_only = not series and config is None
         if own_only:
-            series = list(state.runs.items())
+            series = every
         changes = sorted(c for c in state.changes if c[2] == account)
         content = [c for c in changes if c[3] != "attributes"]
         after = any(content and s.ok_ts and s.ok_ts.last() > content[0][0] for _executor, s in series)
@@ -895,11 +951,13 @@ class NonRootWriteRootExecutedFile(Playbook):
         return match
 
     def _finding(self, host: str, pkey: str, account: str, writes: list[_Write],
-                 kernel: list[_Write] = (), state: _File | None = None) -> Match | None:
+                 kernel: list[_Write] = (), state: _File | None = None,
+                 login: dict[tuple, _Series] | None = None) -> Match | None:
         """`writes` are write-capable commands; `kernel` are kernel file-change records by the same account. With
-        no command, the kernel records are the writes, and a finding needs a root run of the file."""
+        no command, the kernel records are the writes, and a finding needs a root run of the file. `login` holds the
+        file's login-session series."""
         state = state if state is not None else self.files.peek((host, pkey), _File())
-        every = sorted(state.runs.items(), key=lambda item: str(item[0]))
+        every = _series_of(state, login or {})
         series = [(executor, s) for executor, s in every if not _own_elevation(executor, [*writes, *kernel])]
         # A path derived by assuming a destination is a directory can join a root run, but on its own it is not
         # evidence of a write to root's schedule.

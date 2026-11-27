@@ -1436,6 +1436,25 @@ class KeyedStore:
         for kp, v in self._rows(f"SELECT kp, v FROM {self.name} ORDER BY g, s"):
             yield pickle.loads(kp), pickle.loads(v)
 
+    def grouped_read(self):
+        """Every (key, state) ordered by the group column, then first insertion, like `grouped`, but read without
+        writing: the hot set (sorted in memory) is merged with the rows on disk (sorted by SQLite), and nothing moves,
+        so it also reads when the disk can take no write. A key read back below the reserve is read from memory, its
+        stale row skipped. The merge needs group texts that sort in Python as SQLite sorts them: by code point (as
+        UTF-8 bytes do), which plain ASCII texts always do."""
+        import heapq
+        hot = sorted(((self.group(key), seq, key, state) for seq, key, state in self._hot_ordered(False)),
+                     key=_group_order)
+        if self.owner is None or not self.on_disk:
+            for _group, _seq, key, state in hot:
+                yield key, state
+            return
+        disk = ((g, s, key, pickle.loads(v))
+                for kp, v, g, s in self._rows(f"SELECT kp, v, g, s FROM {self.name} ORDER BY g, s")
+                if (key := pickle.loads(kp)) not in self._shadow)
+        for _group, _seq, key, state in heapq.merge(hot, disk, key=_group_order):
+            yield key, state
+
     def clear(self) -> None:
         self.hot.clear()
         self._seq = {}
@@ -1637,6 +1656,10 @@ class ExecHistory:
 
     def clear(self) -> None:
         self.store.clear()
+
+
+def _group_order(entry: tuple):
+    return entry[0], entry[1]
 
 
 def _first(entry: tuple):
