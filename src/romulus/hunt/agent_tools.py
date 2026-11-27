@@ -53,6 +53,8 @@ _AGENT_HYPOTHESIS = "agent_hypothesis"
 _EVENT_DIGEST_LIMIT = 50
 # anchors whose followable link kinds one session's executor remembers (each costs one read of the anchor's records)
 _FOLLOWABLE_CACHE = 256
+# the window follow_link uses when the model names none
+_DEFAULT_LINK_WINDOW = "anchor ±5 min"
 # A follow_link fetch spends at most this many source queries (the deterministic link planner's own bound).
 _FOLLOW_LINK_QUERIES = 12
 
@@ -496,9 +498,10 @@ class HuntToolExecutor:
             event_ids=candidate["event_ids"], events=anchor_events,
         )
 
-    def _link_window(self, anchor: LinkAnchor, window_label: str | None):
-        label = window_label or "anchor ±5 min"
-        return next(item for item in expansion_windows(anchor.ts, self.window) if item.label == label)
+    def _link_windows(self, anchor: LinkAnchor) -> dict:
+        """The named windows around the anchor that overlap the hunt window. An anchor observed outside the hunt
+        window (a connection that began before it, say) has only the wider ones, or none."""
+        return {item.label: item for item in expansion_windows(anchor.ts, self.window)}
 
     def followable_links(self, anchor_id: str) -> tuple[str, ...]:
         """The follow_link kinds the anchor finding's cited records carry a usable typed key for, decided by the
@@ -515,8 +518,14 @@ class HuntToolExecutor:
             kinds = FOLLOW_LINK_KINDS       # a fetcher that cannot say lets every kind through to follow_link
         else:
             anchor = self._link_anchor(candidate)
-            window = self._link_window(anchor, None)
-            kinds = tuple(kind for kind in FOLLOW_LINK_KINDS if decide(anchor, kind, window))
+            windows = self._link_windows(anchor)
+            # the narrowest window inside the hunt decides the planning; with none, every kind goes to follow_link,
+            # which answers each with its own partial result
+            window = windows.get(_DEFAULT_LINK_WINDOW) or next(iter(windows.values()), None)
+            if window is None:
+                kinds = FOLLOW_LINK_KINDS
+            else:
+                kinds = tuple(kind for kind in FOLLOW_LINK_KINDS if decide(anchor, kind, window))
         if len(self._followable) >= _FOLLOWABLE_CACHE:
             self._followable.pop(next(iter(self._followable)))
         self._followable[anchor_id] = kinds
@@ -532,7 +541,17 @@ class HuntToolExecutor:
                 "anchor observation time unavailable; time-based link was not evaluated",
             ])
         anchor = self._link_anchor(candidate)
-        window = self._link_window(anchor, window_label)
+        windows = self._link_windows(anchor)
+        label = window_label or _DEFAULT_LINK_WINDOW
+        window = windows.get(label)
+        if window is None:
+            # the anchor was observed outside the hunt window: this window does not reach the hunt, and no source
+            # query ran; nothing was found or ruled out
+            usable = ", ".join(windows) or "none"
+            return PivotResult(status="partial", anchor_event_ids=candidate["event_ids"], reasons=[
+                f"the {label} window around the anchor lies outside the hunt window; the link was not followed "
+                f"and no record was found or ruled out (windows inside the hunt: {usable})",
+            ])
         executor = self.fetcher.executor
         begin = getattr(executor, "begin_call", None)
         if begin is not None:
