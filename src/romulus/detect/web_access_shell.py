@@ -12,13 +12,14 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import ClassVar
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from romulus.detect.base import Match, Playbook, pf
-from romulus.detect.bounded import KeyedStore
+from romulus.detect.bounded import KeyedStore, StateExhausted
 from romulus.detect.packets import show
 from romulus.evidence.typed import TypedEvent
 from romulus.hunt.citations import COMPACT_CITATION_NOTE, compact_event, expand_event
@@ -208,6 +209,107 @@ class _Script:
     distinct: set = field(default_factory=set)   # distinct commands seen, up to DISTINCT_KEPT
 
 
+# The order in which scripts requested once are cited and named: the strongest evidence first (a write to the script's
+# own path, then an upload by the same client, then by another client, then command parameters alone), then time.
+_STRONGEST = "high DESC, strength DESC, cmd DESC, ts, path"
+# A roll-up's members in that order, taking one script of each client in turn within each kind of evidence, so the
+# few it cites stand for as many of its clients as they can.
+_MEMBERS = ("SELECT path, client FROM (SELECT path, client, high, strength, cmd, ts, row_number() OVER (PARTITION BY "
+            "client, high, strength, cmd ORDER BY ts, path) AS turn FROM web_shell_singles WHERE {rolled}) "
+            "ORDER BY high DESC, strength DESC, cmd DESC, turn, ts, path LIMIT {limit}")
+
+
+class _Singles:
+    """The scripts that were each requested once, as finalize meets them: one row (host, client, path, high, strength,
+    cmd, ts) each, held in an in-memory table up to the rule's hot size and then in the rule's disk spill, never
+    released. A row the stage volume refuses is counted per host, never dropped silently."""
+    COLUMNS = "host TEXT, client TEXT, path TEXT, high INTEGER, strength INTEGER, cmd INTEGER, ts REAL"
+    INSERT = "INSERT INTO web_shell_singles VALUES (?,?,?,?,?,?,?)"
+    BATCH = 2048
+
+    def __init__(self, rule: AccessLogWebShell):
+        self.rule = rule
+        self.memory = sqlite3.connect(":memory:")
+        self.memory.execute(f"CREATE TABLE web_shell_singles ({self.COLUMNS})")
+        self.held = 0
+        self.disk = None                     # the rule's spill, once the rows outgrew memory
+        self.buffer: list[tuple] = []
+        self.full = False
+        self.refused: dict[str, int] = {}    # host -> rows the stage volume refused
+
+    def add(self, row: tuple) -> None:
+        if self.full:
+            self._refuse([row])
+            return
+        if self.disk is None and self.held < self.rule.HOT:
+            self.memory.execute(self.INSERT, row)
+            self.held += 1
+            return
+        if self.disk is None:
+            self._to_disk()
+            if self.full:
+                self._refuse([row])
+                return
+        self.buffer.append(row)
+        if len(self.buffer) >= self.BATCH:
+            self._flush()
+
+    def _to_disk(self) -> None:
+        spill = self.rule.spill()
+        try:
+            spill.db.execute("DROP TABLE IF EXISTS web_shell_singles")
+            spill.table("web_shell_singles", self.COLUMNS)
+            rows = self.memory.execute("SELECT * FROM web_shell_singles").fetchall()
+            spill.write(self.INSERT, rows)
+        except StateExhausted:
+            self.full = True                 # the rows already held stay readable in memory
+            return
+        self.memory.close()
+        self.memory = None
+        self.disk = spill
+
+    def _flush(self) -> None:
+        rows, self.buffer = self.buffer, []
+        if not rows:
+            return
+        try:
+            self.disk.write(self.INSERT, rows)
+        except StateExhausted:
+            self.full = True
+            self._refuse(rows)
+            return
+        self.held += len(rows)
+
+    def _refuse(self, rows: list[tuple]) -> None:
+        for row in rows:
+            self.refused[row[0]] = self.refused.get(row[0], 0) + 1
+        self.rule.refuse("singles", "the stage volume refused to hold scripts requested once for grouping at "
+                                    "finalize; they were not reported, and their hosts' groups are lower bounds",
+                         len(rows))
+
+    def ready(self) -> None:
+        """Every row written, and the table indexed for the per-host reads. The index only speeds the reads: a stage
+        volume with no room for it leaves the rows readable as they are."""
+        index = "CREATE INDEX IF NOT EXISTS web_shell_singles_host ON web_shell_singles(host, client)"
+        if self.disk is None:
+            self.memory.execute(index)
+            return
+        self._flush()
+        try:
+            self.disk.db.execute(index)
+            self.disk.check()
+        except (sqlite3.OperationalError, StateExhausted):
+            self.disk.db.rollback()
+
+    def query(self, sql: str, params: dict | tuple = ()):
+        return (self.disk.db if self.disk is not None else self.memory).execute(sql, params)
+
+    def close(self) -> None:
+        if self.memory is not None:
+            self.memory.close()
+            self.memory = None
+
+
 class AccessLogWebShell(Playbook):
     """Joins, per web host, a script's first answered request to the upload-style requests before it and to its
     requests carrying commands. Decided at finalize from disk-backed state, so the result does not depend on the
@@ -245,9 +347,17 @@ class AccessLogWebShell(Playbook):
     COMMANDS_KEPT = 3
     DISTINCT_KEPT = 8
     ROLLUP_NAMED = 100      # rolled-up script paths named in a roll-up's notes; beyond it, a count
-    # One client's command-only leads on one host beyond this many scripts are one roll-up: an operator uses a shell
-    # or two; a scanner probing a catch-all site sends the same command to every name on its list.
+    # A script requested more than once (or with more than one command) always keeps its own finding: using a shell is
+    # requesting it again. Scripts requested once are grouped, at most one group per host. One client's beyond this
+    # many are grouped: an operator uses a shell or two; a scanner probing a catch-all site sends the same command to
+    # every name on its list.
     ROLLUP = 5
+    # The scripts requested once by clients that each requested no more than ROLLUP of them are pooled per host, and a
+    # pool of more than POOL is grouped too. One intrusion leaves few scripts that are requested only once, whatever
+    # addresses it comes from; a scan spread over many addresses leaves one request per name per address, so the pool
+    # grows with the scan's spread and wordlist, never with the intrusion. The count is per host over the hunt window,
+    # not per hour or per day: the decision then depends on what was read, never on how it was split or ordered.
+    POOL = 5
     HOT: ClassVar[int] = 4096
     card: ClassVar[dict] = {
         "behavior": "on one web host, a server-side script (php, jsp, asp/aspx, cfm, pl, cgi, ...) under an "
@@ -255,8 +365,10 @@ class AccessLogWebShell(Playbook):
                     "request (PUT/MOVE/COPY, or POST to an upload endpoint); or whose answered requests carry a "
                     "command in a query parameter; or a script in any directory first answered after a 2xx write "
                     "to its own path. Answered means 2xx (a 500 counts only beside a 2xx on the same path; "
-                    "502/503/504 and 3xx never do); an upload is a 2xx. Single-request scripts of one client past "
-                    "five are one roll-up at their strongest lane, naming every script",
+                    "502/503/504 and 3xx never do); an upload is a 2xx. A script requested more than once keeps its "
+                    "own finding; scripts each requested once are one roll-up per host at their strongest lane, "
+                    "counting every script and client, when one client requested more than five of them or the "
+                    "clients that each requested five or fewer requested more than five in all",
         "telemetry": "http_access only (Apache/nginx/IIS access logs: url.original, http.request.method, "
                      "http.response.status_code, source.ip, host). Present in the lab profile. Request bodies, "
                      "content types and response sizes are not typed: multipart uploads are recognised by their "
@@ -265,7 +377,9 @@ class AccessLogWebShell(Playbook):
                     "script, joined by host and time; command parameters are typed request values. Neither shows "
                     "that the script ran a command",
         "benign_and_cost": "deployments into cache or media directories, resizers under image directories, "
-                           "catch-all sites answering scanner probes; one finding per (host, script)",
+                           "catch-all sites answering scanner probes, from one address or spread over many; one "
+                           "finding per (host, script) requested more than once, and at most five findings plus one "
+                           "roll-up per host for scripts each requested once",
         "query_cost": "none beyond the sweep",
         "next_pivot": "the script's every request and client, and the web host's process, file and network records",
         "adds": "web hosts with only an access log: host.web_shell_chain needs file-change records, "
@@ -278,7 +392,9 @@ class AccessLogWebShell(Playbook):
                      "filter, a superset of what this evaluator reads",
         "state": "per (host, script path) under an upload-style directory: counts and compact citations of the "
                  "first answered request, the earliest exact-path write and the first command requests (keyed store, "
-                 "hot set over the rule's disk spill); upload-style requests in a disk table; never released",
+                 "hot set over the rule's disk spill); upload-style requests in a disk table; at finalize, one row per "
+                 "script requested once, held in memory up to the hot size and then in the disk spill, grouped per "
+                 "host by SQL; never released",
         "lanes": "high when an upload link and command parameters both hold, or a write request targeted the "
                  "script's own path before it was answered; lead for either alone. With less than 24 h of the "
                  "host's log read before the first answer, only the same client's upload links (another client's is "
@@ -391,83 +507,184 @@ class AccessLogWebShell(Playbook):
 
     def _upload_before(self, host: str, path: str, client: str, first: float):
         """The upload-style request on `host`, to another path than the script's own (a write to the script itself is
-        its own link), closest before `first` within the window, preferring the same client: (event, same client) or
-        None."""
+        its own link), closest before `first` within the window, preferring the same client: (its compact citation, same
+        client) or None."""
         if not self._uploads_ready:
             return None
-        spill = self._uploads()
-        row = spill.execute(
+        # read at finalize only, after its first statement wrote every buffered upload row: read the table directly
+        row = self._uploads().db.execute(
             "SELECT blob, src=? FROM uploads WHERE host=? AND path<>? AND ts>=? AND ts<=? "
             "ORDER BY src=? DESC, ts DESC, id LIMIT 1",
             (client, host, path, first - self.UPLOAD_WINDOW.total_seconds(), first, client)).fetchone()
-        return (self._event(row[0]), bool(row[1])) if row else None
+        return (row[0], bool(row[1])) if row else None
 
     def finalize(self):
         if self._uploads_ready:
             self._uploads().execute("CREATE INDEX IF NOT EXISTS uploads_host_ts ON uploads(host, ts)")
-        out = []
-        groups: dict[tuple, list] = {}       # (host, client) -> [scripts, lane, kept (best first), rolled paths]
-        for key in sorted(self.scripts.keys(), key=lambda k: (str(k[0]), str(k[1]))):
-            state = self.scripts.peek(key)
-            if state is None or state.first is None:
-                continue                       # no 2xx: a 500 alone, a probe answered only by a proxy, or a write
-            host, path = key
-            # the first answer: the earliest 2xx, or an earlier 500 of the same script
-            earliest = min((item for item in (state.first, state.first_error) if item), key=lambda item: item[0])
-            first = self._event(earliest[1])
-            client = str(first.get("source.ip") or first.get("source.host") or "")
-            upload = self._upload_before(host, path, client, earliest[0]) if state.directory else None
-            if upload is not None and not upload[1] and not self._history_read(host, first):
-                # With less than a day of the host's log behind it, a script's first answer is often just the first
-                # request the hunt read (a resizer at the window's start); another client's upload before it is then
-                # no link. The same client's is kept.
-                upload = None
+        singles = _Singles(self)
+        try:
+            # Every script used more than once is published first, so nothing the grouping below needs (disk) can
+            # cost one; the scripts each requested once are held as rows and grouped per host afterwards.
+            for key in sorted(self.scripts.keys(), key=lambda k: (str(k[0]), str(k[1]))):
+                state = self.scripts.peek(key)
+                found = self._evidence(key, state, note=True)
+                if found is None:
+                    continue
+                first, client, at, upload, write = found
+                host, path = key
+                # A script used more than once (several answers, an answer beside a failure, or several commands) is
+                # its own finding, whoever sent the requests; only a script requested once can be part of a group.
+                if self._used(state):
+                    yield self._decided(host, path, state, first, upload, write)
+                    continue
+                strength = 3 if write is not None else 2 if upload is not None and upload[1] else int(bool(upload))
+                singles.add((str(host), client, str(path), int(self._high(upload, write, state.commands)), strength,
+                             int(bool(state.commands)), at))
+            singles.ready()
+            try:
+                (host,) = singles.query("SELECT min(host) FROM web_shell_singles").fetchone()
+                while host is not None:
+                    yield from self._host_singles(singles, host)
+                    (host,) = singles.query("SELECT min(host) FROM web_shell_singles WHERE host>?",
+                                            (host,)).fetchone()
+            except sqlite3.OperationalError as exc:
+                # a grouping read whose sort could not get temporary disk: the hunt records the rule as partial
+                raise StateExhausted(f"grouping scripts requested once failed ({exc})") from exc
+        finally:
+            singles.close()
+
+    def _host_singles(self, singles: _Singles, host: str):
+        """One host's scripts requested once: those of clients past ROLLUP, and the pool of the other clients' when it
+        is past POOL, are one roll-up; the rest (no more than POOL) keep their own findings."""
+        query = singles.query
+        p = {"host": host, "n": self.ROLLUP}
+        light = "client IN (SELECT client FROM web_shell_singles WHERE host=:host GROUP BY client HAVING count(*)<=:n)"
+        (pool,) = query(f"SELECT count(*) FROM web_shell_singles WHERE host=:host AND {light}", p).fetchone()
+        refused = singles.refused.get(host, 0)
+        # rows the stage volume refused are of unknown clients: counted into the pool, so the group stands for them
+        pooled = pool + refused > self.POOL
+        if not pooled:
+            for (path,) in query(f"SELECT path FROM web_shell_singles WHERE host=:host AND {light} ORDER BY "
+                                 f"{_STRONGEST}", p).fetchall():
+                match = self._rebuild(host, path)
+                if match is not None:
+                    yield match
+        rolled = ("host=:host" if pooled else "host=:host AND client IN (SELECT client FROM web_shell_singles "
+                                              "WHERE host=:host GROUP BY client HAVING count(*)>:n)")
+        count, clients, high, cmd = query(f"SELECT count(*), count(DISTINCT client), max(high), max(cmd) FROM "
+                                          f"web_shell_singles WHERE {rolled}", p).fetchone()
+        if not count:
+            return
+        kinds = dict(query(f"SELECT strength, count(*) FROM web_shell_singles WHERE {rolled} GROUP BY strength",
+                           p).fetchall())
+        members =query(_MEMBERS.format(rolled=rolled, limit=max(self.ROLLUP, self.ROLLUP_NAMED)), p).fetchall()
+        cited, addresses = [], set()
+        for path, address in members[:self.ROLLUP]:
+            match = self._rebuild(host, path)
+            if match is not None:
+                cited.append(match)
+                addresses.add(address)         # each cited script's first answer, which its finding cites
+        named = [path for path, _ in members[:self.ROLLUP_NAMED]]
+        client = (query(f"SELECT client FROM web_shell_singles WHERE {rolled} LIMIT 1", p).fetchone()[0]
+                  if clients == 1 and not refused else None)
+        yield self._roll_up(host, client, count, clients, len(addresses), bool(high), bool(cmd), cited, named,
+                            refused, kinds)
+
+    # What linked each script requested once, by the `strength` held for it, strongest first.
+    _KINDS = ((3, "followed a 2xx write to its own path"), (2, "followed an upload-style request from the same client"),
+              (1, "followed an upload-style request from another client"),
+              (0, "rest on a command in a query parameter alone"))
+
+    def _roll_up(self, host, client, count, clients, addresses, high, cmd, cited, named, refused, kinds) -> Match:
+        least = "at least " if refused else ""
+        evidence = "; ".join(f"{kinds[k]} {text}" for k, text in self._KINDS if kinds.get(k))
+        evidence = f" By evidence, of the {count} counted: {evidence}."
+        evs = sorted({e.id: e for m in cited for e in m.events}.values(), key=lambda e: (e.ts, e.id))
+        if client is not None:
+            claim = (f"On {host}, the client {client or 'unrecorded'} was answered by {least}{count} distinct scripts "
+                     f"matched by this rule, each requested once; the requests of {len(cited)} of them are cited, "
+                     f"those linked to an upload first.{evidence} The scripts are named in the notes.")
+            key = [host, "client", client]
+        else:
+            claim = (f"On {host}, {least}{count} distinct scripts matched by this rule were each requested once, their "
+                     f"first answers going to {least}{clients} different clients; the requests of {len(cited)} of "
+                     f"{least}{count} scripts are cited, those with the strongest evidence first, and {addresses} of "
+                     f"{least}{clients} clients are in cited records.{evidence} The scripts are named in the notes.")
+            key = [host, "clients"]
+        notes = [f"scripts, one request each, their records cited only for the first {len(cited)}: "
+                 + ", ".join(show(path) for path in named)
+                 + (f" and {count - len(named)} more" if count > len(named) else ""),
+                 ("every script here was requested once; a single answer to a request for a script name shows the "
+                  "server answered, not that the script exists (a site that answers every path does so)"
+                  + (f"; for the {kinds[3]} that followed a 2xx write to their own path, the write may have put the "
+                     "script there, though a site that answers every path may answer a write the same way"
+                     if kinds.get(3) else "")),
+                 ("a script requested more than once (answered twice, answered beside a 500, or sent more than one "
+                  "command) keeps a finding of its own and is never in this group; the group holds the scripts each requested once of any client that requested "
+                  "more than five of them, and of all other clients too when those requested more than five in all")]
+        if refused:
+            notes.append(f"{refused} further script(s) requested once on this host were not held for grouping (the "
+                         "stage volume refused them), so they are not counted or named here")
+        attack = ("T1505.003", "T1190") + (("T1059",) if cmd else ())
+        return Match(self.id, claim, self.claim_type, evs, [p for m in cited for p in m.predicate],
+                     evs[0].ts if evs else None, self.severity, "high" if high else "lead", "medium",
+                     cited[0].entities if cited else [], group_key=json.dumps(key), attack=attack, notes=notes,
+                     citation_unavailable=not evs)
+
+    def _rebuild(self, host: str, path: str) -> Match | None:
+        """The finding of one script requested once, decided again from its state (no limit is noted twice)."""
+        state = self.scripts.peek((host, path))
+        found = self._evidence((host, path), state, note=False)
+        if found is None:
+            return None
+        first, _client, _at, upload, write = found
+        return self._decided(host, path, state, first, upload, write)
+
+    def _decided(self, host, path, state, first, upload, write) -> Match:
+        """One script's own finding, from the evidence `_evidence` found, with its cited records expanded."""
+        upload = (self._event(upload[0]), upload[1]) if upload is not None else None
+        write = self._event(write[1]) if write is not None else None
+        commands = [(self._event(blob), name, command) for _ts, blob, name, command in state.commands]
+        return self._match(host, path, state, first, upload, write, commands)
+
+    def _evidence(self, key, state, *, note: bool):
+        """(first answer, its client, its time, upload link, exact-path write) of one script, the links as compact
+        citations, or None when it was never answered with a 2xx or nothing links it (no upload, no write and no
+        command request)."""
+        if state is None or state.first is None:
+            return None                        # no 2xx: a 500 alone, a probe answered only by a proxy, or a write
+        host, path = key
+        # the first answer: the earliest 2xx, or an earlier 500 of the same script
+        earliest = min((item for item in (state.first, state.first_error) if item), key=lambda item: item[0])
+        first = self._event(earliest[1])
+        client = str(first.get("source.ip") or first.get("source.host") or "")
+        upload = self._upload_before(host, path, client, earliest[0]) if state.directory else None
+        if upload is not None and not upload[1] and not self._history_read(host, first):
+            # With less than a day of the host's log behind it, a script's first answer is often just the first
+            # request the hunt read (a resizer at the window's start); another client's upload before it is then
+            # no link. The same client's is kept.
+            upload = None
+            if note:
                 self.note_limit("short_history", "an upload-style request from another client preceded a script's "
                                                  "first answered request, but less than 24 h of the host's access "
                                                  "log was read before it, so the two were not linked", 1)
-            write = (self._event(state.write[1]) if state.write is not None and state.write[0] <= earliest[0]
-                     and earliest[0] - state.write[0] <= self.UPLOAD_WINDOW.total_seconds() else None)
-            commands = [(self._event(blob), name, command) for _ts, blob, name, command in state.commands]
-            if not (upload or write or commands):
-                continue
-            match = self._match(host, path, state, first, upload, write, commands)
-            # A script used more than once (several answers, or several commands) is its own finding; a run of
-            # single-request scripts from one client (a wordlist against a site that answers every path) is grouped
-            # past ROLLUP, at the strongest lane among them.
-            if state.served > 1 or state.command_count > 1 or len(state.distinct) > 1:
-                out.append(match)
-                continue
-            group = groups.setdefault((host, client), [0, "lead", [], []])
-            group[0] += 1
-            if match.proposed_lane == "high":
-                group[1] = "high"
-            group[2].append(match)
-            group[2].sort(key=lambda m: (m.proposed_lane != "high", m.ts, m.group_key))
-            if len(group[2]) > self.ROLLUP + 1:
-                rolled = group[2].pop()
-                if len(group[3]) < self.ROLLUP_NAMED:
-                    group[3].append(json.loads(rolled.group_key)[1])
-        for (host, client), (count, lane, kept, rolled) in sorted(groups.items(),
-                                                                  key=lambda item: tuple(map(str, item[0]))):
-            if count <= self.ROLLUP:
-                out.extend(kept)
-                continue
-            cited = kept[:self.ROLLUP]
-            named = [json.loads(m.group_key)[1] for m in kept] + rolled
-            evs = sorted({e.id: e for m in cited for e in m.events}.values(), key=lambda e: (e.ts, e.id))
-            claim = (f"On {host}, the client {client or 'unrecorded'} was answered by {count} distinct scripts "
-                     f"matched by this rule, each requested once; the requests of {len(cited)} of them are cited, "
-                     f"those linked to an upload first. The scripts are named in the notes.")
-            notes = [f"scripts, one request each, their records cited only for the first {len(cited)}: "
-                     + ", ".join(show(path) for path in named)
-                     + (f" and {count - len(named)} more" if count > len(named) else ""),
-                     ("every script here was requested once; a single answer to a request for a script name shows the "
-                     "server answered, not that the script exists (a site that answers every path does so)")]
-            out.append(Match(self.id, claim, self.claim_type, evs, [p for m in cited for p in m.predicate],
-                             evs[0].ts, self.severity, lane, "medium", cited[0].entities,
-                             group_key=json.dumps([host, "client", client]),
-                             attack=tuple(dict.fromkeys(a for m in cited for a in m.attack)), notes=notes))
-        return out
+        write = (state.write if state.write is not None and state.write[0] <= earliest[0]
+                 and earliest[0] - state.write[0] <= self.UPLOAD_WINDOW.total_seconds() else None)
+        if not (upload or write or state.commands):
+            return None
+        return first, client, earliest[0], upload, write
+
+    @staticmethod
+    def _used(state: _Script) -> bool:
+        """The script was requested more than once: answered twice, answered and also failed (a 500), or sent more
+        than one command. Such a script keeps its own finding and never joins a roll-up."""
+        return (state.served > 1 or (state.first is not None and state.first_error is not None)
+                or state.command_count > 1 or len(state.distinct) > 1)
+
+    @staticmethod
+    def _high(upload, write, commands) -> bool:
+        """High when a write targeted the script itself, or an upload link and command parameters both hold."""
+        return write is not None or (upload is not None and bool(commands))
 
     def _history_read(self, host: str, first: TypedEvent) -> bool:
         earliest = self.hosts.peek(host)
@@ -520,7 +737,7 @@ class AccessLogWebShell(Playbook):
                       + (f", and {others} more cited" if others else "") + ".")
             cited += [event for event, _name, _command in commands]
         linked = exact_write or upload is not None
-        high = (linked and bool(commands)) or exact_write
+        high = self._high(upload, write, commands)
         claim += (" This is the request pattern of a web shell; the log records requests and status codes, not what "
                   "the script ran" + (" or what the upload held." if linked else "."))
         evs = sorted({event.id: event for event in cited}.values(), key=lambda event: (event.ts, event.id))

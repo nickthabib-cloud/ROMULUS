@@ -1,4 +1,5 @@
 """web.access_log_web_shell: a web shell read from a web server's access log alone."""
+import random
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -298,3 +299,281 @@ def test_mission_scale_traffic_keeps_state_per_script_path_only():
     finally:
         rule.close_spill()
     assert [(m.proposed_lane, "x.php" in m.claim) for m in out] == [("high", True)]
+
+
+# -- scripts requested once, spread over many addresses ---------------------------------------------------------------
+
+EDITOR = "192.0.2.20"
+
+
+def spread_scan(addresses=20, names=3, *, start=10, step=0.1, status=lambda a, n: 200, fmt="198.51.100.{}"):
+    """A scan spread over many addresses: each address sends `?cmd=id` once to each of its own few script names."""
+    return [req(start + (a * names + n) * step, f"/uploads/p{a:04d}_{n}.php?cmd=id", src=fmt.format(a + 1),
+                status=status(a, n)) for a in range(addresses) for n in range(names)]
+
+
+def live_upload(minutes=0):
+    """An editor's upload on a busy site: within the hour it is another client's upload before every probe."""
+    return [req(minutes, "/wp-admin/async-upload.php", method="POST", src=EDITOR)]
+
+
+def used_shell(minutes=20):
+    """A shell its client uploaded and then used three times with different commands."""
+    return [req(minutes, "/upload.php", method="POST"),
+            *(req(minutes + 1 + i, f"/uploads/img/t.php?cmd={c}") for i, c in enumerate(["id", "uname+-a",
+                                                                                         "cat+/etc/passwd"]))]
+
+
+def named_in(match):
+    """The script paths a roll-up names, in its order."""
+    listed = match.notes[0].split(": ", 1)[1]
+    return listed.split(" and ", 1)[0].split(", ")
+
+
+def test_a_scan_spread_over_twenty_addresses_is_one_roll_up_not_sixty_highs():
+    _rule, out = run(history() + live_upload() + spread_scan())
+    clean(out)
+    [roll] = out
+    assert (roll.proposed_lane, roll.severity, roll.group_key) == ("high", "high", '["web01", "clients"]')
+    assert ("On web01, 60 distinct scripts matched by this rule were each requested once, their first answers going "
+            "to 20 different clients; the requests of 5 of 60 scripts are cited") in roll.claim
+    # the five cited stand for five clients, each its earliest probe, all linked to the editor's upload
+    assert "5 of 20 clients are in cited records" in roll.claim
+    assert sorted(named_in(roll)) == sorted(f"/uploads/p{a:04d}_{n}.php" for a in range(20) for n in range(3))
+    assert {e.get("source.ip") for e in roll.events} == {EDITOR} | {f"198.51.100.{a}" for a in range(1, 6)}
+    assert roll.attack == ("T1505.003", "T1190", "T1059")
+    assert any("keeps a finding of its own" in note for note in roll.notes)
+
+
+def test_a_real_shell_hidden_in_a_spread_scan_keeps_its_own_finding():
+    _rule, out = run(history() + live_upload() + spread_scan() + used_shell())
+    clean(out)
+    own = [m for m in out if m.group_key == '["web01", "/uploads/img/t.php"]']
+    roll = [m for m in out if m.group_key == '["web01", "clients"]']
+    assert len(out) == 2 and len(own) == 1 and len(roll) == 1
+    assert own[0].proposed_lane == "high"
+    assert "the same client sent an upload-style request, POST /upload.php (status 200)" in own[0].claim
+    assert "3 answered request(s) to it carried a command" in own[0].claim
+    assert "60 distinct scripts" in roll[0].claim and "/uploads/img/t.php" not in named_in(roll[0])
+
+
+@pytest.mark.parametrize("scan", [False, True])
+def test_a_shell_used_from_another_address_than_its_upload_keeps_its_own_high_finding(scan):
+    upload = [req(30, "/api/files/upload", method="POST", src="198.51.100.250")]
+    use = [req(32 + i, f"/files/u.php?x={c}") for i, c in enumerate(["id", "whoami", "ls+-la+/var/www"])]
+    _rule, out = run(history() + upload + use + (live_upload() + spread_scan() if scan else []))
+    clean(out)
+    [own] = [m for m in out if m.group_key == '["web01", "/files/u.php"]']
+    assert own.proposed_lane == "high" and "another client (198.51.100.250)" in own.claim
+    assert len(out) == 1 + scan
+    assert all("/files/u.php" not in named_in(m) for m in out if m is not own)
+
+
+@pytest.mark.parametrize("uploads, lane", [(False, "lead"), (True, "high")])
+def test_a_spread_scan_of_a_catch_all_site_is_one_roll_up_with_or_without_uploads(uploads, lane):
+    # the site answers every path, script or not, with 200
+    pages = [req(5 + i * 0.1, f"/{page}", src=f"198.51.100.{i + 1}") for i, page in enumerate(["admin", "x.zip"])]
+    _rule, out = run(history() + (live_upload() if uploads else []) + pages + spread_scan())
+    clean(out)
+    [roll] = out
+    assert roll.proposed_lane == lane and "60 distinct scripts" in roll.claim and "20 different clients" in roll.claim
+
+
+def test_many_addresses_each_past_five_names_are_one_roll_up_per_host():
+    _rule, out = run(history() + spread_scan(addresses=30, names=8))
+    clean(out)
+    [roll] = out
+    assert roll.group_key == '["web01", "clients"]' and roll.proposed_lane == "lead"
+    assert "240 distinct scripts" in roll.claim and "30 different clients" in roll.claim
+    assert roll.notes[0].endswith(" and 140 more") and len(named_in(roll)) == 100
+
+
+@pytest.mark.parametrize("scripts, grouped", [(5, False), (6, True)])
+def test_the_pool_of_addresses_with_few_scripts_each_is_grouped_past_five(scripts, grouped):
+    # two or three addresses each request a few scripts once, after an upload: an operator's, or a scan's
+    events = history() + live_upload() + [req(10 + i, f"/uploads/k{i}.php?cmd=id", src=f"198.51.100.{i % 3 + 1}")
+                                          for i in range(scripts)]
+    _rule, out = run(events)
+    clean(out)
+    if grouped:
+        [roll] = out
+        assert roll.group_key == '["web01", "clients"]' and roll.proposed_lane == "high"
+        assert "6 distinct scripts" in roll.claim and "3 different clients" in roll.claim
+    else:
+        assert sorted(m.group_key for m in out) == [f'["web01", "/uploads/k{i}.php"]' for i in range(5)]
+        assert {m.proposed_lane for m in out} == {"high"}
+
+
+def test_a_client_past_five_and_a_pool_past_five_are_one_roll_up():
+    heavy = [req(10 + i * 0.1, f"/uploads/h{i}.php?cmd=whoami", src="198.51.100.66") for i in range(8)]
+    light = [req(20 + i, f"/uploads/l{i}.php?cmd=id", src=f"203.0.113.{i + 1}") for i in range(6)]
+    _rule, out = run(history() + heavy + light)
+    clean(out)
+    [roll] = out
+    assert "14 distinct scripts" in roll.claim and "7 different clients" in roll.claim
+    assert set(named_in(roll)) == {f"/uploads/h{i}.php" for i in range(8)} | {f"/uploads/l{i}.php" for i in range(6)}
+
+
+def test_only_answered_scripts_join_a_spread_scan_roll_up():
+    statuses = [200, 302, 503, 500, 504, 301, 404]
+
+    def status(a, n):
+        return 200 if n == 0 else statuses[(a + n) % len(statuses)]
+    # a script that failed (500) and was then answered (200) was requested twice: it keeps its own finding, and its
+    # first answer is the 500
+    failed_then_answered = [req(15, "/uploads/q.php?cmd=id", status=500, src="198.51.100.99"),
+                            req(16, "/uploads/q.php", src="198.51.100.99")]
+    _rule, out = run(history() + live_upload() + spread_scan(status=status) + failed_then_answered)
+    clean(out)
+    [roll] = [m for m in out if m.group_key == '["web01", "clients"]']
+    [own] = [m for m in out if m is not roll]
+    assert own.group_key == '["web01", "/uploads/q.php"]' and "(status 500)" in own.claim
+    expected = {f"/uploads/p{a:04d}_{n}.php" for a in range(20) for n in range(3) if status(a, n) == 200}
+    assert len(expected) == 25 and set(named_in(roll)) == expected
+    assert "25 distinct scripts" in roll.claim and "20 different clients" in roll.claim
+
+
+def test_a_roll_up_counts_its_members_by_evidence():
+    put = [req(40, "/uploads/zz.jsp", method="PUT", status=201, src="203.0.113.9"),
+           req(41, "/uploads/zz.jsp", src="203.0.113.9")]
+    same = [req(42, "/upload.php", method="POST", src="203.0.113.10"), req(43, "/uploads/own.php",
+                                                                          src="203.0.113.10")]
+    _rule, out = run(history() + live_upload() + spread_scan() + put + same)
+    clean(out)
+    [roll] = out
+    assert ("By evidence, of the 62 counted: 1 followed a 2xx write to its own path; 1 followed an upload-style "
+            "request from the same client; 60 followed an upload-style request from another client.") in roll.claim
+    assert any("for the 1 that followed a 2xx write to their own path, the write may have put the script there"
+               in note for note in roll.notes)
+    _rule, [plain] = run(history() + spread_scan())
+    assert "By evidence, of the 60 counted: 60 rest on a command in a query parameter alone." in plain.claim
+    assert not any("write may have put" in note for note in plain.notes)
+
+
+def test_a_write_to_the_script_itself_leads_a_spread_scan_roll_up():
+    # no upload on the site: the probes are command-only leads; one script was written with PUT and then answered once
+    put = [req(40, "/uploads/zz.jsp", method="PUT", status=201, src="203.0.113.9"),
+           req(41, "/uploads/zz.jsp", src="203.0.113.9")]
+    _rule, out = run(history() + spread_scan() + put)
+    clean(out)
+    [roll] = out
+    assert roll.proposed_lane == "high" and "61 distinct scripts" in roll.claim and "21 different clients" in roll.claim
+    assert named_in(roll)[0] == "/uploads/zz.jsp"
+    assert any(e.get("http.request.method") == "PUT" for e in roll.events)
+
+
+def test_a_script_answered_to_several_addresses_keeps_its_own_finding():
+    """Requests from several addresses to one script are use, not one probe: the script keeps its own finding. A
+    wordlist shared by many addresses therefore gives one finding per shared name, bounded by the list."""
+    names = ["shell", "cmd", "x"]
+    events = history() + live_upload() + [req(10 + i * 0.1 + j, f"/uploads/{name}.php?cmd=id",
+                                              src=f"198.51.100.{i + 1}") for i in range(4)
+                                          for j, name in enumerate(names)]
+    _rule, out = run(events)
+    clean(out)
+    assert sorted(m.group_key for m in out) == [f'["web01", "/uploads/{n}.php"]' for n in sorted(names)]
+    assert all(m.proposed_lane == "high" and "4 answered request(s) to it carried a command" in m.claim for m in out)
+
+
+def view(matches):
+    return [(m.proposed_lane, m.group_key, m.claim, m.notes, [e.id for e in m.events], m.attack) for m in matches]
+
+
+def test_spread_scan_findings_do_not_depend_on_read_order_or_partition_splits():
+    events = history() + live_upload() + spread_scan() + used_shell()
+    shuffled = list(events)
+    random.Random(7).shuffle(shuffled)
+    _rule, forward = run(events)
+    _rule, backward = run(list(reversed(events)))
+    _rule, split = run(*(shuffled[i::7] for i in range(7)))
+    assert len(forward) == 2 and view(forward) == view(backward) == view(split)
+
+
+class _SmallHot(AccessLogWebShell):
+    HOT = 32
+
+
+class _LargeHot(AccessLogWebShell):
+    HOT = 20_000
+
+
+def run_on(rule, *batches):
+    """(matches, rows of scripts requested once held on disk at finalize) for one rule instance."""
+    try:
+        out = []
+        for batch in batches:
+            out += rule.consume(list(batch))
+        out += rule.finalize()
+        db = rule._spill.db if rule._spill is not None else None
+        on_disk = db is not None and db.execute(
+            "SELECT count(*) FROM sqlite_master WHERE name='web_shell_singles'").fetchone()[0]
+        return out, db.execute("SELECT count(*) FROM web_shell_singles").fetchone()[0] if on_disk else 0
+    finally:
+        rule.close_spill()
+
+
+def test_mission_scale_spread_scan_spills_to_disk_and_stays_one_roll_up():
+    """Two thousand addresses, three names each, on a site with live uploads, and one used shell among them: the rows
+    of scripts requested once outgrow memory and are grouped on disk, with the same result as in memory and in any
+    read order."""
+    events = (history() + live_upload() + spread_scan(addresses=2000, fmt="2001:db8::{:x}", step=0.005)
+              + used_shell(minutes=50))
+    disk, held = run_on(_SmallHot(), events)
+    assert held == 6000
+    own = [m for m in disk if m.group_key == '["web01", "/uploads/img/t.php"]']
+    roll = [m for m in disk if m.group_key == '["web01", "clients"]']
+    assert len(disk) == 2 and len(own) == 1 and own[0].proposed_lane == "high"
+    assert roll[0].proposed_lane == "high" and "6000 distinct scripts" in roll[0].claim
+    assert "2000 different clients" in roll[0].claim and "5 of 2000 clients are in cited records" in roll[0].claim
+    assert roll[0].notes[0].endswith(" and 5900 more") and len(named_in(roll[0])) == 100
+    clean(disk)
+    memory, held = run_on(_LargeHot(), events)
+    assert held == 0 and view(memory) == view(disk)
+    backward, _held = run_on(_SmallHot(), *(events[i::5] for i in reversed(range(5))))
+    assert view(backward) == view(disk)
+
+
+class _TinyHot(AccessLogWebShell):
+    HOT = 4
+
+
+def test_a_refused_grouping_row_is_counted_and_the_group_says_at_least(monkeypatch):
+    from romulus.detect import bounded
+    original = bounded.Spill.write
+
+    def write(self, sql, rows, **kwargs):
+        if sql.startswith("INSERT INTO web_shell_singles"):
+            raise bounded.StateExhausted("the stage volume is at its reserve")
+        return original(self, sql, rows, **kwargs)
+    monkeypatch.setattr(bounded.Spill, "write", write)
+    rule = _TinyHot()
+    out, held = run_on(rule, history() + live_upload() + spread_scan() + used_shell())
+    clean(out)
+    # the used shell is published whatever the grouping could hold
+    assert [m.proposed_lane for m in out if m.group_key == '["web01", "/uploads/img/t.php"]'] == ["high"]
+    [roll] = [m for m in out if m.group_key == '["web01", "clients"]']
+    assert held == 0 and "at least 4 distinct scripts" in roll.claim
+    assert "4 of at least 4 scripts are cited" in roll.claim and "2 of at least 2 clients" in roll.claim
+    assert any(note.startswith("56 further script(s) requested once on this host were not held") for note in roll.notes)
+    assert rule.capped == 56 and any("refused to hold scripts requested once" in reason and "56 record(s)" in reason
+                                     for reason in rule.limit_reasons())
+
+
+def test_spilled_rows_stay_counted_when_their_index_cannot_be_built(monkeypatch):
+    """Rows of scripts requested once that reached disk stay readable and exact when the stage volume cannot take the
+    index that only speeds the per-host reads."""
+    from romulus.detect import bounded
+    original = bounded.Spill.check
+
+    def check(self):
+        if self.db.execute("SELECT count(*) FROM sqlite_master WHERE name='web_shell_singles_host'").fetchone()[0]:
+            raise bounded.StateExhausted("the stage volume is at its reserve")
+        return original(self)
+    monkeypatch.setattr(bounded.Spill, "check", check)
+    events = history() + live_upload() + spread_scan() + used_shell()
+    out, held = run_on(_TinyHot(), events)
+    assert held == 60
+    roll = [m for m in out if m.group_key == '["web01", "clients"]']
+    assert len(out) == 2 and "60 distinct scripts" in roll[0].claim and "20 different clients" in roll[0].claim
+    assert "at least" not in roll[0].claim and sorted(named_in(roll[0])) == sorted(
+        f"/uploads/p{a:04d}_{n}.php" for a in range(20) for n in range(3))
