@@ -74,9 +74,10 @@ _AUTHORITY_END = re.compile(r"[/?#\\]")
 
 def _userinfo_span(url: str) -> tuple[int, int] | None:
     """Where the userinfo of a URL is, through its "@" (the authority's last one), or None when it has none. The
-    authority follows "scheme://", or starts the text when there is no scheme."""
-    scheme = _URL_SCHEME.match(url)
-    start = scheme.end() if scheme else 0
+    authority follows "scheme://", or starts the text (after any leading spaces) when there is no scheme."""
+    lead = len(url) - len(url.lstrip())
+    scheme = _URL_SCHEME.match(url, lead)
+    start = scheme.end() if scheme else lead
     end = _AUTHORITY_END.search(url, start)
     at = url.rfind("@", start, end.start() if end else len(url))
     return (start, at + 1) if at != -1 else None

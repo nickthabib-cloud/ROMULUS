@@ -7,7 +7,13 @@ import os
 import sys
 from pathlib import Path
 
-from romulus.config import SettingsError, load_settings, session_secret_problem, triage_model, with_agent_model
+from romulus.config import (
+    SettingsError,
+    load_settings,
+    session_secret_problem,
+    triage_model,
+    with_agent_model,
+)
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
 

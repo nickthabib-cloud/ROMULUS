@@ -79,7 +79,8 @@ def test_another_unloadable_setting_is_named_without_its_value(tmp_path):
 @pytest.mark.parametrize("url, masked", [
     (f"http://{USER}:{PASSWORD}@192.0.2.10:9200/x", "http://***@192.0.2.10:9200/x"),
     (f"https://{USER}@search.example.test", "https://***@search.example.test"),
-    (f"https://a:b@c:d@search.example.test/p@q", "https://***@search.example.test/p@q"),
+    ("https://a:b@c:d@search.example.test/p@q", "https://***@search.example.test/p@q"),
+    (f"  http://{USER}:{PASSWORD}@192.0.2.10 ", "  http://***@192.0.2.10 "),
     ("http://192.0.2.10:9200/a@b", "http://192.0.2.10:9200/a@b"),
     ("", ""),
 ])

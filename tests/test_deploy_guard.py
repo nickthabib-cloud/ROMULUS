@@ -22,7 +22,7 @@ REFUSED = 75
 
 def _here_string(name: str) -> str:
     text = DEPLOY.read_text(encoding="utf-8")
-    match = re.search(rf"^\${name} = @'\r?\n(.*?)\r?\n'@\r?$", text, re.S | re.M)
+    match = re.search(rf"^\${name} = @'\r?\n(.*?)\r?\n'@\r?$", text, re.DOTALL | re.MULTILINE)
     assert match, f"${name} here-string not found in {DEPLOY.name}"
     return match.group(1).replace("\r", "") + "\n"
 
@@ -236,7 +236,7 @@ def test_the_remote_install_runs_the_guard_before_it_changes_anything():
 
 def test_the_deploy_sends_the_guard_passes_force_and_names_a_refusal():
     text = DEPLOY.read_text(encoding="utf-8")
-    assert re.search(r"param\(.*\[switch\]\$Force\)", text, re.S)
+    assert re.search(r"param\(.*\[switch\]\$Force\)", text, re.DOTALL)
     assert 'scp -q $guardFile $remoteFile "${Target}:/tmp/"' in text
     assert re.search(r'ssh \$Target "bash /tmp/romulus-deploy.sh \$stamp \$mode \$RemoteHome \$forced \$Extras; '
                      r'rc=`\$\?; rm -f /tmp/romulus-deploy.sh /tmp/romulus-deploy-guard.sh; exit `\$rc"', text)
