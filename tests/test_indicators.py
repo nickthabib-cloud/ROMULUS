@@ -205,7 +205,9 @@ def test_lists_that_do_not_load_at_import_stop_the_rule_not_the_import(tmp_path)
         import romulus.doctor
         from romulus.detect.indicators import IndicatorFileError, IndicatorMatch
         from romulus.detect.registry import fresh_pack
-        for build in (IndicatorMatch, fresh_pack):
+        from romulus.hunt.run import create_hunt
+        hunt = lambda: create_hunt(romulus.doctor.Settings(home={str(tmp_path)!r}), None, None, "analyst")
+        for build in (IndicatorMatch, fresh_pack, hunt):
             try:
                 build()
             except IndicatorFileError as error:
@@ -219,9 +221,11 @@ def test_lists_that_do_not_load_at_import_stop_the_rule_not_the_import(tmp_path)
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False)
     assert result.returncode == 0, result.stderr
     lines = result.stdout.splitlines()
-    assert lines[:2] == [f"refused: the indicator directory {tmp_path / 'missing'} (ROMULUS_INDICATOR_DIR) does not "
-                         "exist"] * 2
-    assert lines[2] == "fail"
+    assert lines[:3] == [f"refused: the indicator directory {tmp_path / 'missing'} (ROMULUS_INDICATOR_DIR) does not "
+                         "exist"] * 3
+    assert lines[3] == "fail"
+    # no hunt was created: create_hunt refused before it opened the store
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_shipped_seed_list_loads():

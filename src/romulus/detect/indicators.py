@@ -213,6 +213,13 @@ except IndicatorFileError as _error:
     _SET, _SET_ERROR = IndicatorSet(digest="unloaded"), _error
 
 
+def default_indicators() -> IndicatorSet:
+    """The lists a hunt matches by default; IndicatorFileError when they did not load at import."""
+    if _SET_ERROR is not None:
+        raise IndicatorFileError(str(_SET_ERROR))
+    return _SET
+
+
 class IndicatorMatch(Playbook):
     state_slice = "strong"           # a strong-indicator rule (see Playbook.state_slice)
     id = "ioc.indicator_match"
@@ -234,9 +241,7 @@ class IndicatorMatch(Playbook):
 
     def __init__(self, indicators: IndicatorSet | None = None):
         super().__init__()
-        if indicators is None and _SET_ERROR is not None:
-            raise IndicatorFileError(str(_SET_ERROR))
-        self.set = indicators or _SET
+        self.set = indicators if indicators is not None else default_indicators()
         self.names: dict[str, Indicator] = {}
         self.ips: dict[str, Indicator] = {}
         self.nets: list[tuple[ipaddress._BaseNetwork, Indicator]] = []
