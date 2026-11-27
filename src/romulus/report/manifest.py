@@ -1546,6 +1546,10 @@ def canonical_manifest(repo: Repo, hunt_id: str, actor: str = "canonical") -> di
         link["target_finding_ids"] = sorted(link["target_finding_ids"])
     graph["links"].sort(key=lambda link: link["id"])
     graph["edges"].sort(key=lambda edge: (edge["pair"], edge["link_key"]))
+    # each incident reads only the edges that leave its members, indexed once (in the edges' order)
+    edges_from: dict[str, list[dict]] = {}
+    for edge in graph["edges"]:
+        edges_from.setdefault(edge["pair"][0], []).append(edge)
     for incident in graph["incidents"]:
         incident["finding_ids"] = sorted(incident["finding_ids"])
         incident["timeline"] = sorted(
@@ -1553,9 +1557,10 @@ def canonical_manifest(repo: Repo, hunt_id: str, actor: str = "canonical") -> di
         )
         incident["link_ids"] = sorted(incident["link_ids"])
         member_ids = set(incident["finding_ids"])
+        member_edges = [edge for item in incident["finding_ids"] for edge in edges_from.get(item, ())]
         incoming = {
-            edge["pair"][1] for edge in graph["edges"]
-            if edge["style"] == "observed" and set(edge["pair"]) <= member_ids
+            edge["pair"][1] for edge in member_edges
+            if edge["style"] == "observed" and edge["pair"][1] in member_ids
         }
         entry_candidates = member_ids - incoming
         incident["entry_point"] = min(
@@ -1571,7 +1576,7 @@ def canonical_manifest(repo: Repo, hunt_id: str, actor: str = "canonical") -> di
         # the narrative follows the timeline: rebuild it from the content-ordered incident
         incident["narrative"] = incident_narrative(incident, canonical_findings, [
             {"from": edge["pair"][0], "to": edge["pair"][1], "link_id": edge["link_key"],
-             "link_type": edge["link_type"], "style": edge["style"]} for edge in graph["edges"]
+             "link_type": edge["link_type"], "style": edge["style"]} for edge in member_edges
         ])
     graph["incidents"].sort(key=lambda incident: incident["id"])
     investigations = canonical["investigations"]
