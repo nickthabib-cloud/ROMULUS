@@ -81,7 +81,11 @@ def test_a_retry_that_runs_out_is_a_failed_read_never_fewer_records():
     client = _client(flaky, sleeps)
     contract = contract_from_types(TARGET, {"@timestamp": "date"})
     # pages of four: two pages are read before the third is refused for good
-    client.iterate = (lambda iterate: lambda q, n, **kw: iterate(q, n, page_size=4, **kw))(client.iterate)
+    iterate = client.iterate
+
+    def small_pages(q, n, **kw):
+        return iterate(q, n, page_size=4, **kw)
+    client.iterate = small_pages
     out = execute(client, SearchIntent(kind="raw", target=TARGET, window=WINDOW), contract)
     assert len(flaky.searches) == 2
     assert out.completeness == Completeness.failed

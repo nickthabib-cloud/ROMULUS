@@ -93,7 +93,7 @@ def retry_safe(method: str, path: str) -> bool:
     method = method.upper()
     if method == "DELETE":
         return False
-    return not (method == "POST" and (path.endswith("/_pit") or path.endswith("/_search/point_in_time")))
+    return not (method == "POST" and path.endswith(("/_pit", "/_search/point_in_time")))
 
 
 def retry_pause(seconds: float) -> None:
