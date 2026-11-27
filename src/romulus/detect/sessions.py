@@ -70,6 +70,10 @@ from romulus.evidence.typed import TypedEvent
 from romulus.site import absent_site_facts
 
 EXAMPLE_LIMIT = 20
+# How long before the hunt window an Arkime session may have begun and still be read, when it ran into the window
+# (Arkime keeps a long session's original firstPacket on every document it saves of it): the sweep and the packet
+# stage both select such sessions by lastPacket over this lookback.
+ARKIME_LOOKBACK_DAYS = 7
 PERIODIC_BY_DESIGN = {"ntp"}      # parser protocol names whose normal operation is a fixed poll interval
 
 
@@ -633,8 +637,9 @@ class LongExternalConnection(_Stitched):
                 ids = ([c["opener_id"]] if c["opener_id"] in staged else []) + leads + c["events"]
                 evs, missing = cite_with_bounds(self.load, self._events, c["ends"], ids, EXAMPLE_LIMIT)
                 arkime_only = set(c["sensors"]) == {ARKIME}
-                claim = (f"Arkime recorded {c['records']} session record(s) for {self._sides(c)} Only the part of the "
-                         "connection that started inside the hunt window is counted." if arkime_only else
+                claim = (f"Arkime recorded {c['records']} session record(s) for {self._sides(c)} The span covers the "
+                         "records the sweep read: those that began inside the hunt window, and those that began up to "
+                         f"{ARKIME_LOOKBACK_DAYS} days before it and ran into it." if arkime_only else
                          f"The sensors recorded {_sensor_counts(c['sensors'])} for {self._sides(c)} "
                          "The span uses the typed connection start and end, including overlapping lookback records. "
                          "Byte totals use one sensor's counters (Arkime when available, otherwise Zeek, then Suricata); "

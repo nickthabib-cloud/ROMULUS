@@ -2205,6 +2205,66 @@ class Sweep:
                 "interim connections older than the start lookback are unsupported: no verified searchable "
                 "cumulative end timestamp and interim flag")
 
+    def _arkime_lookback(self, target: str, contract: FieldContract | None, filters: list[Predicate],
+                         any_of: list[list[Predicate]] | None) -> None:
+        """Arkime session documents that began before the window and ran into it.
+
+        The sweep reads an Arkime target by firstPacket inside the window, and Arkime keeps a long session's original
+        firstPacket on every document it saves of it, so a session opened before the window (a persistent channel)
+        would never be read. Its documents are selected here as the packet stage selects them: lastPacket at or after
+        the window's start, firstPacket in the ARKIME_LOOKBACK_DAYS before it, with the target's own selection, read in
+        partitions of their own before the window's (none of them has a firstPacket inside the window, so no document
+        is read twice and the window's partitions are unchanged). Sessions that began even earlier and ran into the
+        window are counted and named as not evaluated; where lastPacket cannot be range-searched, every session that
+        began before the window is named as not evaluated."""
+        if contract is None or contract.time_field != "firstPacket":
+            return
+        from romulus.detect.sessions import ARKIME_LOOKBACK_DAYS
+        from romulus.sources.compile import build_query
+
+        lookback = timedelta(days=ARKIME_LOOKBACK_DAYS)
+        label = "arkime-lookback:" + self.window.key()
+
+        def gap(reason: str, state: str = "evaluated_partial") -> None:
+            self.partial_reasons.append(f"{target}: {reason}")
+            self._mark_all(target, label, state, {"reasons": [reason]})
+            self._mention_unscanned(target, label, reason)
+
+        if not contract.supports("lastPacket", "gte"):
+            gap("Arkime sessions that began before the hunt window are not evaluated: lastPacket is not "
+                "range-searchable on this target, so a session that began earlier and ran into the window cannot "
+                "be selected")
+            return
+        start = self.window.start
+        overlap = [*filters, Predicate(field="lastPacket", op="gte", value=start.isoformat())]
+        span = Window(start=start - lookback, end=start)
+        earlier = SearchIntent(kind="raw", target=target, filters=overlap, any_of=any_of or [],
+                               window=Window(start=datetime(1970, 1, 1, tzinfo=UTC), end=span.start))
+        try:
+            self.heartbeat()
+            d = self.client.search(target, {"size": 0, "track_total_hits": True,
+                                            "query": build_query(earlier, contract)})
+            total = (d.get("hits") or {}).get("total") or {}
+            exact = total.get("relation") == "eq" and not d.get("timed_out") and not (d.get("_shards") or {}).get("failed")
+            older = total.get("value") if exact else None
+            parts = plan_partitions(self.client, target, contract, span, overlap, any_of)
+            self.heartbeat()
+        except Exception as e:  # noqa: BLE001 - the window's own partitions are still read
+            gap(f"Arkime sessions that began before the hunt window and ran into it are not evaluated: their "
+                f"selection failed: {e}"[:300], "executed_failed")
+            return
+        if older is None or older:
+            count = "an unknown number of" if older is None else f"{older:,}"
+            gap(f"{count} Arkime session document(s) began more than {ARKIME_LOOKBACK_DAYS} days before the hunt "
+                f"window and ran into it; they are not evaluated")
+        parts = [(w, est) for w, est in parts if est]
+        self.repo.set_rule_cells(self.hunt_id, [
+            self._cell(pb, target, w.key(), "planned") for w, _est in parts for pb in self.pack
+            if not (isinstance(pb, BaselinePlaybook)
+                    and self.repo.baseline_window_cell_done(self.hunt_id, pb.id, pb.version, target, w.key()))])
+        for w, est in parts:
+            self.run_partition(target, contract, overlap, w, est, any_of=any_of)
+
     def _select_ics(self, target, contract, any_of):
         from romulus.hunt.ics_filters import selection
 
@@ -2234,6 +2294,7 @@ class Sweep:
         any_of = self._select_ics(target, contract, any_of)
         # counted before retrieval, so records that arrive while the target is read are never reported as missed
         window_datasets, window_unavailable = self._window_dataset_counts(target, contract)
+        self._arkime_lookback(target, contract, filters, any_of)
         try:
             self.heartbeat()
             parts = plan_partitions(self.client, target, contract, self.window, filters, any_of)
