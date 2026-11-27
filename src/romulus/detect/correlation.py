@@ -662,7 +662,7 @@ class InterpreterExternalConnection(Playbook):
     account, port), listing every destination, so routine update traffic is one lead, not one per address."""
     state_slice = "strong"           # a strong-indicator rule (see Playbook.state_slice)
     id = "host.interpreter_external_connection"
-    version = "8"
+    version = "9"
     title = ("Shell, interpreter, relay tool or web-service process made connect() calls to addresses outside the "
              "site's internal networks")
     kind = "aggregate"
@@ -838,6 +838,7 @@ class InterpreterExternalConnection(Playbook):
         cited = evs + [e for e in lineage_events if e.id not in known]    # the observed records the lineage names
         m = Match(self.id, claim, self.claim_type, cited, preds, e0.ts, self.severity, lane, "high",
                   e0.entities(), group_key=key, context_ids={e.id for e in cited} - own)
+        m.outcome_judged = True                    # lowered above only when every counted connect() failed
         m.raw_copies.update(raw)
         m.notes.extend(notes)
         if lineage_events:

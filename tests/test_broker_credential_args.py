@@ -271,3 +271,131 @@ def test_the_strongest_named_store_decides_whatever_the_argument_order(command, 
 def test_unspaced_shell_syntax_and_wrapper_option_values_are_read(command):
     _rule, [m] = judge(sudo(command))
     assert m.proposed_lane == "high" and "/etc/shadow" in m.claim
+
+
+# ---- find's actions, file -f, xargs -a: reads through programs otherwise routine -----------------------------------
+@pytest.mark.parametrize("command, path", [
+    ("/usr/bin/find /etc/shadow -exec cat {} +", "/etc/shadow"),                  # GTFOBins find, file read
+    ("/usr/bin/find /etc/shadow -exec /bin/cat {} ;", "/etc/shadow"),
+    ("/usr/bin/find /etc/shadow -exec cat '{}' \\;", "/etc/shadow"),
+    ("/usr/bin/find /etc/gshadow -execdir base64 {} ;", "/etc/gshadow"),
+    ("/usr/bin/find /etc -maxdepth 1 -name shadow -exec cat {} +", "/etc/shadow"),  # selected by its name test
+    ("/usr/bin/find /etc -iname 'SHADOW*' -ok head {} ;", "/etc/shadow"),
+    ("/usr/bin/find /etc/ssh -name 'ssh_host_*_key' -exec cat {} +", "/etc/ssh/ssh_host_"),
+    ("/usr/bin/find / -name id_ed25519 -exec cat {} ;", "/.../id_ed25519"),       # a literal name at any depth
+    ("/usr/bin/find /etc/shadow -exec sh -c cat {} ;", "/etc/shadow"),
+    ("/usr/bin/find . -exec /bin/sh -c cat /etc/shadow ;", "/etc/shadow"),
+    ("/bin/sh -c find /etc/shadow -exec cat {} \\;", "/etc/shadow"),
+    ("/usr/bin/file -f /etc/shadow", "/etc/shadow"),                                # GTFOBins file, file read
+    ("/usr/bin/file --files-from=/etc/gshadow", "/etc/gshadow"),
+    ("/usr/bin/xargs -a /etc/shadow -0", "/etc/shadow"),                            # GTFOBins xargs, file read
+    ("/usr/bin/xargs --arg-file=/root/.ssh/id_rsa echo", "/root/.ssh/id_rsa"),
+])
+def test_reads_through_find_actions_file_and_xargs_are_high_from_a_terminal(command, path):
+    rule, [m] = judge(sudo(command))
+    assert m.proposed_lane == "high" and m.severity == "high" and path in m.claim
+    assert "reads the files it is given" in m.claim and rule.missing_required == 0
+
+
+@pytest.mark.parametrize("command", [
+    "/usr/bin/find /etc -type f -exec grep -l PermitRootLogin {} +",   # a tree search with no name test
+    "/usr/bin/find /etc ! -name shadow -exec cat {} ;",                 # the name test excludes the file
+    "/usr/bin/find /etc -name '*.conf' -exec cat {} +",
+    "/usr/bin/find /etc/shadow -newer /tmp/stamp",                      # no action at all
+    "/usr/bin/find /etc/shadow -exec ls -l {} ;",                       # metadata only
+    "/usr/bin/find /home -name shadow.txt -exec cat {} ;",
+    "/usr/bin/file /etc/shadow",                                        # file's own type check prints no lines
+    "/usr/bin/xargs -a /tmp/hosts.txt ping -c1",
+    "/usr/bin/grep -rE find.+-exec.+shadow /var/log",                   # an analyst's search for the technique
+])
+def test_find_file_and_xargs_lookalikes_are_not_reported(command):
+    rule, matches = judge(sudo(command))
+    assert matches == [] and rule.missing_required == 0
+
+
+# ---- ownership, ACL and mode changes that open a credential file to another account -----------------------------
+@pytest.mark.parametrize("command, path, phrase", [
+    ("/bin/chown alice /etc/shadow", "/etc/shadow", "ownership to 'alice'"),
+    ("/bin/chown alice:alice /etc/gshadow", "/etc/gshadow", "ownership to 'alice' and group ownership to 'alice'"),
+    ("/bin/chown 1000 /etc/shadow", "/etc/shadow", "ownership to '1000'"),
+    ("/bin/chown :users /etc/shadow", "/etc/shadow", "group ownership to 'users'"),
+    ("/bin/chgrp alice /etc/shadow", "/etc/shadow", "group ownership to 'alice'"),
+    ("/bin/chgrp -h users /etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ed25519_key", "group ownership"),
+    ("/bin/chown -R alice /etc", "/etc/shadow", "the /etc tree (recursively)"),
+    ("/bin/chown --recursive bob /home/alice", "/home/alice/.ssh", "ownership to 'bob'"),
+    ("/bin/chown bob /home/alice/.ssh/id_rsa", "/home/alice/.ssh/id_rsa", "ownership to 'bob'"),
+    ("/bin/chown --reference=/tmp/mine /etc/shadow", "/etc/shadow", "the owner and group of /tmp/mine"),
+    ("/usr/bin/setfacl -m u:alice:r /etc/shadow", "/etc/shadow", "read access for the account 'alice'"),
+    ("/usr/bin/setfacl -m user:alice:4 /etc/shadow", "/etc/shadow", "read access for the account 'alice'"),
+    ("/usr/bin/setfacl -mu:alice:r-- /etc/shadow", "/etc/shadow", "read access for the account 'alice'"),
+    ("/usr/bin/setfacl --modify=g:staff:rw /etc/gshadow", "/etc/gshadow", "read and write access for the group"),
+    ("/usr/bin/setfacl -Rm u:alice:rwx /etc", "/etc/shadow", "the /etc tree (recursively)"),
+    ("/usr/bin/setfacl -m d:u:alice:r /etc/ssh", "/etc/ssh", "read access for the account 'alice'"),
+    ("/usr/bin/setfacl --set u::rw,g::r,o::r /etc/shadow", "/etc/shadow", "read access for every account"),
+    ("/usr/bin/setfacl -m o::r /etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_rsa_key", "every account"),
+    ("/usr/bin/setfacl -M /tmp/acl.txt /etc/shadow", "/etc/shadow", "from /tmp/acl.txt, which the record does not"),
+    ("/bin/chmod o+w /etc/shadow", "/etc/shadow", "writable by every account"),
+    ("/usr/bin/find /etc/shadow -exec chown alice {} ;", "/etc/shadow", "ownership to 'alice'"),
+    ("/bin/sh -c chown alice /etc/shadow && cat /etc/shadow", "/etc/shadow", "'cat' reads the files"),
+])
+def test_ownership_acl_and_mode_changes_that_open_a_credential_file_are_reported(command, path, phrase):
+    rule, [m] = judge(sudo(command))
+    assert path in m.claim and phrase in m.claim and rule.missing_required == 0
+    assert m.proposed_lane == ("high" if "reads the files" in phrase else "lead")
+    assert "T1222.002" in m.attack and m.severity == "high"
+
+
+def test_a_sudoers_ownership_change_is_a_medium_lead():
+    _rule, [m] = judge(sudo("/bin/chown alice /etc/sudoers.d/90-alice"))
+    assert (m.proposed_lane, m.severity) == ("lead", "medium") and m.attack == ("T1548.003", "T1222.002")
+    assert "ownership to 'alice'" in m.claim
+
+
+@pytest.mark.parametrize("command", [
+    "/bin/chown root:shadow /etc/shadow",                 # restoring the expected owner and group
+    "/bin/chown root:root /etc/sudoers",
+    "/bin/chown root.root /etc/sudoers",
+    "/bin/chown 0:42 /etc/gshadow",
+    "/bin/chgrp shadow /etc/shadow",
+    "/bin/chgrp ssh_keys /etc/ssh/ssh_host_ecdsa_key",
+    "/bin/chown -R alice:alice /home/alice/.ssh",         # a user's own key directory
+    "/bin/chown alice /home/alice/.ssh/id_ed25519",
+    "/bin/chown --reference=/etc/shadow /etc/shadow-",   # a backup given the real file's ownership
+    "/bin/chown nginx /etc/ssl/private/site.key",        # a TLS key given to its service: not judged
+    "/bin/chown -R alice /srv/app",
+    "/bin/chown alice /etc",                              # the directory itself, not recursively
+    "/usr/bin/setfacl -b /etc/shadow",                    # removing every ACL entry
+    "/usr/bin/setfacl -x u:alice /etc/shadow",
+    "/usr/bin/setfacl -X /tmp/acl.txt /etc/shadow",
+    "/usr/bin/setfacl -m u:root:r /etc/shadow",
+    "/usr/bin/setfacl -m g:shadow:r /etc/shadow",
+    "/usr/bin/setfacl -m u:alice:--- /etc/shadow",        # an entry that grants nothing
+    "/usr/bin/setfacl -m m::r /etc/shadow",
+    "/usr/bin/setfacl --test -m u:alice:r /etc/shadow",
+    "/usr/bin/setfacl -m u:alice:rw /srv/share/report.txt",
+    "/usr/bin/getfacl /etc/shadow",
+    "/bin/chmod 0640 /etc/shadow",
+    "/bin/chmod g+w /etc/sudoers.d/x",
+])
+def test_routine_ownership_and_acl_administration_is_not_reported(command):
+    rule, matches = judge(sudo(command))
+    assert matches == [] and rule.missing_required == 0
+
+
+def test_a_refused_ownership_change_is_a_lead_worded_as_refused():
+    _rule, [m] = judge(sudo("/bin/chown alice /etc/shadow", reason="command not allowed"))
+    assert m.proposed_lane == "lead" and "sudo refused (command not allowed)" in m.claim
+
+
+def test_an_unknown_decision_on_an_access_change_is_a_positive_counted_as_incomplete():
+    event = sudo("/usr/bin/setfacl -m u:alice:r /etc/shadow")
+    event.outcome = Outcome.unknown
+    rule, [m] = judge(event)
+    assert m.proposed_lane == "lead" and rule.missing_required == 1
+
+
+def test_a_find_naming_many_files_is_bounded():
+    # a long logged command: the files find can hand its action are capped, and a read among the first is found
+    starts = " ".join(f"/srv/f{i}" for i in range(5000))
+    _rule, [m] = judge(sudo(f"/usr/bin/find /etc/shadow {starts} -exec cat {{}} +"))
+    assert m.proposed_lane == "high" and "/etc/shadow" in m.claim

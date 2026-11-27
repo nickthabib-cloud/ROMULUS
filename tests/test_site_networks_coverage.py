@@ -84,7 +84,7 @@ def test_each_changed_rule_carries_a_new_version():
     assert versions == {"bl.ext_dest": "1", "net.horizontal_sweep": "6", "net.long_external_connection": "9", "net.beaconing": "9",
                         "net.rare_client_fingerprint": "4", "net.tls_self_signed_certificate_outbound": "4",
                         "net.tls_short_lived_or_new_certificate_outbound": "4",
-                        "host.ssh_login_external_source": "6", "host.interpreter_external_connection": "8",
+                        "host.ssh_login_external_source": "6", "host.interpreter_external_connection": "9",
                         "corr.process_network_link": "11", "net.outbound_volume_asymmetry": "6"}
 
 
