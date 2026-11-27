@@ -932,10 +932,8 @@ def test_a_multi_hour_cell_writes_what_hourly_lookback_writes_for_records_typed_
 
 def test_staleness_marking_over_thousands_of_overlapping_segments_holds_the_write_lock_briefly(
         monkeypatch, tmp_path):
-    import time
-
-    from romulus.store import repo as repo_module
     from romulus.store import schema
+    from tests.cost_support import WriteWork
 
     repo = Repo(make_engine(tmp_path / "stale.db"))
     migrate(repo.engine)
@@ -956,29 +954,15 @@ def test_staleness_marking_over_thousands_of_overlapping_segments_holds_the_writ
         exclusions={("host-index", SPEC.id): {f"cited-{index}" for index in range(200)}},
         spec_versions={SPEC.id: (SPEC.version, SPEC.key_version)},
     )
-    holds: list[float] = []
-    real = repo_module.write_txn
-
-    class Timed:
-        def __init__(self, engine):
-            self.inner = real(engine)
-
-        def __enter__(self):
-            self.began = time.perf_counter()
-            return self.inner.__enter__()
-
-        def __exit__(self, *exc):
-            try:
-                return self.inner.__exit__(*exc)
-            finally:
-                holds.append(time.perf_counter() - self.began)
-
-    monkeypatch.setattr(repo_module, "write_txn", Timed)
+    # Each write transaction's hold is the CPU time its thread spends in it, with the rows it changed: a busy host
+    # that deschedules the test cannot lengthen it.
+    work = WriteWork(monkeypatch)
 
     stale = repo.stale_baseline_segments_for_exclusions(site="site-a", start=begin, end=START)
 
     assert stale == hours
-    assert len(holds) == hours // 500
-    print(f"staleness: {hours} segments, {len(holds)} write transactions, longest hold {max(holds):.3f}s")
-    assert max(holds) < 2.0
+    assert len(work.transactions) == hours // 500 and work.most_rows <= 500
+    print(f"staleness: {hours} segments, {len(work.transactions)} write transactions, longest hold "
+          f"{work.most_cpu:.3f}s of CPU")
+    assert work.most_cpu < 2.0
     assert {row["status"] for row in repo.baseline_segments()} == {"stale"}

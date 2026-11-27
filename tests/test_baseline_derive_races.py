@@ -8,7 +8,6 @@ named. Another hunt's citation can therefore never come back into active cover t
 """
 from __future__ import annotations
 
-import time
 from datetime import timedelta
 from itertools import pairwise
 
@@ -16,6 +15,7 @@ from romulus.baseline.lookback import LookbackBudget, LookbackWriter
 from romulus.hunt.baseline_writer import _derive_segment, apply_exclusion_changes, refresh_cited_exclusions
 from romulus.store import repo as repo_module
 from romulus.store.repo import Repo
+from tests.cost_support import WriteWork
 from tests.test_baseline_agent_exclusions import _agent_finding, _finished_with_agent_pending
 from tests.test_baseline_held_history import (
     LATER_IMPLANT,
@@ -211,33 +211,17 @@ def test_the_activation_guard_holds_the_write_lock_briefly_over_a_large_union(mo
     repo.create_hunt("hunt-big", repo.get_hunt("hunt-a")["manifest"], "manifest-big", "test")
     repo.add_baseline_hunt_exclusions("hunt-big", site="site-a", start=WINDOW[0], end=WINDOW[1],
                                       exclusions={("host-index", SPEC.id): keys}, spec_versions=SPANS)
-    holds: list[float] = []
-    real = repo_module.write_txn
-
-    class Timed:
-        def __init__(self, engine):
-            self.inner = real(engine)
-
-        def __enter__(self):
-            self.began = time.perf_counter()
-            return self.inner.__enter__()
-
-        def __exit__(self, *exc):
-            try:
-                return self.inner.__exit__(*exc)
-            finally:
-                holds.append(time.perf_counter() - self.began)
-
+    # The hold is the CPU time the activating thread spends inside its write transactions: a busy host that
+    # deschedules the test cannot lengthen it, while a guard that compares the union quadratically would.
     real_finalize = Repo.finalize_baseline_segment
 
     def timed_finalize(self, segment_id):
-        holds.clear()
-        monkeypatch.setattr(repo_module, "write_txn", Timed)
+        work = WriteWork(monkeypatch)
         try:
             return real_finalize(self, segment_id)
         finally:
-            monkeypatch.setattr(repo_module, "write_txn", real)
-            timed_finalize.holds = list(holds)
+            work.uninstall()
+            timed_finalize.work = work
 
     monkeypatch.setattr(Repo, "finalize_baseline_segment", timed_finalize)
     _finish_run(repo)
@@ -245,8 +229,8 @@ def test_the_activation_guard_holds_the_write_lock_briefly_over_a_large_union(mo
 
     (segment,) = repo.baseline_segments(statuses=["active"])
     assert len(segment["excluded_keys"]) >= 50_000
-    longest = max(timed_finalize.holds)
-    print(f"activation guard over {len(keys)} union keys: longest write-lock hold {longest:.3f}s")
+    longest = timed_finalize.work.most_cpu
+    print(f"activation guard over {len(keys)} union keys: longest write-lock hold {longest:.3f}s of CPU")
     assert longest < 2.0
 
 

@@ -8,9 +8,10 @@ however loaded the host is:
   far above the ratio of the input sizes.
 * `cpu_growth` does the same for runs long enough to time by this thread's CPU time, which a busy host cannot inflate
   by descheduling the test.
-* `WriteWork` records, for each write transaction the store runs, the rows it changed and the SQLite
-  virtual-machine instructions it executed: the work done while the write lock was held. It can also prove, after
-  every transaction, that another connection could take the write lock at once.
+* `WriteWork` records, for each write transaction the store runs, the rows it changed, the SQLite
+  virtual-machine instructions it executed and the CPU time its thread spent in it: the work done while the write
+  lock was held. It can also prove, after every transaction, that another connection could take the write lock at
+  once.
 * `ReadWork` counts the virtual-machine instructions every statement on an engine executes: an indexed probe runs a
   few thousand of them, a table scan at least one per row scanned.
 """
@@ -32,10 +33,19 @@ STEP = 1000
 LINEAR_16X = 48
 
 
-def _seconds(fn: Callable[[], object], clock: Callable[[], float]) -> float:
-    began = clock()
-    fn()
-    return clock() - began
+# A call faster than this is repeated until its runs add up to it, and timed as their mean: a run of microseconds is
+# mostly timer resolution and scheduling noise, which would make the ratio of two such runs meaningless.
+MEASURED_SECONDS = 0.005
+
+
+def _seconds(fn: Callable[[], object], clock: Callable[[], float], floor: float = 0.0) -> float:
+    calls, began = 0, clock()
+    while True:
+        fn()
+        calls += 1
+        spent = clock() - began
+        if spent >= floor:
+            return spent / calls
 
 
 def growth(small: Callable[[], object], large: Callable[[], object], *, limit: float, rounds: int = 5,
@@ -44,16 +54,17 @@ def growth(small: Callable[[], object], large: Callable[[], object], *, limit: f
 
     The small side is always run three times first, so a stall that slows one small run cannot make a super-linear
     large run look cheap; the large side is rerun, each time beside another small run, only while the ratio is
-    above `limit`, so a stall that slows one large run cannot fail the comparison either.
+    above `limit`, so a stall that slows one large run cannot fail the comparison either. A run shorter than
+    `MEASURED_SECONDS` is a mean over repeated calls.
     """
-    smalls = [_seconds(small, clock) for _ in range(3)]
+    smalls = [_seconds(small, clock, MEASURED_SECONDS) for _ in range(3)]
     larges: list[float] = []
     for _ in range(rounds):
-        larges.append(_seconds(large, clock))
+        larges.append(_seconds(large, clock, MEASURED_SECONDS))
         ratio = min(larges) / max(min(smalls), 1e-9)
         if ratio <= limit:
             return ratio
-        smalls.append(_seconds(small, clock))
+        smalls.append(_seconds(small, clock, MEASURED_SECONDS))
     return min(larges) / max(min(smalls), 1e-9)
 
 
@@ -75,6 +86,8 @@ class Transaction:
     rows: int           # rows inserted, updated or deleted (sqlite3 total_changes)
     steps: int          # virtual-machine instructions executed, in units of STEP
     statements: int     # statements executed
+    cpu: float          # this thread's CPU seconds from the transaction's start to its commit (descheduling and
+                        # waiting for the lock do not count)
 
 
 def _lock_is_free(path) -> bool:
@@ -111,6 +124,7 @@ class WriteWork:
 
             def __enter__(self):
                 connection = self.inner.__enter__()
+                self.began = time.thread_time()
                 self.raw = connection.connection.driver_connection
                 self.steps, self.statements, self.changes = 0, 0, self.raw.total_changes
 
@@ -126,13 +140,14 @@ class WriteWork:
                 return connection
 
             def __exit__(self, *exc):
+                rows = self.raw.total_changes - self.changes
+                self.raw.set_progress_handler(None, STEP)
+                self.raw.set_trace_callback(None)
                 try:
-                    rows = self.raw.total_changes - self.changes
-                    self.raw.set_progress_handler(None, STEP)
-                    self.raw.set_trace_callback(None)
-                    work.transactions.append(Transaction(rows, self.steps, self.statements))
-                finally:
                     result = self.inner.__exit__(*exc)
+                finally:
+                    cpu = time.thread_time() - self.began
+                    work.transactions.append(Transaction(rows, self.steps, self.statements, cpu))
                 if probe is not None and not _lock_is_free(probe):
                     work.blocked_after.append(len(work.transactions) - 1)
                 return result
@@ -150,6 +165,10 @@ class WriteWork:
     @property
     def most_steps(self) -> int:
         return max(item.steps for item in self.transactions)
+
+    @property
+    def most_cpu(self) -> float:
+        return max(item.cpu for item in self.transactions)
 
 
 class ReadWork:
