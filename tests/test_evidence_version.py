@@ -16,6 +16,7 @@ from romulus.evidence.arkime_protocols import ARKIME_NORMALIZER
 from romulus.evidence.ecar import ECAR_NORMALIZER
 from romulus.evidence.normalize import NORMALIZER_VERSION
 from romulus.evidence.suricata_protocols import SURICATA_NORMALIZER
+from romulus.evidence.syslog_relay import RELAY_ALERT_NORMALIZER
 from romulus.evidence.typed import EVIDENCE_VERSION, RawRef, event_id
 from romulus.evidence.windows import WINDOWS_NORMALIZER
 from romulus.evidence.zeek import ZEEK_NORMALIZER
@@ -26,7 +27,7 @@ from romulus.sources import packets as packet_sources
 EVIDENCE_FILES = ("__init__.py", "auditd.py", "certificates.py", "community.py", "linux_catalog.py",
                   "linux_text.py", "linux_auth_text.py", "linux_service_text.py", "linux_text_types.py",
                   "normalize.py", "raw_scrub.py",
-                  "surrogates.py", "typed.py")
+                  "surrogates.py", "syslog_relay.py", "typed.py")
 PINNED_EVIDENCE = {9: "4e9103b2e1eab468361e1cde83127dd13cd5d87a4c7a0926ac35cf2116524009",
                    10: "e4dffd0944b86200b3c94aa301bead206967c58f565b30d426ee0071bd4f1aa9",
                    11: "150e5e4d74cb0f4891ef4cca7114a709f2038a42fc456e69f7952dcf0f6c9b32",
@@ -104,7 +105,14 @@ PINNED_EVIDENCE = {9: "4e9103b2e1eab468361e1cde83127dd13cd5d87a4c7a0926ac35cf211
                    # title outside an exec group): no typed output changed.
                    # Then that report names the typed events made from a process title's group: no typed
                    # output changed.
-                   21: "a03f17063f69ca30d29a088a6ed64f20d90217dab1448ce8afff96adef409121"}
+                   # Then syslog lines a relay indexed as flat documents naming no dataset are read by their shape
+                   # (syslog_relay.py, which joins this pin): their program, pid, host and body go to the readers the
+                   # other syslog shapes use, and an IDS alert line among them is typed under its own producer
+                   # (suricata-syslog, pinned below). Such documents were counted as records of no normalized
+                   # dataset before, so no stored event is superseded and the epoch stays 21: every other record
+                   # normalizes exactly as before (the normalization, pivot and stack goldens are unchanged), and the
+                   # event ids of existing sources do not move.
+                   21: "4176206b6a8716be28ad51970fa7542dac2e519e78febcfd0d1b0a0d81e0acf6"}
 WINDOWS_EVIDENCE_FILES = ("community.py", "windows.py", "windows_catalog.py", "windows_reassembly.py", "rpc_catalog.py")
 PINNED_WINDOWS = {
     # A record's host addresses stand beside its stable source identifier, so clones that share the identifier
@@ -176,9 +184,10 @@ ARKIME_EVIDENCE_FILES = ("normalize.py", "arkime_protocols.py", "raw_scrub.py", 
 # evidence version that types them.
 # Nor does the dispatcher's optional report of the records no normalizer read, nor that report's audit text and
 # Windows records on a network target.
-PINNED_SURICATA = {"suricata-eve@2": "c9af941fcfbeef21b2eeda87d1e67f197cf086e41fb3108e1c8cb27203d94af5",
+# Nor does the reading of relayed syslog documents, which no EVE or Arkime record is.
+PINNED_SURICATA = {"suricata-eve@2": "568fee20f8e92ea840c01990c4c628aa520b0c8e315589550bb3a9f56a8ab07e",
                    "suricata-eve@1": "8aba0c3bbb2061eef70c0c9dd77e5ab49a42bbed9a68b01ba4b4eeffad181e38"}
-PINNED_ARKIME = {"arkime@1": "59c4e6860c74e33010e5b34c2352837129943f388f83afb2501acf9b27038fc1"}
+PINNED_ARKIME = {"arkime@1": "8601b7aee05607cc0c649df14b756ca6b4a8a640b9756b873786160c89376e8c"}
 
 
 # The packet stage's normalizer: HTTP bodies rebuilt by TShark -> http_body events, and TCP connections rebuilt
@@ -307,3 +316,18 @@ def test_suricata_normalization_matches_the_pinned_producer_version():
 
 def test_arkime_normalization_matches_the_pinned_producer_version():
     assert PINNED_ARKIME.get(ARKIME_NORMALIZER) == _network_files_digest(ARKIME_EVIDENCE_FILES)
+
+
+# Relayed IDS alert lines: the envelope and alert-line readers, the dispatcher that types and identifies the alert,
+# and the address, community id and field helpers they use. An alert's event id is its own identity, so a change
+# to how it is read or identified needs a new producer version.
+RELAY_ALERT_EVIDENCE_FILES = ("syslog_relay.py", "normalize.py", "linux_service_text.py", "linux_text_types.py",
+                              "community.py", "typed.py")
+PINNED_RELAY_ALERT = {"suricata-syslog@1": "4752e7474bd9ef8920748911e8806a1af73ba84f138828895381b030717983d9"}
+
+
+def test_relayed_alert_normalization_matches_the_pinned_producer_version():
+    assert PINNED_RELAY_ALERT.get(RELAY_ALERT_NORMALIZER) == _network_files_digest(RELAY_ALERT_EVIDENCE_FILES), (
+        "relayed alert normalization changed: if its output or identity changed, bump RELAY_ALERT_NORMALIZER in "
+        f"evidence/syslog_relay.py; then record {_network_files_digest(RELAY_ALERT_EVIDENCE_FILES)} for "
+        f"{RELAY_ALERT_NORMALIZER} in tests/test_evidence_version.py")
