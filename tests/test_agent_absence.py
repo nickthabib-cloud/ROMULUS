@@ -17,6 +17,9 @@ from romulus.agent.absence import (
     states_absence,
 )
 from romulus.agent.admission import (
+    ABSENCE_LABELLED_CUT,
+    SUMMARY_MAX_CHARS,
+    SUMMARY_TRUNCATED,
     AddNoteArgs,
     AgentAdmission,
     FinishSessionArgs,
@@ -42,7 +45,7 @@ PURE = (SEEN, LINK, ANALYSIS)
 FOUND = "No typed process record was found for these log lines, so this stays a mention."
 FACT = "The web account ran whoami on web01 right after the upload."
 EDITED = "zero hits or unread records do not confirm an absence"
-KEPT = "the AI did not support; kept as written and labelled"
+KEPT = "ROMULUS did not confirm; kept as written and labelled"
 
 ABSENCE = (*PURE, FOUND) + (
     "no outbound flow seen.",
@@ -220,6 +223,33 @@ def test_one_mixed_sentence_keeps_the_whole_text_even_when_another_is_only_an_ab
     result = neutralise(text, limit=400)
     assert result.text == f"{LABEL} {text}" and result.labelled
     assert result.sentences == (SEEN, "It then ran id, but no child process was seen.")
+
+
+# An absence statement with a clause after it, or a second sentence run into it, beside the same statement alone.
+JOINED = (
+    ("No outbound connection was seen after the web account ran curl on web01.", "No outbound connection was seen."),
+    ("No session was seen before it ran nc to 10.0.0.9.", "No session was seen."),
+    ("Nothing else was observed once the shell opened.", "Nothing else was observed."),
+    ("No login was seen as the shell started.", "No login was seen."),
+    ("No session was seen then the account ran curl.", "No session was seen."),
+    ("No session was recorded where the account ran curl.", "No session was recorded."),
+    ("No login was seen from the user who ran sudo.", "No login was seen from the user."),
+    ("No session was seen for the admin whom the web account impersonated.", "No session was seen for the admin."),
+    ("No login was seen for the account whose key was read.", "No login was seen for the account."),
+    ("No session was seen.The account ran curl.", "No session was seen."),
+    ("No session was seen?it ran curl.", "No session was seen?"),
+)
+
+
+@pytest.mark.parametrize(("joined", "alone"), JOINED)
+def test_a_clause_after_an_absence_statement_keeps_the_whole_text(joined, alone):
+    # the clause can name an observed action: the sentence is never cut, and the whole text is labelled
+    assert states_absence(joined) and states_absence(alone)
+    result = neutralise(f"{FACT} {joined}", limit=400)
+    assert result.text == f"{LABEL} {FACT} {joined}" and result.labelled and result.sentences == (joined,)
+    # the same absence statement without the clause is a sentence of its own, and is replaced
+    alone_result = neutralise(f"{FACT} {alone}", limit=400)
+    assert alone_result.text == f"{FACT} {MARKER}" and not alone_result.labelled
 
 
 @pytest.mark.parametrize("text", RECORD_CLAIMS)
@@ -617,16 +647,86 @@ def test_notes_hypotheses_links_and_summaries_are_checked_and_never_lost(tmp_pat
     assert finished["data"]["summary"] == (
         f"Examined the exec on web01 and its parent. {MARKER} Left: the request that led to it.")
     assert finished["data"]["text_changes"]["changed"][0]["sentences"] == [SEEN]
-    # a summary whose markers would not fit keeps all of its text behind the label: a trace is always left
+    # a summary whose markers would not fit keeps its text behind the label: a trace is always left. The store holds
+    # a summary to its limit, so one at the limit is cut at a sentence end and says so, as an over-length summary is
     many = ("Checked the host and its parent. " + "No session was seen. Then it ran again. " * 60)[:2000].strip()
     crowded = toolbox.execute("finish_session", {"summary": many})
-    assert crowded["data"]["summary"] == f"{LABEL} {many}"
+    assert crowded["status"] == "complete", crowded
+    kept = crowded["data"]["summary"]
+    assert kept.startswith(f"{LABEL} Checked the host and its parent.") and kept.endswith(SUMMARY_TRUNCATED)
+    assert len(kept) <= SUMMARY_MAX_CHARS and MARKER not in kept
+    assert crowded["data"]["text_changes"]["changed"][0]["action"] == ABSENCE_LABELLED_CUT
+    # a labelled summary that fits is stored whole
+    short = "Checked the host and its parent, but no session was seen. Then it ran again."
+    assert toolbox.execute("finish_session", {"summary": short})["data"]["summary"] == f"{LABEL} {short}"
 
     # text without an absence statement is stored as written and the result carries no change
     plain = toolbox.execute("add_note", {"target": finding, "cites": [evidence],
                                          "text": "The parent was not resolved; the lookup returned no records."})
     assert note_text(plain) == "The parent was not resolved; the lookup returned no records."
     assert "text_changes" not in plain["data"]
+
+
+def test_a_session_summary_at_its_limit_keeps_its_label_in_the_store(tmp_path):
+    from romulus.agent.investigate import _BudgetGate, _prompt_set, _run_session
+    from romulus.agent.provider import AgentBudget, BudgetLimits
+    from romulus.agent.provider.base import ToolCall
+    from tests.agent_scripted import ScriptedProvider, response
+    from tests.test_agent_frictions import _hunt
+
+    engine, repo = _hunt(tmp_path, "absence-summary")
+    settings = Settings(home=tmp_path)
+    summary = ("Checked the shell on web01, but no parent process was seen. "
+               + "The lead stays open for the next session. " * 60)[:SUMMARY_MAX_CHARS].strip()
+    assert len(summary) > SUMMARY_MAX_CHARS - len(LABEL)
+    call = ToolCall("f1", "finish_session", {"summary": summary}, "{}")
+    provider = ScriptedProvider([response(tool_calls=[call])])
+    budget = AgentBudget.from_usage(BudgetLimits.from_settings(settings), repo.agent_usage("h1"), clock=lambda: 0.0)
+    outcome = _run_session(settings, repo, "h1", provider, _BudgetGate(budget, settings),
+                           lambda session: Toolbox(repo, "h1", session_id=session), _prompt_set(), purpose="orient")
+    # the session finishes, and the stored summary keeps the label and the mixed sentence, cut at a sentence end
+    assert outcome["state"] == "finished", outcome["summary"][:300]
+    stored = repo.agent_sessions("h1")[-1]["summary"]
+    assert stored == outcome["summary"] and len(stored) <= SUMMARY_MAX_CHARS
+    assert stored.startswith(f"{LABEL} Checked the shell on web01, but no parent process was seen.")
+    assert stored.endswith(SUMMARY_TRUNCATED)
+    engine.dispose()
+
+
+def test_a_hypothesis_statement_at_its_limit_keeps_its_label_and_is_one_hypothesis(tmp_path):
+    repo, toolbox, _admission, finding, _evidence, _entity = _fixture(tmp_path)
+    limit = text_limit(OpenHypothesisArgs, "statement")
+    statement = ("The web account ran a shell on web01, but no parent process was seen. "
+                 + "The upload preceded the shell by a minute. " * 20)[:limit].strip()
+    assert len(statement) > limit - len(LABEL)
+    opened = toolbox.execute("open_hypothesis", {"statement": statement, "supporting": [finding]})
+    # admitted, never refused or failed for its wording: the store holds a statement to its limit, so the
+    # labelled statement is cut at a sentence end and says so
+    assert opened["status"] == "complete", opened
+    stored = repo.agent_hypotheses("h1")[0]["statement"]
+    assert stored.startswith(f"{LABEL} The web account ran a shell on web01, but no parent process was seen.")
+    assert stored.endswith(f"[statement truncated by the product at {limit} characters]") and len(stored) <= limit
+    change = opened["data"]["text_changes"]["changed"][0]
+    assert (change["action"], change["stored_text"]) == (ABSENCE_LABELLED_CUT, stored)
+    # the statement as written, and the stored statement sent back, are the same hypothesis
+    for text in (statement, stored):
+        again = toolbox.execute("open_hypothesis", {"statement": text, "supporting": [finding]})
+        assert again["data"].get("duplicate") is True and again["data"]["hypothesis"] == opened["data"]["hypothesis"]
+    assert len(repo.agent_hypotheses("h1")) == 1
+
+
+def test_a_long_proposal_recorded_as_a_note_says_where_it_was_cut(tmp_path):
+    repo, toolbox, _admission, _finding, evidence, _entity = _fixture(tmp_path)
+    rationale = ("The record shows the exec, but no parent process was seen. "
+                 + "The exec ran as the web account. " * 40)[:1000].strip()
+    result = toolbox.execute("propose_finding", {
+        "claim": "A process execution was observed on web01.", "claim_kind": "execution", "cites": [evidence],
+        "lane": "high", "rationale": rationale})
+    assert result["status"] == "complete" and "duplicate" in result["data"]
+    text = repo.agent_notes("h1")[0]["text"]
+    assert text.startswith("Agent proposal: A process execution was observed on web01. Rationale: "
+                           f"{LABEL} The record shows the exec, but no parent process was seen.")
+    assert text.endswith("[note truncated by the product at 1000 characters]") and len(text) <= 1000
 
 
 def test_a_triage_rationale_keeps_its_verdict_and_its_reason():

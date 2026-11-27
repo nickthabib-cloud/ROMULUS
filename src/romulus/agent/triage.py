@@ -338,8 +338,9 @@ def validate(parsed, chunk_ids: dict[str, list[str]]) -> tuple[dict[str, dict], 
         elif any(cite not in chunk_ids[group] for cite in cites):
             drops["foreign_citation"] += 1
         else:
-            # a sentence stating that something was absent from the telemetry is replaced by a fixed marker (or the
-            # rationale is labelled, when it says nothing else); the verdict is kept either way
+            # a sentence that only states that something was absent from the telemetry is replaced by a fixed marker;
+            # when such a statement shares its sentence with anything else, or too little would be left, the whole
+            # rationale is kept behind a fixed label instead. The verdict is kept either way
             verdicts[group] = {"assessment": assessment, "incident_label": label or None,
                                "rationale": neutralise(" ".join(rationale.split()), limit=MAX_RATIONALE).text,
                                "cites": list(dict.fromkeys(cites))}

@@ -174,21 +174,29 @@ def truncated_summary(text: str) -> str:
 
 ABSENCE_REMOVED = "removed"
 ABSENCE_LABELLED = "kept as written and labelled"
+ABSENCE_LABELLED_CUT = "labelled, and cut to fit the field with a truncation marker"
 
 
-def checked_text(args: BaseModel, field: str, changes: list[dict]) -> str:
+def checked_text(args: BaseModel, field: str, changes: list[dict], *, fit: bool = False) -> str:
     """A free-text argument as it is stored and shown: stripped, and checked for statements that something was
     absent from the telemetry (romulus.agent.absence). A sentence that is only such a statement is replaced by a
     fixed marker; when one is part of a longer sentence, or too little would be left, the whole text is kept
     behind a fixed label instead. The action itself is never refused for it, and the text as the model wrote it
     stays what identities and duplicate checks are derived from. Each field changed is added to `changes`, which
-    the tool result returns to the model."""
-    checked = neutralise(getattr(args, field).strip(), limit=text_limit(type(args), field))
+    the tool result returns to the model.
+
+    `fit` is for a field the store holds to the argument's own limit (a hypothesis statement, a session summary):
+    a labelled text longer than that is cut to fit at a sentence end and marked as cut, as an over-length summary
+    is, so it keeps its label and never fails the write."""
+    limit = text_limit(type(args), field)
+    checked = neutralise(getattr(args, field).strip(), limit=limit)
+    text, action = checked.text, ABSENCE_LABELLED if checked.labelled else ABSENCE_REMOVED
+    if fit and len(text) > limit:
+        text, action = truncated_text(text, limit, field), ABSENCE_LABELLED_CUT
     if checked.changed:
-        changes.append({"field": field, "sentences": list(checked.sentences),
-                        "action": ABSENCE_LABELLED if checked.labelled else ABSENCE_REMOVED,
-                        "stored_text": checked.text})
-    return checked.text
+        changes.append({"field": field, "sentences": list(checked.sentences), "action": action,
+                        "stored_text": text})
+    return text
 
 
 def _with_changes(data: dict, changes: list[dict]) -> dict:
@@ -203,9 +211,9 @@ def absence_notes(changes: list[dict]) -> list[str]:
     for change in changes:
         count = len(change["sentences"])
         statements = f"{count} absence statement{'s' if count != 1 else ''}"
-        if change["action"] == ABSENCE_LABELLED:
-            notes.append(f"AI wording labelled: the {change['field']} contains {statements} the AI did not "
-                         "support; kept as written and labelled")
+        if change["action"] != ABSENCE_REMOVED:
+            notes.append(f"AI wording labelled: the {change['field']} contains {statements} ROMULUS did not "
+                         f"confirm; {change['action']}")
         else:
             notes.append(f"AI wording edited: {statements} removed from the {change['field']}; zero hits or "
                          "unread records do not confirm an absence")
@@ -513,7 +521,7 @@ class AgentAdmission:
                               "techniques", "needs_typed_citation")
             text_changes: list[dict] = []
             written = args.statement.strip()
-            statement = checked_text(args, "statement", text_changes)
+            statement = checked_text(args, "statement", text_changes, fit=True)
             # A hypothesis is the same one when the model wrote the same statement (as before the wording check
             # existed), or sends a stored statement back; two statements that only read the same once checked
             # stay two.
@@ -736,7 +744,8 @@ class AgentAdmission:
                               + [{"kind": "Q", "id": item} for item in raw_ids])
                 suspicious = (any(injection_flags({"event": row["event"]}) for row in rows)
                               or any(row["suspicious_content"] for row in raws))
-                note_id = self._save_note("finding", duplicate["id"], text[:1000], note_cites, suspicious)
+                note_id = self._save_note("finding", duplicate["id"], truncated_text(text, 1000, "note"),
+                                         note_cites, suspicious)
                 return _ok(_with_changes({"duplicate": target_alias, "lane": duplicate["lane"], "note_id": note_id,
                                           "message": "proposal recorded as a note on the existing finding"},
                                          text_changes))
@@ -874,5 +883,5 @@ class AgentAdmission:
     @staticmethod
     def finish_session(args: FinishSessionArgs) -> dict:
         text_changes: list[dict] = []
-        summary = checked_text(args, "summary", text_changes)
+        summary = checked_text(args, "summary", text_changes, fit=True)
         return _ok(_with_changes({"finished": True, "summary": summary}, text_changes))

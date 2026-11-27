@@ -5,9 +5,10 @@ as "no login was seen" is one the product cannot stand behind. `neutralise` find
 rules (no model call) and either replaces them with a fixed marker or keeps the text whole behind a fixed label.
 
 A sentence is replaced only when it holds nothing but the absence statement ("No session to that address was
-seen."). A sentence that also says something else (it has a comma, a bracket, a dash, a colon, a clause word such
-as "but" or "so", a quoted span, or more than a short lead-in before the negative) is never cut: cutting it would
-remove an observed action or the caveat that made it honest. When any absence statement in a text is of that mixed
+seen."). A sentence that also says something else (it has a comma, a bracket, a dash, a colon, a word that joins or
+opens a clause such as "but", "so" or "after", a quoted span, a second sentence run into it with no space, or more
+than a short lead-in before the negative) is never cut: cutting it would remove an observed action or the caveat
+that made it honest. When any absence statement in a text is of that mixed
 kind, when too few of the model's own words would be left, or when the markers would not fit the field, nothing is
 cut: the whole text is kept and prefixed with the label. Either way the text carries a trace of the check.
 
@@ -112,8 +113,14 @@ _DO_WORDS = frozenset({"did", "does", "do"})
 # A new clause: what follows is no longer about the quantified thing.
 _CLAUSE_WORDS = frozenset({"and", "but", "so", "because", "although", "though", "while", "which", "when", "since",
                            "whether", "if", "unless", "until"}) | _DO_WORDS
-# A second statement in the sentence: with one of these it is more than its absence statement.
-_JOINING_WORDS = (_CLAUSE_WORDS - _DO_WORDS) | {"whereas", "however", "therefore", "thus", "hence"}
+# A second statement in the sentence: with one of these it is more than its absence statement. A subordinate or
+# relative clause counts ("no connection was seen after the account ran curl" names an action), so the words that
+# open one do too, also where they only open a phrase ("after the change"): such a sentence is kept, never cut.
+_JOINING_WORDS = (_CLAUSE_WORDS - _DO_WORDS) | {"whereas", "however", "therefore", "thus", "hence", "after",
+                                                "before", "once", "as", "then", "where", "who", "whom", "whose"}
+# Two sentences run together with no space between them ("no session was seen.The account ran curl"): one
+# sentence end is followed directly by a capital letter, or a ! or ? by any letter.
+_RUN_ON = re.compile(r"[.!?](?=[A-Z])|[!?](?=[a-z])")
 # "no egress flow seen": a participle with no auxiliary counts when it closes the phrase, so when one of these or
 # the sentence's end follows it; before a noun it describes that noun ("no match for the tooling seen earlier").
 _AFTER_PARTICIPLE = frozenset({"in", "on", "at", "after", "before", "for", "from", "to", "during", "between",
@@ -335,7 +342,8 @@ def _absence(tokens: list[str]) -> int | None:
 def _mixed(masked: str, tokens: list[str], index: int) -> bool:
     """Whether a sentence with an absence statement at `index` also says something else, so that removing it would
     remove more than the absence statement."""
-    if _MASK in masked or _PARTS.search(masked.strip().rstrip(";.!?")) or _JOINING_WORDS.intersection(tokens):
+    body = masked.strip().rstrip(";.!?")
+    if _MASK in masked or _PARTS.search(body) or _RUN_ON.search(body) or _JOINING_WORDS.intersection(tokens):
         return True
     before = tokens[:index]
     if tokens[index] in _NEGATIONS:
