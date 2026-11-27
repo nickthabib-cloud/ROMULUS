@@ -309,6 +309,27 @@ def test_copies_read_in_different_partitions_and_targets_are_one_alert_in_the_di
             stage.close()
 
 
+def test_identical_lines_of_one_index_split_across_batches_are_one_alert_citing_both_records(tmp_path):
+    """Identical lines are numbered within one batch. When two identical lines of one index (the same signature on
+    the same endpoints and ports in the same millisecond) fall in two batches, each is the first of its batch, so the
+    two share one identity: they are one alert that cites both records. The alert is reported and neither record is
+    lost; only the count of such identical repeats can be one lower than the lines written."""
+    line = rf.alert_line()
+    stage = stage_mod.EventStage(tmp_path)
+    try:
+        reported, cited = [], []
+        for native_id in ("a1", "a2"):
+            events, skips = _alerts([rf.alert_doc(line, native_id=native_id, index=rf.ALERT_INDEX,
+                                                  variant="numeric")])
+            assert len(events) == 1 and not skips
+            fresh, duplicates = stage.unique_windows(events, producers=(RELAY_ALERT_NORMALIZER,))
+            reported.extend(fresh)
+            cited.extend(ref.native_id for event in (*fresh, *duplicates) for ref in event.raw)
+        assert len(reported) == 1 and sorted(cited) == ["a1", "a2"]
+    finally:
+        stage.close()
+
+
 # ------------------------------------------------------------------------------------------------ through the sweep
 def _site_docs(alerts: int = 6, *, repeated: bool = True):
     """A site's two relay indices over ten minutes: the syslog index holds host lines and every alert line, the
