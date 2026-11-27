@@ -35,9 +35,10 @@ python3.12 -m venv "$ROMULUS_HOME/venv"
 ```powershell
 powershell -File scripts/deploy.ps1 -Target <ssh-host> -RemoteHome <romulus-home>
 # -Extras anthropic installs the optional SDK; -SkipInstall copies the code without reinstalling dependencies
+# -Force deploys although ROMULUS is running from that home
 ```
 
-The script copies the working tree to `<romulus-home>/app` (keeping the previous copy as `app.old`), creates `db`, `logs`, `reports` and `cache`, runs `chmod 700` on the home, creates the venv if missing and installs the package. It records the shipped commit in `app/DEPLOYED_COMMIT`. It never creates or changes `.env`.
+The script copies the working tree to `<romulus-home>/app` (keeping the previous copy as `app.old`), creates `db`, `logs`, `reports` and `cache`, runs `chmod 700` on the home, creates the venv if missing and installs the package. It records the shipped commit in `app/DEPLOYED_COMMIT`. It never creates or changes `.env`. **It refuses to replace the code while the web UI or a `romulus` command (a hunt, say) runs from that home**, and names each one: a hunt reads its code as each phase starts, so it could finish on two versions. Stop running hunts (`romulus hunt stop <hunt-id>`) and the web UI, deploy, then continue the hunts (`romulus hunt resume <hunt-id>`) and restart the web UI (section 6). `-Force` deploys anyway; nothing on the host is changed when it refuses.
 
 ### Offline install
 
