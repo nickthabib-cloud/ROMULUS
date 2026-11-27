@@ -433,33 +433,92 @@ def test_only_answered_scripts_join_a_spread_scan_roll_up():
     assert "25 distinct scripts" in roll.claim and "20 different clients" in roll.claim
 
 
+def put_scan(addresses, *, start=40, fmt="203.0.113.{}"):
+    """A spread write scan: each address PUTs one script of its own and requests it once."""
+    out = []
+    for a in range(addresses):
+        path = f"/uploads/w{a:04d}.jsp"
+        out += [req(start + a * 0.2, path, method="PUT", status=201, src=fmt.format(a + 1)),
+                req(start + a * 0.2 + 0.1, path, src=fmt.format(a + 1))]
+    return out
+
+
 def test_a_roll_up_counts_its_members_by_evidence():
-    put = [req(40, "/uploads/zz.jsp", method="PUT", status=201, src="203.0.113.9"),
-           req(41, "/uploads/zz.jsp", src="203.0.113.9")]
-    same = [req(42, "/upload.php", method="POST", src="203.0.113.10"), req(43, "/uploads/own.php",
-                                                                          src="203.0.113.10")]
-    _rule, out = run(history() + live_upload() + spread_scan() + put + same)
+    # six writes to scripts' own paths from six addresses (the pool those fill) beside a spread scan after a live
+    # upload (the other pool): one roll-up holds both, counted by evidence
+    _rule, out = run(history() + live_upload() + spread_scan() + put_scan(6))
     clean(out)
     [roll] = out
-    assert ("By evidence, of the 62 counted: 1 followed a 2xx write to its own path; 1 followed an upload-style "
-            "request from the same client; 60 followed an upload-style request from another client.") in roll.claim
-    assert any("for the 1 that followed a 2xx write to their own path, the write may have put the script there"
+    assert roll.proposed_lane == "high" and "66 distinct scripts" in roll.claim and "26 different clients" in roll.claim
+    assert ("By evidence, of the 66 counted: 6 followed a 2xx write to its own path; 60 followed an upload-style "
+            "request from another client.") in roll.claim
+    assert any("for the 6 that followed a 2xx write to their own path, the write may have put the script there"
                in note for note in roll.notes)
+    # the strongest are cited first: the five cited are writes and their answers
+    assert named_in(roll)[:5] == [f"/uploads/w{a:04d}.jsp" for a in range(5)]
+    assert sum(e.get("http.request.method") == "PUT" for e in roll.events) == 5
     _rule, [plain] = run(history() + spread_scan())
     assert "By evidence, of the 60 counted: 60 rest on a command in a query parameter alone." in plain.claim
     assert not any("write may have put" in note for note in plain.notes)
 
 
-def test_a_write_to_the_script_itself_leads_a_spread_scan_roll_up():
-    # no upload on the site: the probes are command-only leads; one script was written with PUT and then answered once
+@pytest.mark.parametrize("scan", [False, True])
+def test_a_write_or_own_upload_before_one_answer_keeps_its_own_finding_beside_a_spread_scan(scan):
+    """Another actor's scan never decides whether a script its own client wrote or uploaded keeps its own finding."""
     put = [req(40, "/uploads/zz.jsp", method="PUT", status=201, src="203.0.113.9"),
            req(41, "/uploads/zz.jsp", src="203.0.113.9")]
-    _rule, out = run(history() + spread_scan() + put)
+    same = [req(42, "/upload.php", method="POST", src="203.0.113.10"),
+            req(43, "/uploads/own.php?cmd=id", src="203.0.113.10")]
+    _rule, out = run(history() + (live_upload() + spread_scan() if scan else []) + put + same)
     clean(out)
-    [roll] = out
-    assert roll.proposed_lane == "high" and "61 distinct scripts" in roll.claim and "21 different clients" in roll.claim
-    assert named_in(roll)[0] == "/uploads/zz.jsp"
-    assert any(e.get("http.request.method") == "PUT" for e in roll.events)
+    own = {m.group_key: m for m in out if m.group_key != '["web01", "clients"]'}
+    assert set(own) == {'["web01", "/uploads/zz.jsp"]', '["web01", "/uploads/own.php"]'}
+    assert {m.proposed_lane for m in own.values()} == {"high"}
+    assert "the write targeted the script itself" in own['["web01", "/uploads/zz.jsp"]'].claim
+    assert "the same client sent an upload-style request" in own['["web01", "/uploads/own.php"]'].claim
+    rolls = [m for m in out if m.group_key == '["web01", "clients"]']
+    assert len(rolls) == scan
+    if scan:
+        assert "60 distinct scripts" in rolls[0].claim and "20 different clients" in rolls[0].claim
+        assert not {"/uploads/zz.jsp", "/uploads/own.php"} & set(named_in(rolls[0]))
+
+
+@pytest.mark.parametrize("writers, grouped", [(5, False), (6, True)])
+def test_a_spread_write_scan_is_grouped_past_five(writers, grouped):
+    _rule, out = run(history() + put_scan(writers))
+    clean(out)
+    assert {m.proposed_lane for m in out} == {"high"}
+    if grouped:
+        [roll] = out
+        assert roll.group_key == '["web01", "clients"]' and f"{writers} distinct scripts" in roll.claim
+    else:
+        assert sorted(m.group_key for m in out) == [f'["web01", "/uploads/w{a:04d}.jsp"]' for a in range(writers)]
+
+
+def test_a_grouping_read_that_fails_keeps_the_used_shells_and_marks_the_rule_partial(monkeypatch):
+    """A grouping read that cannot get temporary disk stops finalize through the hunt's own driver: the shells
+    already published stay, and the rule's limits name the stop."""
+    import sqlite3
+
+    from romulus.detect import web_access_shell
+    from romulus.hunt.sweep import Sweep
+    original = web_access_shell._Singles.query
+
+    def query(self, sql, params=()):
+        if "count(DISTINCT client)" in sql:
+            raise sqlite3.OperationalError("database or disk is full")
+        return original(self, sql, params)
+    monkeypatch.setattr(web_access_shell._Singles, "query", query)
+    rule = AccessLogWebShell()
+    try:
+        rule.consume(history() + live_upload() + spread_scan() + used_shell())
+        out = list(Sweep._finalize_rule(rule))
+    finally:
+        rule.close_spill()
+    assert [m.group_key for m in out] == ['["web01", "/uploads/img/t.php"]']
+    assert out[0].proposed_lane == "high"
+    assert any("finalize stopped" in reason and "grouping scripts requested once failed" in reason
+               for reason in rule.limit_reasons())
 
 
 def test_a_script_answered_to_several_addresses_keeps_its_own_finding():

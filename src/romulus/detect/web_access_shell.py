@@ -357,6 +357,8 @@ class AccessLogWebShell(Playbook):
     # addresses it comes from; a scan spread over many addresses leaves one request per name per address, so the pool
     # grows with the scan's spread and wordlist, never with the intrusion. The count is per host over the hunt window,
     # not per hour or per day: the decision then depends on what was read, never on how it was split or ordered.
+    # Scripts that followed a write to their own path or their own client's upload are pooled apart, so a scan on the
+    # same host never pulls them into its group.
     POOL = 5
     HOT: ClassVar[int] = 4096
     card: ClassVar[dict] = {
@@ -368,7 +370,9 @@ class AccessLogWebShell(Playbook):
                     "502/503/504 and 3xx never do); an upload is a 2xx. A script requested more than once keeps its "
                     "own finding; scripts each requested once are one roll-up per host at their strongest lane, "
                     "counting every script and client, when one client requested more than five of them or the "
-                    "clients that each requested five or fewer requested more than five in all",
+                    "clients that each requested five or fewer requested more than five in all of one kind (kinds: "
+                    "linked by a write to the script's own path or its own client's upload; linked only by another "
+                    "client's upload or a command parameter)",
         "telemetry": "http_access only (Apache/nginx/IIS access logs: url.original, http.request.method, "
                      "http.response.status_code, source.ip, host). Present in the lab profile. Request bodies, "
                      "content types and response sizes are not typed: multipart uploads are recognised by their "
@@ -378,8 +382,10 @@ class AccessLogWebShell(Playbook):
                     "that the script ran a command",
         "benign_and_cost": "deployments into cache or media directories, resizers under image directories, "
                            "catch-all sites answering scanner probes, from one address or spread over many; one "
-                           "finding per (host, script) requested more than once, and at most five findings plus one "
-                           "roll-up per host for scripts each requested once",
+                           "finding per (host, script) requested more than once, and at most ten findings (five of "
+                           "each kind) plus one roll-up per host for scripts each requested once. A wordlist shared "
+                           "by many addresses requests each name more than once, so it gives one finding per shared "
+                           "name, bounded by the list",
         "query_cost": "none beyond the sweep",
         "next_pivot": "the script's every request and client, and the web host's process, file and network records",
         "adds": "web hosts with only an access log: host.web_shell_chain needs file-change records, "
@@ -554,23 +560,34 @@ class AccessLogWebShell(Playbook):
             singles.close()
 
     def _host_singles(self, singles: _Singles, host: str):
-        """One host's scripts requested once: those of clients past ROLLUP, and the pool of the other clients' when it
-        is past POOL, are one roll-up; the rest (no more than POOL) keep their own findings."""
+        """One host's scripts requested once: those of clients past ROLLUP, and each pool of the other clients' when it
+        is past POOL, are one roll-up; the rest (no more than POOL in each pool) keep their own findings.
+
+        The other clients' scripts form two pools. A script whose own client wrote to its path, or uploaded before
+        it, is pooled apart from those linked only by another client's upload or by a command parameter: a scan
+        spread over many addresses fills the second pool, and it never decides whether the first pool's scripts keep
+        their own findings."""
         query = singles.query
         p = {"host": host, "n": self.ROLLUP}
         light = "client IN (SELECT client FROM web_shell_singles WHERE host=:host GROUP BY client HAVING count(*)<=:n)"
-        (pool,) = query(f"SELECT count(*) FROM web_shell_singles WHERE host=:host AND {light}", p).fetchone()
+        weak, strong = query(f"SELECT coalesce(sum(strength<2), 0), coalesce(sum(strength>=2), 0) FROM "
+                             f"web_shell_singles WHERE host=:host AND {light}", p).fetchone()
         refused = singles.refused.get(host, 0)
-        # rows the stage volume refused are of unknown clients: counted into the pool, so the group stands for them
-        pooled = pool + refused > self.POOL
-        if not pooled:
-            for (path,) in query(f"SELECT path FROM web_shell_singles WHERE host=:host AND {light} ORDER BY "
-                                 f"{_STRONGEST}", p).fetchall():
+        # rows the stage volume refused are of unknown clients and evidence: counted into the pool a scan fills, so
+        # the group stands for them
+        weak_pooled, strong_pooled = weak + refused > self.POOL, strong > self.POOL
+        own = [clause for clause, pooled in (("strength<2", weak_pooled), ("strength>=2", strong_pooled))
+               if not pooled]
+        if own:
+            for (path,) in query(f"SELECT path FROM web_shell_singles WHERE host=:host AND {light} AND "
+                                 f"({' OR '.join(own)}) ORDER BY {_STRONGEST}", p).fetchall():
                 match = self._rebuild(host, path)
                 if match is not None:
                     yield match
-        rolled = ("host=:host" if pooled else "host=:host AND client IN (SELECT client FROM web_shell_singles "
-                                              "WHERE host=:host GROUP BY client HAVING count(*)>:n)")
+        heavy = "client IN (SELECT client FROM web_shell_singles WHERE host=:host GROUP BY client HAVING count(*)>:n)"
+        pools = [clause for clause, pooled in (("strength<2", weak_pooled), ("strength>=2", strong_pooled))
+                 if pooled]
+        rolled = f"host=:host AND ({' OR '.join([heavy, *pools])})"
         count, clients, high, cmd = query(f"SELECT count(*), count(DISTINCT client), max(high), max(cmd) FROM "
                                           f"web_shell_singles WHERE {rolled}", p).fetchone()
         if not count:
@@ -621,8 +638,10 @@ class AccessLogWebShell(Playbook):
                      if kinds.get(3) else "")),
                  ("a script requested more than once (answered twice, answered beside a 500, or sent more than one "
                   "command) keeps a finding of its own and is never in this group; the group holds the scripts each "
-                  "requested once of any client that requested more than five of them, and of all other clients too "
-                  "when those requested more than five in all")]
+                  "requested once of any client that requested more than five of them, and, of all other clients, "
+                  "those linked only by another client's upload or a command parameter when they number more than "
+                  "five, and those that followed a write to their own path or their own client's upload when they "
+                  "number more than five")]
         if refused:
             notes.append(f"{refused} further script(s) requested once on this host were not held for grouping (the "
                          "stage volume refused them), so they are not counted or named here")
