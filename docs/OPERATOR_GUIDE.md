@@ -110,7 +110,7 @@ Then edit it. `doctor` fails if the file is readable by anyone but its owner.
 |---|---|---|
 | `ROMULUS_HOME` | yes | Set it to the same `<romulus-home>`. The template's value is an example; a command run without `ROMULUS_HOME` exported takes the home from this line. |
 | `ROMULUS_SECRET_KEY` | for the web UI | A random value of 32+ characters without spaces, e.g. `python3 -c "import secrets;print(secrets.token_urlsafe(32))"`. It signs web sessions; `doctor` fails without a fit one and `romulus web` refuses to start. |
-| `ES_URL`, `ES_FLAVOR` | yes | `ES_FLAVOR` is `elasticsearch` or `opensearch` and must match the cluster. |
+| `ES_URL`, `ES_FLAVOR` | yes | `ES_FLAVOR` is `elasticsearch` or `opensearch` and must match the cluster. No URL setting (`ES_URL`, `ARKIME_URL`, `AGENT_BASE_URL`, `OLLAMA_URL`) may carry a user or password before the host: ROMULUS refuses to load one, since the URL is shown in manifests and messages. Use the credential settings. |
 | `ES_USERNAME` + `ES_PASSWORD`, or `ES_API_KEY` | yes | The read-only account. An API key, when set, is used instead of the username. |
 | `ES_CA_CERT`, `ES_VERIFY_TLS` | for TLS | The CA that signed the cluster's certificate. Keep verification on. |
 | `ES_INDEX_PATTERNS` | yes | Comma-separated index or data-stream patterns, including the Arkime session indices. Without them there is nothing to hunt. |
@@ -171,6 +171,7 @@ The checks you are most likely to act on:
 
 | Check | Status | What to do |
 |---|---|---|
+| `settings` | FAIL | A setting in `.env` cannot be used, and no other check ran. The line names each setting and why, for example a URL that carries credentials: move them to the credential settings it names. |
 | `es.reachable` | FAIL | Check `ES_URL`, network reach, credentials and the TLS settings (`ES_CA_CERT`, `ES_VERIFY_TLS`). |
 | `os.flavor_version` | FAIL | Set `ES_FLAVOR` to what the cluster is; ROMULUS needs Elasticsearch 8+ or OpenSearch 2.4+. |
 | `es.account` | FAIL | The account is a superuser (`elastic`, `superuser` or `all_access`). Use a read-only account. |

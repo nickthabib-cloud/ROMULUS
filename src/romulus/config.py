@@ -10,7 +10,16 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, SecretStr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from romulus.detect.netdef import EXTERNAL_SETTING, INTERNAL_SETTING, SiteNetworks, parse_networks
 
@@ -49,8 +58,58 @@ def parse_env_file(path: Path) -> dict[str, str]:
 # a model id as providers list them: letters, digits and . _ : / -, bounded
 MODEL_ID = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
 
+# The URL settings, by field, with their environment name and where credentials go instead. A URL is shown in the hunt
+# manifest, in doctor's output and in error messages, so a user or password written into it (user:password@host)
+# would be shown there too: each refuses one.
+URL_SETTINGS = {
+    "es_url": ("ES_URL", "and put them in ES_USERNAME and ES_PASSWORD, or ES_API_KEY"),
+    "arkime_url": ("ARKIME_URL", "and put them in ARKIME_USERNAME and ARKIME_PASSWORD"),
+    "agent_base_url": ("AGENT_BASE_URL", "and put the key in AGENT_API_KEY"),
+    "ollama_url": ("OLLAMA_URL", "(the Ollama checks send none)"),
+}
+_URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
+# where a URL's authority (host, port and any userinfo) ends; a backslash counts, as some clients read it as "/"
+_AUTHORITY_END = re.compile(r"[/?#\\]")
+
+
+def _userinfo_span(url: str) -> tuple[int, int] | None:
+    """Where the userinfo of a URL is, through its "@" (the authority's last one), or None when it has none. The
+    authority follows "scheme://", or starts the text when there is no scheme."""
+    scheme = _URL_SCHEME.match(url)
+    start = scheme.end() if scheme else 0
+    end = _AUTHORITY_END.search(url, start)
+    at = url.rfind("@", start, end.start() if end else len(url))
+    return (start, at + 1) if at != -1 else None
+
+
+def url_has_credentials(url: str) -> bool:
+    """Whether a URL setting carries a user or password before its host."""
+    return _userinfo_span(url.strip()) is not None
+
+
+def mask_url_credentials(url: str) -> str:
+    """The URL with any user and password before its host replaced by ***, for anything that shows it."""
+    span = _userinfo_span(url)
+    return url if span is None else f"{url[:span[0]]}***@{url[span[1]:]}"
+
+
+def url_credentials_problem(field: str, url: str) -> str | None:
+    """Why a URL setting cannot be used (it carries credentials), naming the setting and never the value; or None."""
+    if not url_has_credentials(url):
+        return None
+    name, instead = URL_SETTINGS[field]
+    return (f"{name} must not carry credentials (a user or password before the host), since the URL is shown in hunt "
+            f"manifests, doctor's output and error messages: remove them from {name} {instead}")
+
+
+class SettingsError(ValueError):
+    """The settings cannot be loaded. The message names each setting by its environment name, never its value."""
+
 
 class Settings(BaseModel):
+    # a refused value is never repeated in the error: a URL setting's may hold a password
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     home: Path = Path.home() / "romulus"
     site: str = ""
     web_bind: str = "127.0.0.1:8443"
@@ -253,6 +312,14 @@ class Settings(BaseModel):
             return [p.strip() for p in v.split(",") if p.strip()]
         return v
 
+    @field_validator(*URL_SETTINGS)
+    @classmethod
+    def _url_without_credentials(cls, v: str, info) -> str:
+        problem = url_credentials_problem(info.field_name, v)
+        if problem:
+            raise ValueError(problem)
+        return v
+
     @field_validator("es_flavor")
     @classmethod
     def _flavor(cls, v: str) -> str:
@@ -357,11 +424,14 @@ class Settings(BaseModel):
         return self.ollama_model_synthesis or self.ollama_model_triage
 
     def redacted(self) -> dict[str, str]:
-        """Safe-to-print view: secrets show only whether they are set."""
+        """Safe-to-print view: secrets show only whether they are set, and a URL never shows a user or password (one
+        cannot load, but a copy made without validation could hold one)."""
         out = {}
         for name, value in self.model_dump().items():
             if isinstance(getattr(self, name), SecretStr):
                 out[name] = "<set>" if getattr(self, name).get_secret_value() else "<unset>"
+            elif name in URL_SETTINGS:
+                out[name] = mask_url_credentials(str(value))
             else:
                 out[name] = str(value)
         return out
@@ -450,7 +520,22 @@ def load_settings(env_file: Path | None = None, environ: dict[str, str] | None =
         import logging
         logging.getLogger("romulus.config").warning("AGENT_MODE is deprecated and ignored; use AGENT_DEFAULT and --agent/--no-agent")
     kwargs = {ENV_MAP[k]: v for k, v in merged.items() if k in ENV_MAP and v != ""}
-    return Settings(**kwargs)
+    try:
+        return Settings(**kwargs)
+    except ValidationError as error:
+        raise SettingsError(settings_error_text(error)) from None
+
+
+def settings_error_text(error: ValidationError) -> str:
+    """Each problem of a settings error as "<ENV_NAME>: why", joined by "; ": never a value."""
+    names = {field: key for key, field in ENV_MAP.items()}
+    problems = []
+    for item in error.errors(include_url=False, include_context=False, include_input=False):
+        field = str(item["loc"][0]) if item.get("loc") else ""
+        name = names.get(field, field.upper() or "settings")
+        message = str(item["msg"]).removeprefix("Value error, ")
+        problems.append(message if message.startswith(name) else f"{name}: {message}")
+    return "; ".join(problems)
 
 
 MIN_SESSION_SECRET_LENGTH = 32
