@@ -87,13 +87,24 @@ def last_response_surrogate_free() -> bool:
     return getattr(_response_text, "free", False)
 
 
-def retry_safe(method: str, path: str) -> bool:
-    """Whether a request may be sent again after a transient failure: every allowed read, but not the opening of a
-    point in time (a lost answer would leave a point in time open that nobody releases) and not a release."""
+# Statuses with which the cluster itself refused a request before doing it: a point in time refused so was never opened.
+PIT_OPEN_RETRY_STATUSES = frozenset({429, 503})
+
+
+def opens_pit(method: str, path: str) -> bool:
+    return method.upper() == "POST" and path.endswith(("/_pit", "/_search/point_in_time"))
+
+
+def retry_safe(method: str, path: str, status: int | None = None) -> bool:
+    """Whether a request that failed transiently (with `status`, or None for a connection failure) may be sent again:
+    every allowed read; the opening of a point in time only when the cluster refused it outright (429 or 503), since
+    after a lost answer or a gateway error it may have opened one that nobody would release; never a release."""
     method = method.upper()
     if method == "DELETE":
         return False
-    return not (method == "POST" and path.endswith(("/_pit", "/_search/point_in_time")))
+    if opens_pit(method, path):
+        return status in PIT_OPEN_RETRY_STATUSES
+    return True
 
 
 def retry_pause(seconds: float) -> None:
@@ -343,10 +354,11 @@ class ElasticClient:
     # -- transport -------------------------------------------------------------------------
     def request(self, method: str, path: str, body: dict | None = None, params: dict | None = None, *,
                 deadline: float | None = None, clock: Callable[[], float] = time.monotonic,
-                on_retry: Callable[[], bool] | None = None) -> dict:
+                on_retry: Callable[[], bool] | None = None, retry: bool = True) -> dict:
         """One allowed request, sent again after a transient failure when `retry_safe` (see RETRY_STATUSES). A
         retry is not sent when its wait would reach `deadline` (on `clock`) or when `on_retry` (the caller's query
-        budget, which counts every physical request) refuses it; the last failure is then raised."""
+        budget, which counts every physical request) refuses it, or ever with `retry` False (a caller that answers
+        a person or a model at once, and can ask again); the last failure is then raised."""
         check_allowed(method, path, self.flavor)
         if body is not None:
             _scan_body(body)
@@ -356,14 +368,14 @@ class ElasticClient:
             if self.flavor == "opensearch" and self.backend is None:
                 # the OpenSearch table and its point-in-time calls depend on the version: confirm it first
                 self.info()
-        retry = retry_safe(method, path)
         waited = 0.0
         attempt = 1
         while True:
             try:
                 return self._send(method, path, body, params)
             except _Transient as failure:
-                wait = self._retry_wait(failure, attempt, waited) if retry and attempt < RETRY_ATTEMPTS else None
+                again = retry and attempt < RETRY_ATTEMPTS and retry_safe(method, path, failure.status)
+                wait = self._retry_wait(failure, attempt, waited) if again else None
                 if wait is not None and deadline is not None and clock() + wait >= deadline:
                     wait = None
                 if wait is not None and on_retry is not None and not on_retry():
@@ -477,7 +489,8 @@ class ElasticClient:
         })
 
     def search(self, target: str | None, body: dict, *, deadline: float | None = None,
-               clock: Callable[[], float] = time.monotonic, on_retry: Callable[[], bool] | None = None) -> dict:
+               clock: Callable[[], float] = time.monotonic, on_retry: Callable[[], bool] | None = None,
+               retry: bool = True) -> dict:
         path = f"/{target}/_search" if target is not None else "/_search"
         params = {"filter_path": SEARCH_FILTER_PATH}
         if "pit" not in body:
@@ -486,7 +499,8 @@ class ElasticClient:
             # reports as a failed search. A point-in-time search takes no such parameter; its point in time was
             # opened only with every shard present, and a shard lost afterwards fails in the response.
             params["allow_partial_search_results"] = "false"
-        return self.request("POST", path, body, params=params, deadline=deadline, clock=clock, on_retry=on_retry)
+        return self.request("POST", path, body, params=params, deadline=deadline, clock=clock, on_retry=on_retry,
+                            retry=retry)
 
     def search_partial(self, target: str | None, body: dict) -> dict:
         """A search answered from the shards the cluster has. Only for a caller that states the answer is
@@ -544,11 +558,12 @@ class ElasticClient:
                 pass
 
     # -- search ----------------------------------------------------------------------------
-    def run(self, q: CompiledQuery) -> tuple[SearchOutcome, dict | None]:
+    def run(self, q: CompiledQuery, *, deadline: float | None = None, clock: Callable[[], float] = time.monotonic,
+            on_retry: Callable[[], bool] | None = None) -> tuple[SearchOutcome, dict | None]:
         """Execute a single-request (aggregate/histogram) query. Returns (outcome shell, response)."""
         started = datetime.now(UTC)
         try:
-            d = self.search(q.target, q.body)
+            d = self.search(q.target, q.body, deadline=deadline, clock=clock, on_retry=on_retry)
         except SourceError as e:
             return SearchOutcome(target=q.target, fingerprint=q.fingerprint, started_at=started,
                                  ended_at=datetime.now(UTC), completeness=Completeness.failed,

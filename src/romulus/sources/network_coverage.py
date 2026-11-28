@@ -169,7 +169,7 @@ def _recent_window(client, target, contract):
     """The DOCTOR_LOOKBACK ending at the target's newest record; None for a target with no record. Raises
     ValueError when the answer cannot be read as a complete one."""
     response = client.search(target, {"size": 0, "track_total_hits": False, "timeout": "10s",
-                                      "aggs": {"newest": {"max": {"field": contract.time_field}}}})
+                                      "aggs": {"newest": {"max": {"field": contract.time_field}}}}, retry=False)
     if not isinstance(response, dict) or _incomplete(response) is not None:
         raise ValueError("newest record time unknown")
     aggregations = response.get("aggregations")

@@ -133,25 +133,87 @@ def test_a_read_timeout_is_not_retried():
     assert sleeps == []
 
 
-def test_opening_or_releasing_a_point_in_time_is_never_sent_again():
-    assert not retry_safe("POST", "/idx/_pit") and not retry_safe("POST", "/idx/_search/point_in_time")
-    assert not retry_safe("DELETE", "/_pit") and not retry_safe("DELETE", "/_search/point_in_time")
+def test_a_point_in_time_open_is_sent_again_only_after_an_outright_refusal():
+    for path in ("/idx/_pit", "/idx/_search/point_in_time"):
+        assert retry_safe("POST", path, 429) and retry_safe("POST", path, 503)
+        assert not retry_safe("POST", path, 502) and not retry_safe("POST", path, 504)
+        assert not retry_safe("POST", path, None)                    # a connection failure: it may exist
+    assert not retry_safe("DELETE", "/_pit", 503) and not retry_safe("DELETE", "/_search/point_in_time", 429)
     assert retry_safe("POST", "/_search") and retry_safe("POST", "/idx/_search") and retry_safe("POST", "/idx/_count")
     assert retry_safe("GET", "/idx/_mapping") and retry_safe("GET", "/")
+
+
+def _pit_cluster(first):
+    """A cluster whose first PIT open fails with `first` (a response, or an exception to raise), then works."""
     opens: list[str] = []
 
     def handler(request: httpx.Request):
         if request.url.path == "/":
             return httpx.Response(200, json={"version": {"number": "8.17.0"}})
-        opens.append(request.url.path)
-        return httpx.Response(503)
+        if request.url.path.endswith("/_pit") and request.method == "POST":
+            opens.append(request.url.path)
+            if len(opens) == 1:
+                if isinstance(first, Exception):
+                    raise first
+                return first
+            return httpx.Response(200, json={"id": "pit1"})
+        if request.url.path == "/_pit":
+            return httpx.Response(200, json={"succeeded": True})
+        return httpx.Response(200, json={"pit_id": "pit1", "timed_out": False, "_shards": {"failed": 0},
+                                         "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}})
+    return opens, handler
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_refused_point_in_time_open_is_retried(status):
+    opens, handler = _pit_cluster(httpx.Response(status))
     sleeps: list[float] = []
     client = ElasticClient(Settings(es_url="http://es"), transport=httpx.MockTransport(handler), sleep=sleeps.append)
     q = compile_es(SearchIntent(kind="raw", target="idx", window=WINDOW),
                    contract_from_types("idx", {"@timestamp": "date"}))
-    with pytest.raises(SourceError, match="HTTP 503"):
+    assert list(client.iterate(q, 10)) and opens == ["/idx/_pit", "/idx/_pit"] and len(sleeps) == 1
+
+
+@pytest.mark.parametrize("first", [httpx.Response(502), httpx.Response(504),
+                                   httpx.ConnectError("connection reset"), httpx.RemoteProtocolError("closed")])
+def test_a_point_in_time_open_that_may_have_happened_is_never_sent_again(first):
+    opens, handler = _pit_cluster(first)
+    sleeps: list[float] = []
+    client = ElasticClient(Settings(es_url="http://es"), transport=httpx.MockTransport(handler), sleep=sleeps.append)
+    q = compile_es(SearchIntent(kind="raw", target="idx", window=WINDOW),
+                   contract_from_types("idx", {"@timestamp": "date"}))
+    with pytest.raises(SourceError):
         list(client.iterate(q, 10))
     assert opens == ["/idx/_pit"] and sleeps == []
+
+
+def test_a_caller_that_answers_at_once_is_never_made_to_wait():
+    sim = SimSearch.from_counts([2, 2], root="root_opensearch_3.3.0")
+    flaky = Flaky(sim, {0: 1}, lambda _r: httpx.Response(503))
+    sleeps: list[float] = []
+    with pytest.raises(SourceError, match="HTTP 503"):
+        _client(flaky, sleeps).search(None, {"size": 0}, retry=False)
+    assert sleeps == [] and len(flaky.refused) == 1
+
+
+def test_an_aggregate_retry_counts_against_the_callers_budget():
+    calls: list[bytes] = []
+
+    def handler(request: httpx.Request):
+        if request.url.path == "/":
+            return httpx.Response(200, json={"version": {"number": "8.17.0"}})
+        calls.append(request.content)
+        return httpx.Response(503)
+    sleeps: list[float] = []
+    client = ElasticClient(Settings(es_url="http://es"), transport=httpx.MockTransport(handler), sleep=sleeps.append)
+    spent: list[bool] = []
+
+    def budget():
+        spent.append(True)
+        return False                       # the caller has no query left for a retry
+    out = execute(client, SearchIntent(kind="aggregate", target="idx", window=WINDOW, group_by=["host.name"]),
+                  contract_from_types("idx", {"@timestamp": "date", "host.name": "keyword"}), on_query=budget)
+    assert out.completeness == Completeness.failed and len(calls) == 1 and sleeps == [] and spent == [True]
 
 
 def test_retries_count_against_the_query_budget_and_stop_at_the_deadline():

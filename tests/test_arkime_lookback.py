@@ -1,9 +1,12 @@
-"""An Arkime session that began before the hunt window and ran into it is evaluated; one that began earlier than the
-lookback is named as not evaluated; the window's own reads are unchanged by either."""
+"""An Arkime session that began before the hunt window and ran into it is evaluated, also one that began earlier than
+the lookback while such records are few; past that cap they are named as not evaluated over the hours they ran into,
+so the baseline writer still writes the other hours. The window's own reads are unchanged by any of it."""
 import json
 from datetime import timedelta
 
 from romulus.config import Settings
+from romulus.hunt import sweep as sw
+from romulus.hunt.baseline_writer import _cell_span, whole_hour_span, whole_window_cell, writable_runs
 from romulus.hunt.packets import OVERLAP_LOOKBACK
 from romulus.hunt.sweep import Sweep
 from romulus.sources.es import ElasticClient
@@ -17,6 +20,7 @@ from tests.throughput_fixture import ARKIME_TYPES, MiniES
 WINDOW = Window(start=T0 - timedelta(hours=1), end=T0 + timedelta(hours=2))
 CONTRACT = contract_from_types(INDEX, ARKIME_TYPES)
 LONG = "net.long_external_connection"
+EXT_DEST = "bl.ext_dest"
 
 
 def _in_window() -> list[dict]:
@@ -27,12 +31,30 @@ def _in_window() -> list[dict]:
                 dst="198.51.100.9", dport=8443, cid="1:inlong=")]
 
 
+class _SessionES(MiniES):
+    """MiniES that also answers the top-level min/max of a time field, as a cluster does (epoch milliseconds)."""
+
+    def _search(self, target, body):
+        out = super()._search(target, body)
+        aggs = body.get("aggs") or {}
+        extra = {name: spec for name, spec in aggs.items() if name not in ("h", "g")}
+        if extra:
+            rows = self._matching(target, body.get("query", {"bool": {}}))
+            values = {}
+            for name, spec in extra.items():
+                (kind, conf), = spec.items()
+                stamps = [row[2]["_source"][conf["field"]] for row in rows]
+                values[name] = {"value": (min if kind == "min" else max)(stamps) if stamps else None}
+            out["aggregations"] = {**(out.get("aggregations") or {}), **values}
+        return out
+
+
 def _hunt(docs: list[dict], tmp_path, contract=CONTRACT):
     engine = make_engine(":memory:")
     migrate(engine)
     repo = Repo(engine)
     repo.create_hunt("h1", {"targets": [INDEX]}, "d", "t")
-    es = MiniES({INDEX: docs}, {INDEX: contract.time_field})
+    es = _SessionES({INDEX: docs}, {INDEX: contract.time_field})
     seen: list[dict] = []
     transport = es.transport()
 
@@ -97,15 +119,71 @@ def test_the_window_reads_are_byte_identical_with_or_without_earlier_sessions(tm
     assert not sweep.partial_reasons and not base.partial_reasons
 
 
-def test_a_session_older_than_the_lookback_that_ran_into_the_window_is_named(tmp_path):
-    ancient = session("ancient", first=WINDOW.start - OVERLAP_LOOKBACK - timedelta(hours=1),
-                      seconds=OVERLAP_LOOKBACK.total_seconds() + 7200, dst="192.0.2.180", cid="1:ancient=")
-    repo, sweep, _seen = _hunt([*_in_window(), ancient], tmp_path)
-    reasons = [r for r in sweep.partial_reasons if "more than 7 days before" in r]
-    assert reasons == [(f"{INDEX}: 1 Arkime session document(s) began more than 7 days before the hunt window and "
-                        "ran into it; they are not evaluated")]
-    gaps = [c for c in repo.rule_cells("h1") if c["partition"].startswith("arkime-lookback:")]
+def _ancient(until):
+    """A channel that began a day before the lookback and ran into the window until `until`."""
+    first = WINDOW.start - OVERLAP_LOOKBACK - timedelta(days=1)
+    return session("ancient", first=first, seconds=(until - first).total_seconds(), dst="192.0.2.180", dport=4444,
+                   cid="1:ancient=")
+
+
+def _writable(repo, sweep, rule_id):
+    """What the baseline writer makes of the target's window cells for one rule: (unplaced cells, writable runs,
+    hours not written by reason)."""
+    # as the writer selects them: the finalize cell ("window") and split parents are not window cells
+    cells = [c for c in repo.rule_cells("h1") if c["rule_id"] == rule_id and c["state"] != "split"
+             and c["partition"] != "window"]
+    unplaced = [c["partition"] for c in cells if whole_window_cell(c)]
+    spans = {c["partition"]: _cell_span(c["partition"]) for c in cells}
+    runs, skipped = writable_runs([c for c in cells if spans[c["partition"]]], spans,
+                                  whole_hour_span(WINDOW.start, WINDOW.end), deduplicates=False)
+    return unplaced, runs, skipped
+
+
+def test_a_session_older_than_the_lookback_is_read_while_such_records_are_few(tmp_path):
+    repo, sweep, _seen = _hunt([*_in_window(), _ancient(WINDOW.start + timedelta(minutes=90))], tmp_path)
+    assert not sweep.partial_reasons
+    claims = [claim for rule, claim in _findings(repo) if rule == LONG]
+    assert any("192.0.2.180:4444" in claim for claim in claims), claims
+    lookback = [c["partition"] for c in repo.rule_cells("h1") if c["partition"].startswith("arkime-lookback:")]
+    assert lookback and all(_cell_span(p)[1] <= WINDOW.start for p in lookback)
+    # every whole hour of the window can be written as external-destination history
+    unplaced, runs, skipped = _writable(repo, sweep, EXT_DEST)
+    assert unplaced == [] and skipped == {} and runs == [whole_hour_span(WINDOW.start, WINDOW.end)]
+
+
+def test_past_the_cap_the_hours_those_sessions_ran_into_are_partial_and_the_rest_are_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "ARKIME_EARLIER_RECORDS", 0)
+    until = WINDOW.start + timedelta(minutes=90)
+    repo, sweep, _seen = _hunt([*_in_window(), _ancient(until)], tmp_path)
+    assert sweep.partial_reasons == [
+        (f"{INDEX}: 1 session record(s) began more than 7 days before the hunt window and ran into it; they are "
+         "not evaluated (more than the 0 read in one partition)")]
+    gaps = [c for c in repo.rule_cells("h1") if c["partition"].startswith("arkime-lookback:")
+            and _cell_span(c["partition"])[0] == WINDOW.start]
     assert gaps and all(c["state"] == "evaluated_partial" for c in gaps)
+    # the gap names the hours the unread session ran into, which the writer places and holds back
+    assert {_cell_span(c["partition"]) for c in gaps} == {(WINDOW.start, until + timedelta(milliseconds=1))}
+    unplaced, runs, skipped = _writable(repo, sweep, EXT_DEST)
+    whole = whole_hour_span(WINDOW.start, WINDOW.end)
+    assert unplaced == [] and skipped == {"an incomplete window cell": 1}
+    assert runs == [(whole[0] + timedelta(hours=1), whole[1])]
+    assert not [claim for rule, claim in _findings(repo) if "192.0.2.180" in claim]
+
+
+def test_a_count_that_is_not_exact_holds_back_the_whole_window(tmp_path, monkeypatch):
+    original = _SessionES._search
+
+    def lower_bound(self, target, body):
+        out = original(self, target, body)
+        if "first" in (body.get("aggs") or {}):
+            out["hits"]["total"]["relation"] = "gte"
+        return out
+    monkeypatch.setattr(_SessionES, "_search", lower_bound)
+    repo, sweep, _seen = _hunt([*_in_window(), _ancient(WINDOW.start + timedelta(minutes=30))], tmp_path)
+    assert any("an unknown number of session record(s)" in r and "not counted exactly" in r
+               for r in sweep.partial_reasons)
+    unplaced, runs, _skipped = _writable(repo, sweep, EXT_DEST)
+    assert unplaced == [] and runs == []
 
 
 def test_without_a_searchable_last_packet_the_earlier_sessions_are_named_as_not_evaluated(tmp_path):
@@ -153,3 +231,14 @@ def test_the_whole_stack_with_baselines_takes_an_earlier_session_without_failing
     added = after - before
     assert any(rule == LONG for rule, _claim in added)
     assert all("203.0.113.77" in claim for _rule, claim in added), added
+
+
+def test_lookback_cells_carry_their_tag_even_when_split(tmp_path):
+    """A lookback over 168 hours names the same windows as a 168-hour Zeek lookback; the tag keeps their cells apart,
+    also the planned and split cells of a split partition."""
+    repo, sweep, _seen = _hunt([*_in_window(), _ancient(WINDOW.start + timedelta(minutes=30))], tmp_path)
+    span = Window(start=WINDOW.start - OVERLAP_LOOKBACK, end=WINDOW.start)
+    a, b = sweep._split(INDEX, span, "arkime-lookback:")
+    keys = {c["partition"] for c in repo.rule_cells("h1")}
+    assert {f"arkime-lookback:{w.key()}" for w in (span, a, b)} <= keys
+    assert not {w.key() for w in (span, a, b)} & keys
