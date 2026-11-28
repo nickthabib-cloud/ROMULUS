@@ -520,7 +520,7 @@ def test_surrogates_in_a_relayed_record_are_replaced_and_named_never_a_crash():
     assert not errors and [event.family for event in events] == ["auth"]
     assert malformed == {f"{rf.SYSLOG_INDEX}/g1": ["facility_label"]}
     assert any("facility_label" in caveat for caveat in events[0].caveats)
-    # a lone surrogate inside the body: the line no longer reads as a login, and stays a counted, named skip
+    # a lone surrogate inside the body: replaced and named as malformed, and the login is still typed
     hit = rf.relay_doc("sshd", "Accepted password for user\udc00 from 203.0.113.9 port 1 ssh2", native_id="g2")
     malformed = {}
     events, skips, errors = normalize_hits([hit], malformed_text=malformed)
