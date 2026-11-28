@@ -57,7 +57,8 @@ def _recent_window(client, target: str, contract: FieldContract) -> dict | None:
     if not newest:
         return None
     end = datetime.fromisoformat(newest)
-    return {"range": {contract.time_field: {"gte": (end - DOCTOR_LOOKBACK).isoformat(), "lte": end.isoformat()}}}
+    return {"range": {contract.time_field: {"gte": (end - DOCTOR_LOOKBACK).isoformat(), "lte": end.isoformat(),
+                                            **date_text_format(contract)}}}
 
 
 def check_host_addresses(client, contracts: dict[str, FieldContract], definition: SiteNetworks,

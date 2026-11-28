@@ -132,7 +132,7 @@ def test_long_zeek_connection_uses_real_start_before_window_and_history_opener(s
     row = row.model_copy(update={"ts": row.ts + timedelta(seconds=8000)})
     [match] = run(LongExternalConnection(), [row])
     assert "spanning 133 minutes" in match.claim and "10.0.0.5:51000 opened" in match.claim
-    assert "Zeek conn record" in match.claim and "started inside the hunt window" not in match.claim
+    assert "Zeek conn record" in match.claim and "session records read for the hunt" not in match.claim
     assert any(p.field == "tcp.opened_by_orig" for p in match.predicate)
 
 

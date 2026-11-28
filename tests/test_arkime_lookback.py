@@ -75,7 +75,7 @@ def test_a_session_that_began_before_the_window_and_ran_into_it_is_evaluated(tmp
     claims = [claim for rule, claim in _findings(repo) if rule == LONG]
     (claim,) = [claim for claim in claims if "192.0.2.174:4444" in claim]
     # the claim states which records the span covers, which now includes the earlier start
-    assert "began up to 7 days before it and ran into it" in claim
+    assert "began up to 7 days before it and ran into it" in claim and "earlier part" in claim
     assert not sweep.partial_reasons
 
 
@@ -116,3 +116,40 @@ def test_without_a_searchable_last_packet_the_earlier_sessions_are_named_as_not_
     assert any("lastPacket is not range-searchable" in r for r in sweep.partial_reasons)
     gaps = [c for c in repo.rule_cells("h1") if c["partition"].startswith("arkime-lookback:")]
     assert gaps and all(c["state"] == "evaluated_partial" for c in gaps)
+    # only rules that read Arkime sessions carry the gap
+    families = {pb.id: set(pb.families) for pb in sweep.pack}
+    assert all("net_session" in families[c["rule_id"]] for c in gaps)
+    assert any("net_session" not in fams for fams in families.values())
+
+
+def test_the_whole_stack_with_baselines_takes_an_earlier_session_without_failing_or_losing_anything(tmp_path,
+                                                                                                  monkeypatch):
+    """The sweep, baselines, join, expansion and report over the throughput fixture, with and without one Arkime
+    session that began before the window and ran into it: nothing fails, no reason is added, and the only findings
+    added are about that session."""
+    import copy
+
+    from tests import throughput_fixture as tf
+    tf.patched_sizes(monkeypatch)
+    docs = tf.build(1)
+    base = tf.run_stack(tmp_path / "base", docs=docs)
+    extra = copy.deepcopy(docs[tf.ARKIME_TARGET][0])
+    first = int(tf.WINDOW_START.timestamp() * 1000) - 10 * 60 * 1000
+    extra["_id"] = "pre-window-channel"
+    extra["_source"].update(firstPacket=first, lastPacket=first + 50 * 60 * 1000)
+    extra["_source"]["destination"] = {**extra["_source"]["destination"], "ip": "203.0.113.77", "port": 4444}
+    extra["_source"]["network"] = {"community_id": "1:prewindow="}
+    more = {**docs, tf.ARKIME_TARGET: [*docs[tf.ARKIME_TARGET], extra]}
+    plus = tf.run_stack(tmp_path / "plus", docs=more)
+    assert not plus["stats"].get("rule_failures")
+
+    def reasons(snapshot):
+        return [row["detail"].get("partial_reasons") for row in snapshot["audit"]
+                if row["action"] == "hunt.sweep_summary"]
+    assert reasons(plus) == reasons(base)
+    before = {(c["rule_id"], c["claim"]) for c in base["candidates"]}
+    after = {(c["rule_id"], c["claim"]) for c in plus["candidates"]}
+    assert before <= after
+    added = after - before
+    assert any(rule == LONG for rule, _claim in added)
+    assert all("203.0.113.77" in claim for _rule, claim in added), added

@@ -637,9 +637,10 @@ class LongExternalConnection(_Stitched):
                 ids = ([c["opener_id"]] if c["opener_id"] in staged else []) + leads + c["events"]
                 evs, missing = cite_with_bounds(self.load, self._events, c["ends"], ids, EXAMPLE_LIMIT)
                 arkime_only = set(c["sensors"]) == {ARKIME}
-                claim = (f"Arkime recorded {c['records']} session record(s) for {self._sides(c)} The span covers the "
-                         "records the sweep read: those that began inside the hunt window, and those that began up to "
-                         f"{ARKIME_LOOKBACK_DAYS} days before it and ran into it." if arkime_only else
+                claim = (f"Arkime recorded {c['records']} session record(s) for {self._sides(c)} The span covers only the "
+                         "session records read for the hunt (those that began inside the hunt window, and where the "
+                         f"index allows, those that began up to {ARKIME_LOOKBACK_DAYS} days before it and ran into it); "
+                         "any earlier part of the connection is not counted." if arkime_only else
                          f"The sensors recorded {_sensor_counts(c['sensors'])} for {self._sides(c)} "
                          "The span uses the typed connection start and end, including overlapping lookback records. "
                          "Byte totals use one sensor's counters (Arkime when available, otherwise Zeek, then Suricata); "

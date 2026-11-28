@@ -2225,9 +2225,17 @@ class Sweep:
         lookback = timedelta(days=ARKIME_LOOKBACK_DAYS)
         label = "arkime-lookback:" + self.window.key()
 
+        families = DATASET_FAMILIES["arkime.session"]
+
         def gap(reason: str, state: str = "evaluated_partial") -> None:
+            # only the rules that read Arkime sessions: the others read nothing these documents hold
             self.partial_reasons.append(f"{target}: {reason}")
-            self._mark_all(target, label, state, {"reasons": [reason]})
+            detail = {"reasons": [reason], **({"error": reason} if state == "executed_failed" else {})}
+            self.repo.set_rule_cells(self.hunt_id, [
+                self._cell(pb, target, label, state, detail=detail) for pb in self.pack
+                if set(getattr(pb, "families", ()) or ()) & families
+                and not (isinstance(pb, BaselinePlaybook)
+                         and self.repo.baseline_window_cell_done(self.hunt_id, pb.id, pb.version, target, label))])
             self._mention_unscanned(target, label, reason)
 
         if not contract.supports("lastPacket", "gte"):
