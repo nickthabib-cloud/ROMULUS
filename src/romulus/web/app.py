@@ -38,7 +38,7 @@ from romulus.web.control_routes import new_hunt_context, register_control_routes
 from romulus.web.hunt_routes import make_hunt_page, register_hunt_routes
 from romulus.web.indicator_routes import IndicatorBodyLimit, register_indicator_routes
 from romulus.web.request_routes import DetectionRequestBodyLimit, register_request_routes
-from romulus.web_exposure import cookie_secure
+from romulus.web_exposure import cookie_secure, strict_transport_security
 
 HERE = Path(__file__).resolve().parent
 COOKIE = "romulus_session"
@@ -65,12 +65,16 @@ def create_app(s: Settings, env_file: Path | None = None) -> FastAPI:
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     tpl = Jinja2Templates(directory=HERE / "templates")
     tpl.env.autoescape = True
+    # sent only when the UI is reached over HTTPS (built-in TLS, or a TLS proxy declared by ROMULUS_COOKIE_SECURE=1)
+    hsts = strict_transport_security(s)
 
     @app.middleware("http")
     async def headers(request: Request, call_next):
         resp = await call_next(request)
         for k, v in SECURITY_HEADERS.items():
             resp.headers.setdefault(k, v)
+        if hsts:
+            resp.headers.setdefault("Strict-Transport-Security", hsts)
         return resp
 
     def need(request: Request) -> dict:
