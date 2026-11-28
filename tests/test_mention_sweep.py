@@ -278,7 +278,7 @@ def test_a_pathological_line_stays_within_the_backtracking_bound(tmp_path):
         text = bound_text(line)[0]
         assert matcher.match(text) == []
         # one match in reference passes timed in this process (`tests.cost_support`), so a busy host slows both alike
-        cost = relative_cost(lambda: matcher.match(text), limit=PATHOLOGICAL_LINE_PASSES)
+        cost = relative_cost(lambda text=text: matcher.match(text), limit=PATHOLOGICAL_LINE_PASSES)
         assert cost <= PATHOLOGICAL_LINE_PASSES, cost
 
 
