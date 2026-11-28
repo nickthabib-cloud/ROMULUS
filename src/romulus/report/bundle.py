@@ -31,22 +31,28 @@ def write_reports(repo, manifest, directory, *, settings=None):
     if Path(stem).name != stem or any(char in stem for char in ("/", "\\")) or stem in ("", ".", ".."):
         raise ValueError("Invalid report revision filename")
     failed = directory/f"{stem}.{REPORT_ERROR_SUFFIX}"
+    replaced: list[str] = []
     try:
-        paths = _write_reports(repo, manifest, directory, stem, settings)
+        paths = _write_reports(repo, manifest, directory, stem, settings, replaced)
     except Exception as exc:
         reason = f"{type(exc).__name__}: {exc}"[:2000]
+        # what is on disk now: the files moved into place before the failure are from this write, the rest are as
+        # an earlier write left them (or absent)
+        done = (f"These files were written before the failure: {', '.join(replaced)}. Any other file of this "
+                "revision is as an earlier write left it, or absent." if replaced else
+                "No file of this revision was written; any it had from an earlier write was left as it was.")
         try:
             failed.write_text(f"The report files for report revision {stem} were not all written.\nReason: {reason}\n"
-                              "Files this revision had from an earlier write were left as they were.\n",
-                              encoding="utf-8", errors="backslashreplace")
+                              f"{done}\n", encoding="utf-8", errors="backslashreplace")
         except OSError:
-            pass  # the original error is raised either way
+            pass  # the original error is raised either way; the caller checks whether the note exists
         raise
     failed.unlink(missing_ok=True)
     return paths
 
 
-def _write_reports(repo, manifest, directory, stem, settings):
+def _write_reports(repo, manifest, directory, stem, settings, replaced: list[str]):
+    """The work of write_reports; each revision file moved into place is appended to `replaced` as it is."""
     paths = {ext: directory/f"{stem}.{ext}" for ext in ("json", "md", "docx")}
     for finding in manifest["findings"]:
         if not (ref := finding.get("fleet_hosts")):
@@ -122,7 +128,11 @@ def _write_reports(repo, manifest, directory, stem, settings):
             targets["md"] = paths["md"]
         docx_error = None
         try:
-            executive.write(manifest, staged["docx"], f"{stem}.md")
+            # the document names the technical report it points to; when that failed, the JSON manifest stands in
+            technical = (f"{stem}.md" if md_error is None else
+                         f"{stem}.json (the JSON manifest: the technical report of this revision was not written, "
+                         f"{md_note.name} says why)")
+            executive.write(manifest, staged["docx"], technical)
         except Exception as exc:  # noqa: BLE001 - any renderer failure is reported, never allowed to block the rest
             docx_error = f"{type(exc).__name__}: {exc}"[:2000]
         note = directory/f"{stem}.{DOCX_ERROR_SUFFIX}"
@@ -154,6 +164,7 @@ def _write_reports(repo, manifest, directory, stem, settings):
         # All renderers have completed before any existing revision file is replaced.
         for key, temporary in staged.items():
             os.replace(temporary, targets[key])
+            replaced.append(targets[key].name)
         for error, stale in ((md_error, md_note), (docx_error, note), (ioc_error, ioc_note)):
             if error is None:
                 stale.unlink(missing_ok=True)

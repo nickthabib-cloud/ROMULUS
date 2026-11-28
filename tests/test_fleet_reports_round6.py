@@ -132,9 +132,10 @@ def test_failed_render_retry_preserves_existing_report_bundle(tmp_path, monkeypa
     monkeypatch.setattr(markdown, "iter_render", interrupted)
     paths = write_reports(repo, manifest, tmp_path)
     # the Markdown failure costs only the Markdown: the earlier one is kept, the other files are written again (the
-    # same bytes) and a note names the failure
+    # same bytes, but for the DOCX, which now points at the JSON manifest and the note) and a note names the failure
     after = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
     note = after.pop("h1-r1.md-error.txt").decode("utf-8")
+    assert after.pop("h1-r1.docx") != before.pop("h1-r1.docx")
     assert after == before and "injected renderer failure" in note and "md" not in paths
 
 

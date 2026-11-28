@@ -324,10 +324,11 @@ def cmd_report(args) -> int:
     try:
         paths = write_reports(repo, m, out_dir, settings=s)
     except Exception as exc:  # noqa: BLE001 - the committed revision is named with the reason its files are missing
+        note = out_dir / f"{m['revision']['id']}.{REPORT_ERROR_SUFFIX}"
+        where = f"the reason is in {note}" if note.is_file() else "no note could be written beside it"
         print(f"revision {m['revision']['number']} was recorded, but its report files were not all written "
-              f"({type(exc).__name__}: {exc}); the reason is in "
-              f"{out_dir / (m['revision']['id'] + '.' + REPORT_ERROR_SUFFIX)}".encode("utf-8", "backslashreplace")
-              .decode("utf-8"), file=sys.stderr)
+              f"({type(exc).__name__}: {exc}); {where}".encode("utf-8", "backslashreplace").decode("utf-8"),
+              file=sys.stderr)
         return EXIT_FAIL
     print(f"revision {m['revision']['number']}: {len(m['findings'])} findings/leads, "
           f"broken citations={m['integrity']['broken_citations']}")

@@ -4,15 +4,19 @@ import json
 import re
 from argparse import Namespace
 from datetime import UTC, datetime
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 
 from romulus.report import bundle, executive, markdown
 from romulus.report.manifest import publish_revision
+from tests import test_web_agent_a6
 from tests.test_report import _repo_with_finding
 
 LONE = "\ud800"
+web_setup = test_web_agent_a6.setup
+web_csrf = test_web_agent_a6.csrf
 
 
 def _assessment(repo, text: str, hunt_id: str = "h1"):
@@ -115,6 +119,16 @@ def test_cli_report_names_a_revision_whose_files_were_not_written(tmp_path, monk
     err = capsys.readouterr().err
     assert "revision 1 was recorded" in err and "injected disk failure" in err
     assert (settings.reports_dir / "h1" / f"h1-r1.{bundle.REPORT_ERROR_SUFFIX}").is_file()
+    assert f"the reason is in {settings.reports_dir / 'h1' / 'h1-r1.report-error.txt'}" in err
+
+    def no_note(*args, **kwargs):
+        raise OSError("injected full disk")
+
+    # a note the bundle could not write is never named
+    monkeypatch.setattr(bundle, "write_reports", no_note)
+    assert cli.cmd_report(Namespace(env_file="unused", hunt_id="h1")) == cli.EXIT_FAIL
+    err = capsys.readouterr().err
+    assert "revision 2 was recorded" in err and "no note could be written" in err and "h1-r2" not in err
     monkeypatch.setattr(bundle, "write_reports", lambda *a, **k: {"json": tmp_path / "x.json",
                                                                    "md_error": tmp_path / "x.md-error.txt"})
     assert cli.cmd_report(Namespace(env_file="unused", hunt_id="h1")) == cli.EXIT_FAIL
@@ -255,19 +269,113 @@ def test_executive_and_markdown_share_the_claim_labels():
     assert executive.claim_text is markdown.claim_text and executive.labelled_claim is markdown.labelled_claim
 
 
-def test_web_claim_labels_match_the_report_label():
-    from jinja2 import Environment, FileSystemLoader
+MENTION_WEB = markdown.MENTION_CLAIM_PREFIX.rstrip(": ")
 
-    from romulus.web import app as web_app
-    templates = __import__("pathlib").Path(web_app.__file__).parent / "templates"
-    env = Environment(loader=FileSystemLoader(str(templates)), autoescape=True)
-    macro = env.get_template("ui_macros.html").module.finding_claim
-    shown = str(macro({"id": "agent-1", "claim": "Operator ran PROBEMIMI", "claim_type": "mention",
-                       "provenance": "agent", "agent_hypothesis_id": None}, {"id": "h1"}))
-    mention = markdown.MENTION_CLAIM_PREFIX.rstrip(": ")
-    assert mention in shown and "AI agent · unconfirmed" in shown
-    plain = str(macro({"id": "f-1", "claim": "x", "claim_type": "observed_action", "provenance": "deterministic"},
-                      {"id": "h1"}))
-    assert mention not in plain
-    for name in ("finding.html", "hunt_overview.html", "timeline.html"):
-        assert mention in (templates / name).read_text(encoding="utf-8"), name
+
+@pytest.mark.parametrize("page", ["/hunts/h1", "/hunts/h1/findings", "/findings/agent-1", "/hunts/h1/timeline",
+                                  "/hunts/h1/agent/findings"])
+def test_every_web_page_showing_an_ai_mention_claim_labels_it(web_setup, page):
+    client, repo, cid, *_ = web_setup
+    _agent_mention(repo)
+    html = client.get(page).text
+    assert "PROBEMIMI" in html, page
+    # each place the claim is shown carries the mention label just before it
+    for at in [match.start() for match in re.finditer("PROBEMIMI", html)]:
+        before = html[max(0, at - 400):at]
+        if "<title>" in before[-300:]:
+            continue  # a timeline mark's hover title; its list entry below carries the label
+        assert MENTION_WEB in before, (page, before)
+    assert "AI agent · unconfirmed" in html
+    # a deterministic finding that is not a mention carries no mention label
+    assert MENTION_WEB not in client.get(f"/findings/{cid}").text
+
+
+def test_web_report_revisions_show_a_markdown_failure_with_its_reason(web_setup, monkeypatch):
+    client, *_ = web_setup
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("markdown <i>exploded</i>")
+        yield  # a generator, as iter_render is
+
+    monkeypatch.setattr(markdown, "iter_render", broken)
+    assert client.post("/hunts/h1/report", data={"csrf": web_csrf(client)},
+                       follow_redirects=False).status_code == 303
+    overview = client.get("/hunts/h1").text
+    assert "Technical report not written: RuntimeError: markdown &lt;i&gt;exploded&lt;/i&gt;" in overview
+    assert 'href="/reports/h1/h1-r1.md-error.txt"' in overview and 'href="/reports/h1/h1-r1.md"' not in overview
+    assert 'href="/reports/h1/h1-r1.json"' in overview and 'href="/reports/h1/h1-r1.docx"' in overview
+    note = client.get("/reports/h1/h1-r1.md-error.txt")
+    assert note.status_code == 200 and "exploded" in note.text
+
+
+def test_a_failed_web_write_leaves_one_note_and_its_audit_row(web_setup, monkeypatch):
+    client, repo, _cid, settings, *_ = web_setup
+
+    def broken(*args, **kwargs):
+        raise OSError("injected disk failure")
+
+    monkeypatch.setattr(bundle, "_write_reports", broken)
+    assert client.post("/hunts/h1/report", data={"csrf": web_csrf(client)},
+                       follow_redirects=False).status_code == 303
+    notes = sorted(path.name for path in (settings.reports_dir / "h1").glob("*.txt"))
+    assert notes == ["h1-r1.report-error.txt"]
+    audit = repo.latest_audit("h1", "report.write_failed")["detail"]
+    assert audit["revision"] == "h1-r1" and audit["note_written"] is True and "injected disk failure" in audit["error"]
+    overview = client.get("/hunts/h1").text
+    assert "Files not written: OSError: injected disk failure" in overview
+    assert 'href="/reports/h1/h1-r1.report-error.txt"' in overview
+    assert client.get("/reports/h1/h1-r1.report-error.txt").status_code == 200
+
+
+def test_a_revision_carrying_a_write_note_is_shown_and_served(web_setup):
+    client, repo, _cid, settings, *_ = web_setup
+    publish_revision(repo, "h1", "test")
+    (settings.reports_dir / "h1").mkdir(parents=True, exist_ok=True)
+    (settings.reports_dir / "h1" / "h1-r1.write-error.txt").write_text("x\nReason: old failure\n", encoding="utf-8")
+    overview = client.get("/hunts/h1").text
+    assert "Files not written: old failure" in overview and 'href="/reports/h1/h1-r1.write-error.txt"' in overview
+    assert client.get("/reports/h1/h1-r1.write-error.txt").status_code == 200
+
+
+# --------------------------------------------------------------------------------------- repairs and partial writes
+def test_repaired_text_paths_name_the_finding_or_list_index():
+    from romulus.report.manifest import _encodable
+    found = []
+    value = {"findings": [{"id": "f-1", "claim": "ok"}, {"id": "f-2", "notes": ["fine", f"bad{LONE}"]}],
+             "plain": [f"x{LONE}"], f"k{LONE}": 1}
+    clean = _encodable(value, "", found)
+    assert found == ["findings[f-2].notes[1]", "plain[0]", "k� (key)"]
+    assert clean["findings"][1]["notes"][1] == "bad�" and clean["findings"][0] is value["findings"][0]
+
+
+def test_the_docx_never_names_a_technical_report_that_was_not_written(tmp_path, monkeypatch):
+    repo, _ = _repo_with_finding()
+    manifest = publish_revision(repo, "h1", "test")
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("markdown failed")
+        yield  # a generator, as iter_render is
+
+    monkeypatch.setattr(markdown, "iter_render", broken)
+    paths = bundle.write_reports(repo, manifest, tmp_path)
+    document = _docx_text(paths["docx"])
+    assert "h1-r1.md-error.txt" in document and "h1-r1.json" in document
+    assert not re.search(r"h1-r1\.md(?![-\w])", document)
+
+
+def test_a_failure_while_files_move_into_place_names_what_was_written(tmp_path, monkeypatch):
+    repo, _ = _repo_with_finding()
+    manifest = publish_revision(repo, "h1", "test")
+    real, moved = bundle.os.replace, []
+
+    def flaky(source, target):
+        if len(moved) == 1:
+            raise OSError("injected rename failure")
+        real(source, target)
+        moved.append(Path(target))
+
+    monkeypatch.setattr(bundle.os, "replace", flaky)
+    with pytest.raises(OSError, match="rename failure"):
+        bundle.write_reports(repo, manifest, tmp_path)
+    note = (tmp_path / f"h1-r1.{bundle.REPORT_ERROR_SUFFIX}").read_text(encoding="utf-8")
+    assert f"written before the failure: {moved[0].name}." in note

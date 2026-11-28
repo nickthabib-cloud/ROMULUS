@@ -99,7 +99,8 @@ def register_agent_routes(app, repo, need, page, hunt_page):
         if kind not in tables:
             raise HTTPException(404)
         table = tables[kind]
-        columns = (table.c.id, table.c.claim, table.c.lane, table.c.agent_hypothesis_id) if kind == "findings" else None
+        columns = ((table.c.id, table.c.claim, table.c.claim_type, table.c.lane, table.c.agent_hypothesis_id)
+                   if kind == "findings" else None)
         if kind == "findings":
             try:
                 rows, more, cursor = finding_page(repo, hunt_id, after=after, columns=columns,

@@ -54,6 +54,34 @@ def _jsonable(v):
     return json.loads(json.dumps(v, default=str))
 
 
+def _encodable(value, path: str, found: list[str]):
+    """The JSON value with every lone UTF-16 surrogate in its keys and text replaced with U+FFFD (the same object
+    where nothing changed), appending to `found` where each was: a list item is named by its `id` when it has one
+    (a finding, an incident), else by its index."""
+    if not surrogates.dirty(value):
+        return value
+    if isinstance(value, str):
+        found.append(path or "<value>")
+        return surrogates.sanitize(value)[0]
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            name = surrogates.sanitize(key)[0] if isinstance(key, str) else key
+            child = f"{path}.{name}" if path else str(name)
+            if name != key:
+                found.append(f"{child} (key)")
+            out[name] = _encodable(item, child, found)
+        return out
+    if isinstance(value, list):
+        return [_encodable(item, f"{path}[{_item_label(item, index)}]", found) for index, item in enumerate(value)]
+    return value
+
+
+def _item_label(item, index: int) -> str:
+    named = item.get("id") if isinstance(item, dict) else None
+    return surrogates.sanitize(named)[0] if isinstance(named, str) and named else str(index)
+
+
 def _citations(repo: Repo, cand: dict) -> list[dict]:
     """Resolve every cited event to retained raw records (or mark the citation broken)."""
     events = {e["id"]: e for e in repo.citation_events(cand["hunt_id"], cand["event_ids"])}
@@ -997,12 +1025,12 @@ def build_manifest(repo: Repo, hunt_id: str, actor: str, *, settings=None) -> di
         m["integrity"]["finalizable"] = False
     # Every text the renderers read is made encodable here, once: a lone UTF-16 surrogate (stored model or telemetry
     # text can hold one) is replaced with U+FFFD and counted, so the JSON, Markdown, DOCX and web show the same text.
-    m, repaired = surrogates.sanitize(_jsonable(m))
+    repaired: list[str] = []
+    m = _encodable(_jsonable(m), "", repaired)
     # values seen in the findings' typed evidence, exported beside the report as STIX 2.1 and CSV; read from the
     # manifest's own findings, as the export reads them when the files are written
-    m["indicators"], more = surrogates.sanitize(_jsonable(indicators_view(
-        repo, hunt_id, m["findings"], m["internal_networks"], settings)))
-    repaired += [f"indicators.{path}" for path in more]
+    m["indicators"] = _encodable(_jsonable(indicators_view(
+        repo, hunt_id, m["findings"], m["internal_networks"], settings)), "indicators", repaired)
     if repaired:
         m["integrity"]["unencodable_text"] = {"fields": len(repaired), "paths": repaired[:UNENCODABLE_PATHS],
                                               "replacement": "U+FFFD"}

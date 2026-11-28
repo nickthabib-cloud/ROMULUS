@@ -150,8 +150,9 @@ def test_failed_report_write_marks_the_revision_and_keeps_the_last_good_one_link
     overview = client.get("/hunts/h1").text
     assert 'href="/reports/h1/h1-r2.md"' not in overview and 'href="/reports/h1/h1-r2.json"' not in overview
     assert "Host appendix differs from its report manifest" in overview
-    note = client.get("/reports/h1/h1-r2.write-error.txt")
+    note = client.get("/reports/h1/h1-r2.report-error.txt")
     assert note.status_code == 200 and "Host appendix differs" in note.text
+    assert 'href="/reports/h1/h1-r2.report-error.txt"' in overview
     header = client.get("/hunts/h1/coverage").text
     assert 'href="/reports/h1/h1-r1.md"' in header and 'href="/reports/h1/h1-r2.md"' not in header
 
