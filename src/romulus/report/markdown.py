@@ -5,16 +5,36 @@ import json
 import re
 
 from romulus.detect.netdef import coverage_shown
+from romulus.evidence.mentions import MENTION_LABEL_SHORT
 from romulus.report.mentions import coverage_lines, snippet
 
 BANNER = "UNCLASSIFIED // FOR TRAINING USE"
-_MD_SPECIAL = re.compile(r"([\\`*_{}\[\]<>#|])")
+_MD_SPECIAL = re.compile(r"([\\`*_{}\[\]<>#|~])")
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\x1b\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+# a line break, by Markdown's rules or Unicode's: inline text never carries one
+_BREAK = re.compile(r"[\n\x85\u2028\u2029]+")
+# what makes a line a list item, thematic break or setext underline when the text begins a line
+_BLOCK_START = re.compile(r"(?:[-+=]|\d{1,9}[.)])(?=[\s\-+=]|$)")
 
 
 def esc(text) -> str:
-    """Inline-safe text: strip control/ANSI chars, escape Markdown/HTML metacharacters."""
-    return _MD_SPECIAL.sub(r"\\\1", _CTRL.sub("", str(text)))
+    """Inline-safe text: strip control/ANSI chars, put it on one line, escape Markdown/HTML metacharacters, and
+    escape a leading list, rule or underline marker, so the text cannot change the structure of the line it lands
+    in, wherever that line starts (a table cell, heading, list item or paragraph)."""
+    text = _MD_SPECIAL.sub(r"\\\1", _BREAK.sub(" ", _CTRL.sub("", str(text)))).lstrip(" \t")
+    if match := _BLOCK_START.match(text):
+        text = text[:match.end() - 1] + "\\" + text[match.end() - 1:]
+    return text
+
+
+def code(text) -> str:
+    """An inline code span holding the text as it is: on one line, with a delimiter longer than any backtick run in
+    it, so the text cannot close the span. A pipe is escaped, which a table cell needs and GFM renders as a pipe."""
+    text = _BREAK.sub(" ", _CTRL.sub("", str(text))).replace("|", "\\|")
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    delimiter = "`" * (longest + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{delimiter}{pad}{text}{pad}{delimiter}"
 
 
 def cell(text) -> str:
@@ -28,6 +48,38 @@ def fence(text: str, lang: str = "text") -> str:
     longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
     f = "`" * max(3, longest + 1)
     return f"{f}{lang}\n{text}\n{f}"
+
+
+# a claim that rests on text a record contains says so wherever it is shown, and so does a claim the AI agent proposed
+MENTION_CLAIM_PREFIX = MENTION_LABEL_SHORT[:1].upper() + MENTION_LABEL_SHORT[1:] + ": "
+AGENT_CLAIM_PREFIX = "Agent finding (AI-proposed, unconfirmed): "
+# the characters of a claim a summary table row shows (its labels are added in full after the cut)
+SUMMARY_CLAIM_CHARS = 140
+
+
+def claim_text(finding: dict) -> str:
+    """A finding's claim, labelled as a mention when that is what it rests on (never read as an action)."""
+    claim = str(finding["claim"])
+    return MENTION_CLAIM_PREFIX + claim if finding.get("claim_type") == "mention" else claim
+
+
+def labelled_claim(finding: dict, limit: int | None = None) -> str:
+    """A finding's claim with every label it carries: AI-proposed first, then mention. `limit` cuts the claim's own
+    text, never a label."""
+    claim = str(finding["claim"])
+    if limit is not None and len(claim) > limit:
+        claim = claim[:limit - 1] + "…"
+    return (AGENT_CLAIM_PREFIX if finding.get("provenance") == "agent" else "") + claim_text({**finding, "claim": claim})
+
+
+def repaired_text_note(m: dict) -> str:
+    """The sentence a report shows when the manifest replaced text that was not valid Unicode (empty when none)."""
+    repaired = (m.get("integrity") or {}).get("unencodable_text") or {}
+    if not repaired.get("fields"):
+        return ""
+    return (f"Text repaired: {repaired['fields']} text field(s) of this report held characters that are not valid "
+            "Unicode (a lone UTF-16 surrogate, from the model or from telemetry); each was replaced with U+FFFD "
+            "(�). The JSON manifest names where.")
 
 
 def _anchor(value: str) -> str:
@@ -504,7 +556,7 @@ def _assessment_section(m: dict) -> list[str]:
     out = ["## AI assessment", "", esc(assessment.get("header") or "Template narrative."), ""]
 
     def sentence(item: dict) -> str:
-        cites = ", ".join(f"`{esc(value)}`" + (f" ({RAW_CITE_LABEL})" if cite_text(None, value) != str(value) else "")
+        cites = ", ".join(code(value) + (f" ({RAW_CITE_LABEL})" if cite_text(None, value) != str(value) else "")
                           for value in item.get("cites") or [])
         suffix = f" ({cites})" if cites else ""
         marker = (" **Cites only content flagged as possible prompt injection.**"
@@ -517,7 +569,7 @@ def _assessment_section(m: dict) -> list[str]:
 
     def step_line(step: dict) -> str:
         finding = str(step.get("finding") or "")
-        named = f"[{esc(finding)}](#f-{finding})" if finding in visible else f"`{esc(finding)}`"
+        named = f"[{esc(finding)}](#f-{finding})" if finding in visible else code(finding)
         return f"- **{narrative_step_label(step)}:** {esc(narrative_step_text(step))} (finding {named})"
 
     if "narrative" in assessment:
@@ -558,7 +610,7 @@ def _assessment_section(m: dict) -> list[str]:
             continue
         out += [f"**{title}**", "", *[sentence(item) for item in values], ""]
     checker = assessment.get("checker") or {}
-    out += [f"Checker changes: `{esc(json.dumps(checker, sort_keys=True)) if checker else 'none'}`.", ""]
+    out += [f"Checker changes: {code(json.dumps(checker, sort_keys=True) if checker else 'none')}.", ""]
     return out
 
 
@@ -594,7 +646,7 @@ def _other_agent_notes_section(m: dict) -> list[str]:
         return []
     out = ["## Other AI notes", ""]
     for group in notes:
-        out += [f"### {esc(group['target_kind'])} `{esc(group['target_id'])}`", ""]
+        out += [f"### {esc(group['target_kind'])} {code(group['target_id'])}", ""]
         for note in group.get("notes") or []:
             out.append(_agent_note_line(note))
         out.append("")
@@ -751,12 +803,11 @@ def _ranked_summary(m: dict, out: list[str]) -> list[dict]:
         lines = ["| # | Rank | Rule estimate | Severity | Time (UTC) | Entity | Rule | Claim |",
                  "|---|---:|---|---|---|---|---|---|"]
         for f in rows:
-            claim = f["claim"] if len(f["claim"]) <= 140 else f["claim"][:139] + "…"
             rank = "not ranked" if f.get("rank") is None else f"{f['rank']:g}"
             lines.append(f"| [{number[f['id']]}](#f-{f['id']}) | {rank} | {f['lane']} | {f['severity']} | "
                          f"{esc(f['observed_at'][:19] if f['observed_at'] else 'Not recorded')} | "
                          f"{cell(_entity_text(f.get('entity')))} | {esc(f.get('rule_title') or f['rule_id'])} | "
-                         f"{esc(claim)} |")
+                         f"{esc(labelled_claim(f, SUMMARY_CLAIM_CHARS))} |")
         if not rows:
             lines.append("| none | | | | | | | |")
         return lines
@@ -772,7 +823,7 @@ def _ranked_summary(m: dict, out: list[str]) -> list[dict]:
             *table(confirmed), "", "### Reported entities", ""]
     reported_entities = [entity for entity in m["entities"] if entity["reported"]]
     for entity in reported_entities:
-        out += [(f"**{entity['position']}. {esc(entity['kind'])} `{esc(entity['value'])}`** · score "
+        out += [(f"**{entity['position']}. {esc(entity['kind'])} {code(entity['value'])}** · score "
                  f"{entity['score']:g} · confirmed {entity['confirmed']} · tactics {len(entity['tactics'])} · "
                  f"rules {entity['rules']} · co-occurring pairs {entity['cooccurrence']}"), "",
                 f"- {esc('; '.join(entity['reasons']))}", "",
@@ -882,6 +933,8 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
     if not m["integrity"]["finalizable"]:
         out += [("> **Degraded report:** one or more citations could not be resolved to retained evidence. "
                  "Those findings are listed with the broken citation marked."), ""]
+    if repaired := repaired_text_note(m):
+        out += [f"> {esc(repaired)}", ""]
 
     ranked = is_ranked(m)
     if ranked:
@@ -891,9 +944,9 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
         out += ["## Findings and leads", "", "Ranked: urgent, then high, then investigative leads; by priority within a lane.", "",
                 "| # | Lane | Severity | Confidence | Time (UTC) | Rule | Claim |", "|---|---|---|---|---|---|---|"]
         for i, f in enumerate(m["findings"], 1):
-            claim = f["claim"] if len(f["claim"]) <= 140 else f["claim"][:139] + "…"
             out.append(f"| [{i}](#f-{f['id']}) | {f['lane']} | {f['severity']} | {f['confidence']} | "
-                       f"{esc(f['observed_at'][:19] if f['observed_at'] else 'Not recorded')} | {esc(f.get('rule_title') or f['rule_id'])} | {esc(claim)} |")
+                       f"{esc(f['observed_at'][:19] if f['observed_at'] else 'Not recorded')} | {esc(f.get('rule_title') or f['rule_id'])} | "
+                       f"{esc(labelled_claim(f, SUMMARY_CLAIM_CHARS))} |")
         out.append("")
 
     for i, f in enumerate(ordered, 1):
@@ -902,7 +955,7 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
         if ranked:
             out += [_rank_line(f), ""]
         out += [
-                f"**Claim.** {esc(f['claim'])}", "",
+                f"**Claim.** {esc(labelled_claim(f))}", "",
                 f"- Finding ID: `{f['id']}` · rule version {esc(f['rule_version'])} · claim type {esc(f['claim_type'])}",
                 f"- Observed at: {esc(f['observed_at']) + ' UTC' if f['observed_at'] else 'Not recorded'}",
                 (f"- Severity **{f['severity']}**, confidence **{f['confidence']}**, priority {f['priority']:.0f} "

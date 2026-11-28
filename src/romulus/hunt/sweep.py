@@ -85,6 +85,7 @@ from romulus.evidence.windows_catalog import (
 from romulus.evidence.windows_reassembly import SCRIPT_FINALIZE_BATCH_SIZE, ScriptBlockAssembler
 from romulus.evidence.zeek import ZEEK_INTERIM_SUPERSEDED, ZEEK_NORMALIZER
 from romulus.evidence.zeek_catalog import MALCOLM, SHAPES, ZEEK_LOGS, lookup_log
+from romulus.hunt.baseline_writer import ARKIME_LOOKBACK_TAG
 from romulus.hunt.citations import AUTH_WITNESS_NOTE_PREFIX, COMPACT_CITATION_NOTE
 from romulus.hunt.controls import HuntStopped
 from romulus.hunt.mentions import MentionScanner
@@ -108,6 +109,10 @@ from romulus.store.repo import Repo
 log = logging.getLogger("romulus.sweep")
 
 PARTITION_MAX_DOCS = 120_000
+# Session records that began before the sweep's lookback and ran into the window, read in one partition when there
+# are at most this many (a persistent channel saved every few minutes for weeks is thousands of records); more are
+# named as not evaluated.
+ARKIME_EARLIER_RECORDS = 100_000
 MAX_WINDOWS_CONTINUITY_COLLISION_KEYS = 128
 MAX_WINDOWS_CONTINUITY_COLLISION_RECORDS = 1_024
 # Dedup-token rows of window material one hunt may keep (each about 800 bytes stored, with its key and indexes, so
@@ -2004,14 +2009,14 @@ class Sweep:
                     and self.repo.baseline_window_cell_done(self.hunt_id, pb.id, pb.version, target, pkey))
         ])
 
-    def _split(self, target: str, w: Window) -> tuple[Window, Window]:
+    def _split(self, target: str, w: Window, tag: str = "") -> tuple[Window, Window]:
         """Record children as planned *before* the parent is superseded, so a crash between the two
-        leaves visible unexecuted work rather than a silent gap."""
+        leaves visible unexecuted work rather than a silent gap. The cells carry the partition's tag."""
         mid = w.start + (w.end - w.start) / 2
         a, b = Window(start=w.start, end=mid), Window(start=mid, end=w.end)
-        self._mark_all(target, a.key(), "planned")
-        self._mark_all(target, b.key(), "planned")
-        self._mark_all(target, w.key(), "split", {"children": [a.key(), b.key()]})
+        self._mark_all(target, tag + a.key(), "planned")
+        self._mark_all(target, tag + b.key(), "planned")
+        self._mark_all(target, tag + w.key(), "split", {"children": [tag + a.key(), tag + b.key()]})
         return a, b
 
     def _zeek_visibility_store(self):
@@ -2222,6 +2227,96 @@ class Sweep:
                 "interim connections older than the start lookback are unsupported: no verified searchable "
                 "cumulative end timestamp and interim flag")
 
+    def _arkime_lookback(self, target: str, contract: FieldContract | None, filters: list[Predicate],
+                         any_of: list[list[Predicate]] | None) -> None:
+        """Session records that began before the window and ran into it, on a target timed by firstPacket.
+
+        The sweep reads such a target by firstPacket inside the window, and Arkime keeps a long session's original
+        firstPacket on every record it saves of it, so a session opened before the window (a persistent channel)
+        would never be read. Its records are selected here as the packet stage selects them, with the target's own
+        selection and lastPacket at or after the window's start: those that began in the ARKIME_LOOKBACK_DAYS before
+        the window in partitions planned over that span, and those that began even earlier in one more partition when
+        they are counted exactly and number at most ARKIME_EARLIER_RECORDS. None has a firstPacket inside the window,
+        so no record is read twice and the window's own partitions are unchanged. Every partition is tagged
+        ARKIME_LOOKBACK_TAG. What cannot be read (earlier records past the cap or not counted exactly, a failed or
+        partial read, or a target whose lastPacket cannot be range-searched) is stated by a partial cell over the
+        window hours those sessions ran into, on the rules that read sessions, so the hours it touches are never
+        written as complete history and the others still are."""
+        if contract is None or contract.time_field != "firstPacket":
+            return
+        from romulus.detect.sessions import ARKIME_LOOKBACK_DAYS
+        from romulus.sources.compile import build_query
+
+        families = DATASET_FAMILIES["arkime.session"]
+
+        def gap(reason: str, until: datetime | None = None, state: str = "evaluated_partial") -> None:
+            # over the window hours the unread sessions ran into (the whole window when that is not known), and only
+            # on the rules that read sessions: the others read nothing these records hold
+            last = min(until, self.window.end) if until is not None else self.window.end
+            label = ARKIME_LOOKBACK_TAG + Window(start=self.window.start, end=max(
+                last, self.window.start + timedelta(milliseconds=1))).key()
+            self.partial_reasons.append(f"{target}: {reason}")
+            detail = {"reasons": [reason], **({"error": reason} if state == "executed_failed" else {})}
+            self.repo.set_rule_cells(self.hunt_id, [
+                self._cell(pb, target, label, state, detail=detail) for pb in self.pack
+                if set(getattr(pb, "families", ()) or ()) & families
+                and not (isinstance(pb, BaselinePlaybook)
+                         and self.repo.baseline_window_cell_done(self.hunt_id, pb.id, pb.version, target, label))])
+            self._mention_unscanned(target, label, reason)
+
+        if not contract.supports("lastPacket", "gte"):
+            gap("session records that began before the hunt window are not evaluated: lastPacket is not "
+                "range-searchable on this target, so a session that began earlier and ran into the window cannot "
+                "be selected")
+            return
+        start = self.window.start
+        overlap = [*filters, Predicate(field="lastPacket", op="gte", value=start.isoformat())]
+        span = Window(start=start - timedelta(days=ARKIME_LOOKBACK_DAYS), end=start)
+        earlier = SearchIntent(kind="raw", target=target, filters=overlap, any_of=any_of or [],
+                               window=Window(start=datetime(1970, 1, 1, tzinfo=UTC), end=span.start))
+        try:
+            self.heartbeat()
+            d = self.client.search(target, {"size": 0, "track_total_hits": True,
+                                            "query": build_query(earlier, contract),
+                                            "aggs": {"first": {"min": {"field": "firstPacket"}},
+                                                     "last": {"max": {"field": "lastPacket"}}}})
+            total = (d.get("hits") or {}).get("total") or {}
+            exact = (total.get("relation") == "eq" and not d.get("timed_out")
+                     and not (d.get("_shards") or {}).get("failed"))
+            older = total.get("value") if exact else None
+            aggs = d.get("aggregations") or {}
+            first_ms, last_ms = ((aggs.get(name) or {}).get("value") for name in ("first", "last"))
+            parts = plan_partitions(self.client, target, contract, span, overlap, any_of)
+            self.heartbeat()
+        except Exception as e:  # noqa: BLE001 - the window's own partitions are still read
+            gap(f"session records that began before the hunt window and ran into it are not evaluated: their "
+                f"selection failed: {e}"[:300], state="executed_failed")
+            return
+        ran_until = (datetime.fromtimestamp(last_ms / 1000, UTC) + timedelta(milliseconds=1)
+                     if isinstance(last_ms, int | float) and not isinstance(last_ms, bool) else None)
+        parts = [(w, est) for w, est in parts if est]
+        if older and older <= ARKIME_EARLIER_RECORDS and isinstance(first_ms, int | float):
+            began = datetime.fromtimestamp(first_ms / 1000, UTC).replace(microsecond=0)
+            parts.insert(0, (Window(start=min(began, span.start - timedelta(seconds=1)), end=span.start), older))
+        elif older is None or older:
+            count = "an unknown number of" if older is None else f"{older:,}"
+            why = ("they were not counted exactly" if older is None else
+                   f"more than the {ARKIME_EARLIER_RECORDS:,} read in one partition")
+            gap(f"{count} session record(s) began more than {ARKIME_LOOKBACK_DAYS} days before the hunt window and "
+                f"ran into it; they are not evaluated ({why})", None if older is None else ran_until)
+        self.repo.set_rule_cells(self.hunt_id, [
+            self._cell(pb, target, ARKIME_LOOKBACK_TAG + w.key(), "planned") for w, _est in parts
+            for pb in self.pack
+            if not (isinstance(pb, BaselinePlaybook) and self.repo.baseline_window_cell_done(
+                self.hunt_id, pb.id, pb.version, target, ARKIME_LOOKBACK_TAG + w.key()))])
+        incomplete = self.__dict__.get("_incomplete_reads", 0)
+        for w, est in parts:
+            self.run_partition(target, contract, overlap, w, est, any_of=any_of, partition_tag=ARKIME_LOOKBACK_TAG)
+        if self.__dict__.get("_incomplete_reads", 0) > incomplete:
+            # the partitions' own cells lie before the window; the hours their sessions ran into are named here
+            gap("session records that began before the hunt window and ran into it were read in part; the window "
+                "hours they ran into are partial")
+
     def _select_ics(self, target, contract, any_of):
         from romulus.hunt.ics_filters import selection
 
@@ -2251,6 +2346,7 @@ class Sweep:
         any_of = self._select_ics(target, contract, any_of)
         # counted before retrieval, so records that arrive while the target is read are never reported as missed
         window_datasets, window_unavailable = self._window_dataset_counts(target, contract)
+        self._arkime_lookback(target, contract, filters, any_of)
         try:
             self.heartbeat()
             parts = plan_partitions(self.client, target, contract, self.window, filters, any_of)
@@ -2355,7 +2451,7 @@ class Sweep:
         splittable = (w.end - w.start) > MIN_SPLIT * 2
         if est > PARTITION_MAX_DOCS and splittable:
             # exact histogram count already exceeds the limit: subdivide before fetching anything
-            a, b = self._split(target, w)
+            a, b = self._split(target, w, partition_tag)
             self.run_partition(target, contract, filters, a, est // 2, estimated=True, any_of=any_of, partition_tag=partition_tag)
             self.run_partition(target, contract, filters, b, est - est // 2, estimated=True, any_of=any_of, partition_tag=partition_tag)
             return
@@ -2378,7 +2474,7 @@ class Sweep:
             self.repo.update_task(tid, "split", outcome={"completeness": Completeness.partial,
                                                          "reasons": [f"cap:{cap}<total:{counted}"], "total": counted,
                                                          "returned": 0, "counted": True, "children": children})
-            a, b = self._split(target, w)
+            a, b = self._split(target, w, partition_tag)
             self.run_partition(target, contract, filters, a, counted // 2, estimated=True, any_of=any_of, partition_tag=partition_tag)
             self.run_partition(target, contract, filters, b, counted // 2, estimated=True, any_of=any_of, partition_tag=partition_tag)
             return
@@ -2393,15 +2489,18 @@ class Sweep:
                                                          "total": out.total, "returned": out.returned,
                                                          "children": children})
             half = (out.total or est) // 2
-            a, b = self._split(target, w)
+            a, b = self._split(target, w, partition_tag)
             self.run_partition(target, contract, filters, a, half, estimated=True, any_of=any_of, partition_tag=partition_tag)
             self.run_partition(target, contract, filters, b, half, estimated=True, any_of=any_of, partition_tag=partition_tag)
             return
         self.stats["partitions"] += 1
+        # a partition tagged for records read again for another purpose; the Arkime lookback reads its records first
+        first_read = not partition_tag or partition_tag == ARKIME_LOOKBACK_TAG
         if out.completeness != Completeness.complete:
             self._note_zeek_inventory_gap(target,contract,out.reasons or [out.error or "source retrieval incomplete"])
+            self.__dict__["_incomplete_reads"] = self.__dict__.get("_incomplete_reads", 0) + 1
         self.stats["records"] += out.returned
-        if not partition_tag:
+        if first_read:
             self._tally_retrieved(target, contract, out.records)
         self.repo.update_task(tid, "executed", outcome={"completeness": out.completeness, "reasons": out.reasons,
                                                         "total": out.total, "returned": out.returned})
@@ -2411,7 +2510,7 @@ class Sweep:
             self.repo.update_task(tid, "failed", error=out.error)
             self._mention_unscanned(target, pkey, f"retrieval failed: {out.error}")
             return
-        if out.completeness != Completeness.complete and not partition_tag:
+        if out.completeness != Completeness.complete and first_read:
             # capped and not splittable, timed out, or shard-partial: some records were never offered to the scan
             self._mention_unscanned(target, pkey, "retrieval incomplete: " + ("; ".join(out.reasons)
                                                                             or out.error or "partial"))
@@ -2424,7 +2523,7 @@ class Sweep:
                                                skip_families=skip_families, rpc_remote_only=True, contract=contract,
                                                surrogate_free=out.surrogate_free, shapes=shapes,
                                                windows_records=windows_records, unread=unread)
-        if unread and not partition_tag and getattr(self, "mentions", None) is not None:
+        if unread and first_read and getattr(self, "mentions", None) is not None:
             # the text of records no normalizer read, matched against the curated mention patterns (a tagged
             # partition reads records again for another purpose: they were scanned when first read). A scan that
             # raises costs the pool this partition, never the partition's detection.

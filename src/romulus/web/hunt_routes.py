@@ -117,7 +117,7 @@ def register_hunt_routes(app, repo, s, need, hunt_page):
 
     def _timeline_findings(hunt_id: str) -> list[dict]:
         return [{"id": c["id"], "lane": c["lane"], "rule_id": c["rule_id"], "claim": c["claim"],
-                 "observed_at": str(c["ts"]) if c["ts"] is not None else None,
+                 "claim_type": c.get("claim_type"), "observed_at": str(c["ts"]) if c["ts"] is not None else None,
                  "entities": c["entities"], "event_ids": c["event_ids"],
                  "source_link_id": c.get("source_link_id"), "provenance": c.get("provenance", "deterministic")}
                 for c in repo.candidates(hunt_id, ["urgent", "high", "lead"])]

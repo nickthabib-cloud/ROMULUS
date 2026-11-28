@@ -56,7 +56,7 @@
   <div class="panel-head"><h2>Observation time not recorded</h2></div>
   <div class="panel-body">
   <p class="help small">These findings have no recorded observation time and cannot be placed on the timeline.</p>
-  <ul>{% for f in tl.undated %}<li><a href="/findings/{{ f.id }}">{{ f.lane }} · {{ f.claim }}</a>{% if f.provenance == 'agent' %} <b>AI agent · unconfirmed</b>{% endif %}</li>{% endfor %}</ul>
+  <ul>{% for f in tl.undated %}<li><a href="/findings/{{ f.id }}">{{ f.lane }} · {% if f.claim_type == "mention" %}Mention (text a record contains, not an action): {% endif %}{{ f.claim }}</a>{% if f.provenance == 'agent' %} <b>AI agent · unconfirmed</b>{% endif %}</li>{% endfor %}</ul>
   </div>
 </section>
 {% endif %}
@@ -72,7 +72,7 @@
         <span class="t">{% if f.observed_at %}{{ f.observed_at[11:19] }}<small>{{ f.observed_at[:10] }}</small>{% else %}time<small>not recorded</small>{% endif %}</span>
         <span class="node" aria-hidden="true"></span>
         <div class="what"><a href="/findings/{{ f.id }}">{{ f.title }}</a>{% if f.provenance == 'agent' %} <b class="agent-provenance">AI agent · unconfirmed</b>{% endif %}
-          <div>{{ f.claim | truncate(240) }}</div>
+          <div>{% if f.claim_type == "mention" %}<b class="mention-label">Mention (text a record contains, not an action)</b> {% endif %}{{ f.claim | truncate(240) }}</div>
           <div class="meta">{{ f.lane }} · {{ f.rule_id }} · {{ f.id }}</div></div>
       </li>
       {% endfor %}

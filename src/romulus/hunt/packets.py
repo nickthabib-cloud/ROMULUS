@@ -61,6 +61,7 @@ from romulus.config import Settings
 from romulus.detect.correlation import external
 from romulus.detect.indicators import IndicatorMatch
 from romulus.detect.packets import PACKET_PLAYBOOKS, ShellAnalysis, analyze_body, analyze_stream, publishable
+from romulus.detect.sessions import ARKIME_LOOKBACK_DAYS
 from romulus.evidence.typed import RawRef, TypedEvent, event_id, fv
 from romulus.hunt.publish import publish_match
 from romulus.hunt.stage import PCAP_PREFIX
@@ -88,7 +89,7 @@ TEXT_BODY_MAGICS = ["text/plain", "text/x-shellscript", "text/x-sh", "text/x-pyt
                     "text/x-perl", "text/x-php", "text/x-ruby", "application/x-sh", "application/x-shellscript",
                     "application/x-executable", "application/x-sharedlib", "application/x-pie-executable",
                     "application/x-dosexec", "application/x-mach-binary"]
-OVERLAP_LOOKBACK = timedelta(days=7)
+OVERLAP_LOOKBACK = timedelta(days=ARKIME_LOOKBACK_DAYS)
 _SELECTED = ("Arkime session documents with protocol http and http.bodyMagic in a fixed list of text, script and "
              "executable types, ")
 SELECTION_OVERLAP = (_SELECTED + f"overlapping the hunt window: lastPacket at or after its start, and firstPacket "

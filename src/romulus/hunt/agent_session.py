@@ -523,7 +523,8 @@ class _Read:
                 return [cap, "the agent's source-query cap is reached: the session's record was not read"]
             for session_id in ref.session_ids[:MAX_LISTED_IDS]:
                 try:
-                    response = pivot.client.search(target, {"query": {"ids": {"values": [session_id]}}, "size": 2})
+                    response = pivot.client.search(target, {"query": {"ids": {"values": [session_id]}}, "size": 2},
+                                                   retry=False)
                 except (SourceError, WriteAttemptBlocked) as exc:
                     text = _bounded(redact_text(str(exc), self.settings))
                     errors.append(f"{target}: the session's record could not be read: {text}")
