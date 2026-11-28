@@ -12,6 +12,7 @@ named. Zero hits is never an absence; shard failures, timeouts, caps and rows pa
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from time import perf_counter
@@ -22,9 +23,13 @@ from romulus.agent.refusals import reason as refusal_reason
 from romulus.agent.safety import injection_flags
 from romulus.agent.tools import QuerySourceRequest
 from romulus.config import Settings, redact_text
+from romulus.detect.packet_preview import WITHHELD, Masker
 from romulus.detect.registry import bind_windows_site, fresh_direct_pack
+from romulus.evidence.credential_fields import credential_field
 from romulus.evidence.normalize import normalize_hits
 from romulus.evidence.raw_citation import build_raw_record, raw_record_view
+from romulus.evidence.raw_scrub import clean_source
+from romulus.evidence.zeek import STORED_SECRET
 from romulus.hunt.pivot import (
     _AGENT_CAP_EXPLAINED,
     MAX_EVENT_SUMMARIES,
@@ -63,6 +68,9 @@ MAX_ERROR_CHARS = 600
 MAX_REASONS = 20
 # the raw-record cap when no settings are given (Settings.agent_max_raw_records)
 DEFAULT_MAX_RAW_RECORDS = 1_000
+WITHHELD_MEANING = ("values of fields that can hold a credential are withheld, and credential-shaped text is masked, "
+                    "as ROMULUS stores records")
+_LINE_BREAK = re.compile(r"(\r\n|\r|\n)")
 
 
 def _bounded(text: str, limit: int = MAX_ERROR_CHARS) -> str:
@@ -114,6 +122,129 @@ class SourceQueryRunner:
     def _redact_text(self, text: str) -> str:
         return redact_text(text, self.settings) if self.settings is not None else text
 
+    def _error_text(self, text: str) -> str:
+        """A source's or viewer's error message as the model may read it: it can quote a record's values."""
+        return _bounded(self._mask_text(self._redact_text(text)))
+
+    # ---- what the model may see of returned telemetry ------------------------------------------------------------
+    # A returned record is shown in the form ROMULUS stores it (evidence.raw_scrub.clean_source: each recognized
+    # producer's credentials masked). A value read without its whole record (an aggregation's bucket key or metric,
+    # a top hit cut to some fields, a record a scrubber did not recognize) cannot be scrubbed by its record's kind:
+    # a field a producer scrubber can mask as a credential is withheld whole, and every other text is masked as
+    # credential-shaped text (a URI's userinfo, a password=value pair, an authorization header, a kept Zeek line).
+
+    def _mask_text(self, text: str) -> str:
+        if text.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except (ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, dict):
+                cleaned = clean_source(parsed)
+                if cleaned is not parsed:
+                    text = json.dumps(cleaned, ensure_ascii=False, sort_keys=True)
+        masker = Masker(self.settings)
+        pieces = _LINE_BREAK.split(text)
+        return "".join(piece if index % 2 else masker.line(piece) for index, piece in enumerate(pieces))
+
+    def _scrub_fields(self, node, path: str, counter: list[int]):
+        """A record's fields (or part of them) with each credential field's value withheld and each text field that
+        can carry a credential masked; `counter[0]` counts the values withheld."""
+        if isinstance(node, dict):
+            return {key: self._scrub_fields(value, f"{path}.{key}" if path else str(key), counter)
+                    for key, value in node.items()}
+        if isinstance(node, list):
+            return [self._scrub_fields(item, path, counter) for item in node]
+        kind = credential_field(path) if path else None
+        if kind == "whole" and node not in (None, "", WITHHELD, STORED_SECRET) and not isinstance(node, bool):
+            counter[0] += 1
+            return WITHHELD
+        if kind == "text" and isinstance(node, str):
+            return self._mask_text(node)
+        return node
+
+    def _shown_source(self, source: dict, counter: list[int]) -> dict:
+        return self._scrub_fields(clean_source(source), "", counter)
+
+    def _scrub_aggregations(self, requested, aggregations, counter: list[int]):
+        """The aggregation results with every value the model would read scrubbed: each aggregation is read beside
+        the request that made it, so a bucket key or metric of a credential field is withheld; other text is masked;
+        a top hit is shown as its record would be. An aggregation the request does not name is withheld whole."""
+        def fields(body) -> list[str]:
+            out, stack = [], [body]
+            while stack:
+                node = stack.pop()
+                if isinstance(node, dict):
+                    for key, value in node.items():
+                        if key == "field" and isinstance(value, str):
+                            out.append(value)
+                        elif isinstance(value, (dict, list)):
+                            stack.append(value)
+                elif isinstance(node, list):
+                    stack.extend(node)
+            return out
+
+        def aggregation(spec, node):
+            spec = spec if isinstance(spec, dict) else {}
+            sub = spec.get("aggs") or spec.get("aggregations") or {}
+            own = {key: value for key, value in spec.items() if key not in ("aggs", "aggregations")}
+            whole = not own or any(credential_field(name) == "whole" for name in fields(own))
+            return walk(node, whole, sub if isinstance(sub, dict) else {}, "top_hits" in own, False)
+
+        def top_hits(block):
+            out = {}
+            for key, value in block.items():
+                if key != "hits" or not isinstance(value, list):
+                    out[key] = walk(value, False, {}, False, False)
+                    continue
+                hits = []
+                for hit in value:
+                    if not isinstance(hit, dict):
+                        hits.append(walk(hit, True, {}, False, False))
+                        continue
+                    shown = {}
+                    for name, item in hit.items():
+                        if name == "_source" and isinstance(item, dict):
+                            shown[name] = self._shown_source(item, counter)
+                        elif name == "sort":
+                            # a sort value is a field's value read without its record
+                            shown[name] = walk(item, True, {}, False, True)
+                        elif name in ("_index", "_id", "_score"):
+                            shown[name] = item
+                        else:
+                            shown[name] = walk(item, False, {}, False, False)
+                    hits.append(shown)
+                out[key] = hits
+            return out
+
+        def walk(node, whole: bool, sub: dict, is_top: bool, in_key: bool):
+            if isinstance(node, dict):
+                out = {}
+                for key, value in node.items():
+                    if key in sub and isinstance(value, dict):
+                        out[key] = aggregation(sub[key], value)
+                    elif is_top and key == "hits" and isinstance(value, dict):
+                        out[key] = top_hits(value)
+                    else:
+                        out[key] = walk(value, whole, sub, is_top, in_key or key in ("key", "after_key"))
+                return out
+            if isinstance(node, list):
+                return [walk(item, whole, sub, is_top, in_key) for item in node]
+            if isinstance(node, str):
+                if whole:
+                    counter[0] += 1
+                    return WITHHELD
+                return self._mask_text(node)
+            if whole and in_key and node is not None and not isinstance(node, bool):
+                counter[0] += 1
+                return WITHHELD
+            return node
+
+        requested = requested if isinstance(requested, dict) else {}
+        if not isinstance(aggregations, dict):
+            return walk(aggregations, True, {}, False, True)
+        return {name: aggregation(requested.get(name), value) for name, value in aggregations.items()}
+
     def _spend(self, task_id: str) -> str | None:
         """Reserve one source query for this task under the agent's caps; the reason of the cap that refuses it."""
         pivot = self.pivot
@@ -144,12 +275,13 @@ class SourceQueryRunner:
         correct; anything else that fails (authorization, a missing index, a timeout, an overloaded or failed source)
         is a source failure, unresolved."""
         try:
-            return self.pivot.client.search(target, body), None, None
+            # the model is answered at once (it can ask again, within its budget): no waiting retries here
+            return self.pivot.client.search(target, body, retry=False), None, None
         except WriteAttemptBlocked as exc:
-            return None, _bounded(self._redact_text(f"refused before sending: {exc}")), None
+            return None, self._error_text(f"refused before sending: {exc}"), None
         except SourceError as exc:
             status = getattr(exc, "status", None)
-            text = _bounded(self._redact_text(str(exc)))
+            text = self._error_text(str(exc))
             if status == 400:
                 return None, text, None
             return None, None, text
@@ -222,10 +354,10 @@ class SourceQueryRunner:
             return [], {}, {"reasons": [cap, "the agent's source-query cap is reached: the viewer was not queried"]}
         found = self.arkime_search.search(args.expression, args.start, args.end, MAX_QUERY_HITS)
         if found.query_error is not None:
-            text = _bounded(self._redact_text(found.query_error))
+            text = self._error_text(found.query_error)
             return [], {}, {"reasons": [f"the viewer refused the expression: {text}"], "query_error": text}
         if found.error is not None:
-            return [], {}, {"reasons": [f"the viewer search failed: {_bounded(self._redact_text(found.error))}"]}
+            return [], {}, {"reasons": [f"the viewer search failed: {self._error_text(found.error)}"]}
         # the viewer can name a session as <n>@<id> (the session's _id after a cluster ordinal); the index knows the _id
         ids = [item for item in dict.fromkeys(_session_record_id(raw) for raw in found.ids)
                if item is not None and SESSION_ID.fullmatch(item)]
@@ -411,8 +543,11 @@ class SourceQueryRunner:
         MAX_STORED_TELEMETRY_BYTES; and why anything was cut. A row a normalizer read is citable evidence (its alias
         is in the result's evidence); one kept as a raw record says so (its alias is in raw_evidence)."""
         rows = []
+        withheld = [0]
         for record in records[:MAX_PREVIEW_ROWS]:
-            source = record["_source"]
+            # the whole record is scrubbed before the fields asked for are picked: a scrubber knows a record by
+            # fields the selection can leave out
+            source = self._shown_source(record["_source"], withheld)
             if args.source_fields:
                 source = _select(source, args.source_fields)
             text = json.dumps(self._redact(source), ensure_ascii=False, sort_keys=True, default=str)
@@ -434,10 +569,14 @@ class SourceQueryRunner:
             cited = sum(1 for record in beyond if by_record.get(f"{record['_index']}/{record['_id']}"))
             notes.append(f"{len(beyond)} returned row(s) are not in the preview; {cited} of them were normalized and "
                          f"are in evidence, {len(beyond) - cited} were not and are not kept or citable")
-        bounded, buckets_cut = bound_aggregations(self._redact(aggregations)) if aggregations is not None else (None, 0)
+        bounded, buckets_cut = (bound_aggregations(self._redact(self._scrub_aggregations(args.aggs, aggregations,
+                                                                                          withheld)))
+                                if aggregations is not None else (None, 0))
         if buckets_cut:
             notes.append(f"{buckets_cut} aggregation bucket(s) not shown")
         body = {"rows": rows, "aggregations": bounded}
+        if withheld[0]:
+            body["withheld"] = {"credential_values": withheld[0], "meaning": WITHHELD_MEANING}
         text = json.dumps(body, ensure_ascii=False, sort_keys=True, default=str)
         if len(text.encode("utf-8")) > MAX_STORED_TELEMETRY_BYTES:
             text = text.encode("utf-8")[:MAX_STORED_TELEMETRY_BYTES].decode("utf-8", errors="ignore")

@@ -62,6 +62,9 @@ class Settings(BaseModel):
     web_trusted_proxies: str = ""
     # Mark the session cookie Secure even without built-in TLS (a TLS-terminating proxy in front).
     web_cookie_secure: bool = False
+    # Strict-Transport-Security, sent under built-in TLS or web_cookie_secure: "off", or its max-age in seconds
+    # (empty: one day). web_exposure.hsts_seconds reads it.
+    web_hsts: str = ""
     secret_key: SecretStr = SecretStr("")
 
     # The model is optional: with no endpoint configured, model features are off.
@@ -373,7 +376,7 @@ ENV_MAP = {
     "ROMULUS_WEB_BIND": "web_bind", "ROMULUS_SECRET_KEY": "secret_key",
     "ROMULUS_WEB_TLS_CERT": "web_tls_cert", "ROMULUS_WEB_TLS_KEY": "web_tls_key",
     "ROMULUS_WEB_ALLOW_PLAINTEXT": "web_allow_plaintext", "ROMULUS_WEB_TRUSTED_PROXIES": "web_trusted_proxies",
-    "ROMULUS_COOKIE_SECURE": "web_cookie_secure",
+    "ROMULUS_COOKIE_SECURE": "web_cookie_secure", "ROMULUS_WEB_HSTS": "web_hsts",
     "OLLAMA_URL": "ollama_url", "OLLAMA_MODEL_TRIAGE": "ollama_model_triage",
     "OLLAMA_MODEL_SYNTHESIS": "ollama_model_synthesis", "OLLAMA_NUM_CTX": "ollama_num_ctx",
     "OLLAMA_TIMEOUT_SECONDS": "ollama_timeout_seconds", "OLLAMA_KEEP_ALIVE": "ollama_keep_alive",

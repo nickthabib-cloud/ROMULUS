@@ -49,7 +49,11 @@ from romulus.config import Settings, redact_text
 from romulus.store.db import digest
 from romulus.store.repo import SECRET_GUARD_ACTION, WEAK_SECRET_ACTION
 
-ANTHROPIC_EXTRA_HINT = "the anthropic provider needs its optional SDK: install romulus[anthropic]"
+# romulus is installed from its own application tree or wheel, never by name from a package index
+ANTHROPIC_EXTRA_HINT = ("the anthropic provider needs its optional SDK: install romulus[anthropic] from the "
+                        "application tree or wheel ROMULUS runs from (pip install -e '<app>[anthropic]' or "
+                        "pip install '<romulus wheel>[anthropic]'; an offline bundle installs it unless given "
+                        "--no-extras)")
 ANTHROPIC_MODULES = ("anthropic", "httpx2")
 
 __all__ = [

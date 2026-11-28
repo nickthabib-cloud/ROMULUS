@@ -140,16 +140,24 @@ romulus() { "$ROMULUS_HOME/venv/bin/romulus" --env-file "$ROMULUS_HOME/.env" "$@
 **Built-in TLS.** Give it a certificate and key and bind to the network:
 
 ```bash
-openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj "/CN=romulus" -keyout "$ROMULUS_HOME/key.pem" -out "$ROMULUS_HOME/cert.pem" && chmod 600 "$ROMULUS_HOME/key.pem"
+openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj "/CN=romulus" -addext "subjectAltName=DNS:<romulus-host>,IP:<address>" -keyout "$ROMULUS_HOME/key.pem" -out "$ROMULUS_HOME/cert.pem" && chmod 600 "$ROMULUS_HOME/key.pem"
 # .env: ROMULUS_WEB_BIND=0.0.0.0:8443  ROMULUS_WEB_TLS_CERT=<romulus-home>/cert.pem  ROMULUS_WEB_TLS_KEY=<romulus-home>/key.pem
 ```
 
-Set both files or neither. `doctor` fails if either file cannot be read or the key is readable by every local user. A self-signed certificate suits a small team; use one your site's CA issued when there is one.
+Put every name and address people will type for the UI in `subjectAltName`: browsers and other clients match a certificate against that list and ignore the CN, so a certificate without it is never trusted, even once it is imported. A self-signed certificate suits a small team; use one your site's CA issued when there is one.
+
+Set both files or neither. `romulus web` refuses to start, and `doctor` fails, if either file cannot be read or the key is readable by every local user. A key that only its owner and its group can read is accepted; `chmod 600` is the simple choice.
+
+Built-in TLS accepts TLS 1.2 and 1.3 only, whatever older versions the host's OpenSSL configuration allows.
+
+Its responses carry `Strict-Transport-Security` with a max-age of one day. `ROMULUS_WEB_HSTS=<seconds>` sets another max-age (up to two years) and `ROMULUS_WEB_HSTS=off` stops sending the header. `off` does not make a browser forget a header it already has: `ROMULUS_WEB_HSTS=0` sends `max-age=0`, which does, for each browser that visits the UI again. A browser that has trusted the certificate applies the header to the host name on every port, not only to ROMULUS: until it runs out, that browser insists on HTTPS for anything else it reaches by the same name, so a tool served there over plain HTTP (an Arkime viewer, a dashboard) stops opening, and it refuses to go past a certificate warning, so renew the certificate before it expires. Access by IP address, or with a certificate the browser does not trust, is not affected. Turn the header off when the host name also serves plain HTTP; raise it only when it serves nothing but HTTPS.
 
 **Behind a TLS reverse proxy.** Keep `ROMULUS_WEB_BIND` on loopback and set:
 
 - `ROMULUS_WEB_TRUSTED_PROXIES`: the proxy's IP address (`127.0.0.1` for a proxy on the same host). Single addresses, comma-separated; networks and `*` are refused. Only these proxies' `X-Forwarded-For`/`X-Forwarded-Proto` headers are trusted, so the login throttle and the audit log see the real client address.
-- `ROMULUS_COOKIE_SECURE=1`, so the session cookie is only ever sent over HTTPS.
+- `ROMULUS_COOKIE_SECURE=1`, so the session cookie is only ever sent over HTTPS and responses carry `Strict-Transport-Security` (as under built-in TLS above; `ROMULUS_WEB_HSTS` shortens it or turns it off).
+
+`doctor` names whichever of the two is not set in its `web.tls` line.
 
 **`ROMULUS_WEB_ALLOW_PLAINTEXT=1`** accepts plain HTTP on a network address. It exists for an isolated lab only: passwords and session cookies then cross the network unencrypted, which anyone on the path can read and replay. Do not use it on a mission network. `doctor` warns about it, and `romulus web` prints a warning when it starts.
 
@@ -181,7 +189,7 @@ The checks you are most likely to act on:
 | `tshark` | FAIL / WARN | Install TShark or set `TSHARK_BIN`. WARN: as for `arkime.reachable`. |
 | `paths.pcap[<dir>]` | FAIL | A `PCAP_ALLOWED_DIRS` entry does not exist. |
 | `paths.env_mode` | FAIL | `chmod 600` the `.env`. |
-| `paths.home_mode` | WARN | `chmod 700` the home and the stage directory. |
+| `paths.home_mode` | WARN | `chmod 700` the home and the stage directory, and `chmod 600` the database file when the line names it. |
 | `state.budget` | FAIL / WARN | See Troubleshooting: stage disk. |
 | `stage.volume`, `disk.free` | WARN | Move `ROMULUS_STAGE_DIR` to its own volume; free space. |
 | `web.tls` | FAIL / WARN | See section 3. |
@@ -312,8 +320,11 @@ Open `https://<romulus-host>:8443/login` (or the proxy's address) and log in wit
 - `romulus web: refusing to serve plain HTTP on <address>`: the bind is not loopback and no TLS is set. Use one of the options in section 3.
 - `set both ROMULUS_WEB_TLS_CERT and ROMULUS_WEB_TLS_KEY`: only one is set.
 - `ROMULUS_WEB_TRUSTED_PROXIES entry ... is not a single IP address`: list each proxy's address, with no networks and no `*`.
+- `ROMULUS_WEB_HSTS must be off or a number of seconds`: set it to `off` or a whole number of seconds, or remove it for the default of one day.
 - `romulus web: ROMULUS_SECRET_KEY ...` ("is empty" or "must be a random value of 32+ characters without spaces"): set it (section 2). `doctor` reports the same as `web.secret_key`.
-- A TLS error from the server: run `doctor` and read `web.tls`; a key file must be readable by the service account and by nobody else.
+- `ROMULUS_WEB_TLS_KEY ... is readable by every local user`: `chmod 600` the key. A key its group can read is accepted; one every local user can read is not.
+- `ROMULUS_WEB_TLS_CERT` or `ROMULUS_WEB_TLS_KEY ... cannot be read`, or `the TLS certificate or key could not be loaded`: the service account must be able to read both files, and they must be a PEM certificate and its own key. `doctor` reports the first two as `web.tls`.
+- `address already in use` at the end of the log: another process holds the port, usually a web UI that is already running.
 
 **`doctor` warns about the database.**
 
@@ -337,3 +348,71 @@ A hunt whose agent was blocked or failed keeps all its deterministic results. Af
 ## 8. Remote model endpoints
 
 An endpoint is local when its host is loopback, private (RFC 1918 or IPv6 unique-local) or listed in `MODEL_LOCAL_HOSTS`. Telemetry excerpts may go to any other endpoint only when the operator has approved that endpoint for the hunt's data and opts in explicitly with `ROMULUS_MODEL_EGRESS=lab-public-data` in `.env` (the value keeps its name for existing installs). A remote endpoint must use `https`. `doctor` names it in `agent.egress`, and every hunt and report that used it carries a banner naming the host and model. Without the opt-in, the agent is blocked and the hunt runs without it.
+
+## 9. Backup and restore
+
+`romulus db backup` copies the durable state of a home into a directory, and `romulus db restore` puts such a directory into a home. A backup is taken online: the web UI and hunts keep running, and ROMULUS writes nothing in the home. (SQLite may leave an empty `romulus.db-wal` and a `romulus.db-shm` beside the database, as it does for any reader.)
+
+| In a backup | Not in a backup |
+|---|---|
+| The database (`db/romulus.db`) as one consistent snapshot: hunts, findings and their evidence, dispositions, report manifests, baseline history, indicator lists and imported rules, the web accounts with their password hashes, and the audit log | `.env` (secrets, source addresses, site settings), unless you ask for it with `--with-env` |
+| `reports/`: every published report file | The TLS certificate and key |
+| `site/`: the Site setup file, when there is one | `stage/`: the working files of a hunt in progress |
+| `BUILD` (the build and schema that made the backup, and when) and `SHA256SUMS` (a checksum of every file) | `logs/` (web and hunt logs) and `cache/` |
+| | The code and the Python environment (`app/`, `venv/`): install them as in section 2 |
+
+### Take a backup
+
+```bash
+romulus db backup <backup-dir>              # a new or empty directory with room for the database and the reports
+romulus db backup <backup-dir> --with-env   # also copies .env: the backup then holds every secret
+```
+
+- The database is copied in steps, with progress, from a read-only connection that holds one snapshot for the whole copy. Hunts and the web UI are not blocked.
+- **The write-ahead log grows while the copy runs.** SQLite cannot fold `db/romulus.db-wal` back into the database until the copy ends, so the log grows by everything written meanwhile: little on a quiet store, as much as a sweep writes on a busy one. It is cut back at the first checkpoint afterwards. The command says so before it starts when a hunt is running, and it watches the volume of the database: once the log has grown by more than its usual size and that volume's free space falls to within 1 GB of the reserve hunts keep there (`ROMULUS_STATE_DISK_RESERVE_GB`, or 15% of the volume when that is more), the backup stops itself, removes what it wrote and exits 1, rather than run a hunt out of disk. Take the backup when less is being written, or free space first. The output and `BUILD` give the log's size at the start, its peak and at the end.
+- A backup onto the volume of the store itself is refused before it starts when the store's size and that reserve do not both fit in the free space, and the same watch stops it later if the volume reaches the reserve while it is being written (the copy counts as well as the log). Prefer another volume in any case: a backup beside its original is lost with it.
+- **The copy must pass SQLite's full `integrity_check`**, the same check restore runs, so a backup that finishes is one restore will accept. The check reads every table and index and takes minutes on a large store; the command says how long it has been running. If it fails, the store itself is damaged in the same way: the command exits 1 with `NOT BACKED UP`, keeps the copy as `db/romulus.db.failed-check` for inspection and writes no `SHA256SUMS`.
+- Every file is listed in `SHA256SUMS`, which is written last. `sha256sum -c SHA256SUMS`, run inside the directory, checks a backup anywhere. A directory without `SHA256SUMS` is not a backup.
+- The command reads the database three times (copy, check, checksum), so allow for that on a large store.
+- The directory and its files are private to the service account (modes 700 and 600; an empty directory that already exists is set to 700). A directory that is not empty is refused, as is one inside the home's `db`, `reports`, `site`, `stage` or `logs`.
+- If the target cannot be written (it fills up, for example), the backup stops, removes what it wrote and exits 1. A file of the home that cannot be read is skipped and named, in the output and in `BUILD`, and the backup goes on; restore names it again.
+- Without `--with-env`, keep `.env` and the TLS files by the route your site uses for secrets. With it, treat the backup as you treat `.env`; the command prints a warning.
+- **A hunt may be running.** Its rows are in the snapshot as far as they were committed, but its working files (`stage/`) are not in a backup, so after a restore that hunt comes back unfinished. The command names the hunts this applies to.
+- **A report published while the backup runs** may be in it by halves: the database is copied first and the report files after, so the copy can hold a report's files without its record, or its record without all its files. Report files still being written are left out (the command counts them). `romulus report <hunt-id>` in the restored home publishes a complete revision.
+- Symbolic links under `reports/` and `site/` are not followed; the command names anything it did not copy.
+
+### Restore
+
+Install the same build, or a later one, first (section 2). Then:
+
+```bash
+romulus db restore <backup-dir> --home <romulus-home>           # the home may be new, and needs no .env yet
+romulus db restore <backup-dir> --home <romulus-home> --force   # replace the database the home already has
+```
+
+Restore, in order:
+
+1. Refuses while the home's store is in use: the web UI is running (the pid `web-restart.sh` recorded), a hunt holds a lease in the database, or any other process has the database open. The last catches what the first two cannot see, such as a web UI run by systemd, which leaves no pid file. Stop the web UI (`sudo systemctl stop romulus-web`), and any hunt or `romulus` command using the home, first. If restore names a pid and no web UI of this home is running, the number now belongs to another process: remove the stale `web.pid` and restore again.
+2. Refuses a home that already has a database, unless `--force`. With `--force` that database is replaced, with everything recorded in it since the backup: back the home up first if any of that matters.
+3. Verifies every file against `SHA256SUMS` before it writes anything, and refuses a backup with a changed or missing file, or one made by a later build than the one installed.
+4. Copies the database under a working name and runs SQLite's full `integrity_check` on it. Then it looks once more for a web UI, a lease or another process with the database open, and only then puts the new database in place. If any check fails, the home's own database is still the one in place.
+5. Copies the reports and the site file. A `.env` in the backup is copied only when the home has none; an existing `.env` is never replaced.
+6. Prints the steps that remain.
+
+**After `--force`,** files of the replaced store are left where they are: restore adds and overwrites, it does not delete. Two things to clear by hand, with no hunt running: empty the stage directory (`<romulus-home>/stage`, or `ROMULUS_STAGE_DIR`), whose working files belong to hunts of the replaced store; and remove the directories under `reports/` whose hunt `romulus hunt status` no longer lists.
+
+### Afterwards
+
+1. Put `.env` in place (mode 600) if restore did not, and check that `ROMULUS_HOME` in it names this home. Nothing in the database records the home's path, so a backup restores into a different path.
+2. Put the TLS certificate and key back if the UI serves built-in TLS.
+3. Run `romulus doctor`, then start the web UI (section 6).
+
+What to expect:
+
+- **Accounts, dispositions, the audit log and baseline history are in the database**, so they come back as they were at the backup. People log in with the passwords they had then.
+- **A new `ROMULUS_SECRET_KEY` logs everyone out**; they log in again. Accounts and passwords do not depend on it.
+- **Reports** published before the backup are there to download. `romulus report <hunt-id>` publishes a new revision from the restored database.
+- **Not restored:** web and hunt logs, the stage directory, and everything recorded after the backup was taken (hunts, findings, dispositions, audit records and reports).
+- **A hunt that was running when the backup was taken comes back unfinished**, as its last committed step left it and without its working files. Do not rely on resuming it: start a new hunt over the same window. Restore names these hunts. One may still hold its worker lease for a few minutes; commands that need the store idle refuse until that has run out.
+- **A hunt that had stopped or ended partial before the backup** comes back with its findings and reports, and also without working files. Its results are all there to read and report on. Do not count on `hunt resume` for it in a restored home: start a new hunt over the window if it needs finishing.
+- **A backup from an earlier build** is migrated by the first command that opens the store for work, e.g. `romulus hunt status`.

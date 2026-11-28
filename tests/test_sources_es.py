@@ -12,6 +12,7 @@ from romulus.sources.es import (
     MAPPING_FILTER_PATH,
     PIT_CLOSE_FILTER_PATH,
     PIT_OPEN_FILTER_PATH,
+    RETRY_ATTEMPTS,
     SEARCH_FILTER_PATH,
     ElasticClient,
     WriteAttemptBlocked,
@@ -532,8 +533,10 @@ def test_a_search_refused_for_a_missing_shard_is_a_failed_outcome_never_a_comple
     out = execute(client, SearchIntent(kind=kind, target="idx", window=W, **extra), C)
     assert out.completeness == Completeness.failed and out.reasons == ["source_error"]
     assert "missing shards" in out.error and out.buckets == []
-    [search] = [request for request in requests if request.url.path == "/idx/_search"]
-    assert search.url.params["allow_partial_search_results"] == "false"
+    # a 503 is retried, unchanged, before the search is failed
+    searches = [request for request in requests if request.url.path == "/idx/_search"]
+    assert len(searches) == RETRY_ATTEMPTS and len({request.content for request in searches}) == 1
+    assert all(search.url.params["allow_partial_search_results"] == "false" for search in searches)
 
 
 def test_the_inventory_fallback_search_takes_the_shards_the_cluster_has():

@@ -1,5 +1,10 @@
 """Indicator lists matched by field role: exact, typed, worded by where the value matched."""
+import os
+import subprocess
+import sys
+import textwrap
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -172,21 +177,55 @@ def test_list_digest_changes_with_content_so_manifests_record_the_lists(tmp_path
     assert load_indicators(tmp_path).digest != first
 
 
-def test_a_missing_shipped_directory_is_an_error_and_an_empty_one_is_not(tmp_path, monkeypatch):
+def test_a_missing_directory_is_an_error_and_an_empty_one_is_not(tmp_path, monkeypatch):
     from romulus.detect import indicators
 
     monkeypatch.delenv("ROMULUS_INDICATOR_DIR", raising=False)
     monkeypatch.setattr(indicators, "_shipped_dir", lambda: tmp_path / "content" / "indicators")
-    with pytest.raises(IndicatorFileError, match="indicator directory .*indicators does not exist"):
+    with pytest.raises(IndicatorFileError, match="indicator directory .*indicators does not exist: this install"):
         load_indicators()
     (tmp_path / "content" / "indicators").mkdir(parents=True)
     empty = load_indicators()
     assert empty.indicators == [] and empty.files == []
-    # a directory a caller or the operator names is theirs to keep empty or absent
-    assert load_indicators(tmp_path / "absent").indicators == []
+    # a directory a caller or the operator names may be empty, but it must exist: absent is never an empty set
+    with pytest.raises(IndicatorFileError, match="indicator directory .*absent does not exist"):
+        load_indicators(tmp_path / "absent")
     monkeypatch.setattr(indicators, "_shipped_dir", lambda: tmp_path / "gone")
     monkeypatch.setenv("ROMULUS_INDICATOR_DIR", str(tmp_path / "operator-lists"))
+    with pytest.raises(IndicatorFileError, match=r"operator-lists \(ROMULUS_INDICATOR_DIR\) does not exist"):
+        load_indicators()
+    (tmp_path / "operator-lists").mkdir()
     assert load_indicators().indicators == []
+
+
+def test_lists_that_do_not_load_at_import_stop_the_rule_not_the_import(tmp_path):
+    """The package still imports (so `romulus doctor` can report the problem), but every hunt builds the rule, and
+    building it raises: a hunt never runs with no indicators because its lists were missing."""
+    code = textwrap.dedent(f"""
+        import romulus.doctor
+        from romulus.detect.indicators import IndicatorFileError, IndicatorMatch
+        from romulus.detect.registry import fresh_pack
+        from romulus.hunt.run import create_hunt
+        hunt = lambda: create_hunt(romulus.doctor.Settings(home={str(tmp_path)!r}), None, None, "analyst")
+        for build in (IndicatorMatch, fresh_pack, hunt):
+            try:
+                build()
+            except IndicatorFileError as error:
+                print("refused:", error)
+            else:
+                print("built")
+        print(romulus.doctor.check_shipped_content(romulus.doctor.Settings(home={str(tmp_path)!r})).status)
+        """)
+    env = {**os.environ, "ROMULUS_INDICATOR_DIR": str(tmp_path / "missing"),
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[:3] == [f"refused: the indicator directory {tmp_path / 'missing'} (ROMULUS_INDICATOR_DIR) does not "
+                         "exist"] * 3
+    assert lines[3] == "fail"
+    # no hunt was created: create_hunt refused before it opened the store
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_shipped_seed_list_loads():

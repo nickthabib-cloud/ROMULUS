@@ -53,6 +53,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from romulus.content.shipped import require_dir, shipped_dir
 from romulus.evidence.mention_match import (
     MAX_SCAN_CHARS,
     REGEX_WINDOW,
@@ -204,15 +205,9 @@ class PatternSet:
                 "refused": self.refused[:REFUSED_SHOWN], "refused_total": len(self.refused)}
 
 
-def _shipped_dir() -> Path:
-    # a built wheel carries the corpus inside the package (romulus/content/mentions); a source checkout or an
-    # editable install reads it from the repository's content/mentions
-    packaged = Path(__file__).resolve().parent / "mentions"
-    return packaged if packaged.is_dir() else Path(__file__).resolve().parents[3] / "content" / "mentions"
-
-
-# the shipped corpus; a deployment names another directory through its settings (ROMULUS_MENTION_DIR)
-SHIPPED_DIR = _shipped_dir()
+# the shipped corpus (romulus.content.shipped finds it in a wheel and in a checkout); a deployment names another
+# directory through its settings (ROMULUS_MENTION_DIR)
+SHIPPED_DIR = shipped_dir("mentions")
 
 
 def mention_dir(settings=None) -> Path:
@@ -635,11 +630,14 @@ def load_pattern_file(path: Path, *, taken: set[str] | frozenset[str] = frozense
 def load_mention_patterns(directory: Path | None = None, settings=None) -> PatternSet:
     """Every valid pattern of the directory's files, in file-name then file order. A pattern that fails validation,
     the probe or its own examples is refused on its own and the rest of its file still runs; a file that cannot be
-    read as a pattern list is refused whole. Each refusal is listed with its error. A missing directory or one without
-    files gives an empty set, which the sweep reports as not scanned."""
+    read as a pattern list is refused whole. Each refusal is listed with its error. A directory without files gives an
+    empty set, which the sweep reports as not scanned; a directory that does not exist is an error
+    (ContentMissingError), never an empty set."""
     root = directory or mention_dir(settings)
+    require_dir(root, "the shipped mention patterns" if root == SHIPPED_DIR else
+                "the mention patterns (ROMULUS_MENTION_DIR)" if directory is None else "the mention patterns")
     out = PatternSet(directory=str(root))
-    files = sorted(root.glob("*.yaml")) if root.is_dir() else []
+    files = sorted(root.glob("*.yaml"))
     taken: set[str] = set()
     whole = hashlib.sha256()
     for path in files:

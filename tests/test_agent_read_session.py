@@ -74,7 +74,7 @@ class ArkimeIndex:
         self.docs = {doc["_id"]: doc for doc in docs}
         self.calls = []
 
-    def search(self, target, body):
+    def search(self, target, body, **_options):
         self.calls.append((target, json.loads(json.dumps(body))))
         ids = body["query"]["ids"]["values"]
         hits = [self.docs[i] for i in ids if i in self.docs]

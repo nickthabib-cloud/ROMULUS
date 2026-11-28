@@ -9,9 +9,10 @@ import sys
 from collections import Counter
 from collections.abc import Iterable
 from functools import lru_cache
-from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+
+from romulus.content.shipped import IMPORT_ROOT, shipped_dir
 
 from .attack import ICS_ATTACK_BUNDLE, ICS_PINNED_JSON_SHA256, load_attack_bundle
 from .models import (
@@ -31,9 +32,7 @@ _STRENGTH_RANK = {
     CoverageStrength.FULL_SEARCH: 3,
 }
 
-_ROOT = Path(__file__).resolve().parents[3]
-_SRC_ROOT = _ROOT / "src"
-_PUBLIC_INDICATOR_DIR = _ROOT / "content" / "indicators"
+_PUBLIC_INDICATOR_DIR = shipped_dir("indicators")
 _NON_ENTERPRISE_ID_REASONS = {
     "T0815": "ATT&CK for ICS id (not in the Enterprise bundle)",
 }
@@ -182,7 +181,8 @@ def _public_pack() -> tuple[tuple[RuleMetadata, ...], str]:
     env = os.environ.copy()
     env.pop("ROMULUS_INDICATOR_DIR", None)
     existing_path = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = str(_SRC_ROOT) + (os.pathsep + existing_path if existing_path else "")
+    # the child imports the romulus this process runs: from a checkout's src/ or from the install's site-packages
+    env["PYTHONPATH"] = str(IMPORT_ROOT) + (os.pathsep + existing_path if existing_path else "")
     code = (
         "import json; "
         "from romulus.catalog.build import _pack_probe_document; "
@@ -190,7 +190,7 @@ def _public_pack() -> tuple[tuple[RuleMetadata, ...], str]:
     )
     completed = subprocess.run(
         [sys.executable, "-B", "-c", code],
-        cwd=_ROOT,
+        cwd=IMPORT_ROOT,
         env=env,
         check=False,
         capture_output=True,
