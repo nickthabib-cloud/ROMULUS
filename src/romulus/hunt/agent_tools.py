@@ -549,8 +549,9 @@ class HuntToolExecutor:
             # query ran; nothing was found or ruled out
             usable = ", ".join(windows) or "none"
             return PivotResult(status="partial", anchor_event_ids=candidate["event_ids"], reasons=[
-                (f"the {label} window around the anchor lies outside the hunt window; the link was not followed "
-                 f"and no record was found or ruled out (windows inside the hunt: {usable})"),
+                # the usable windows first, so a bounded reason never cuts them
+                (f"windows inside the hunt: {usable}; the {label} window around the anchor lies outside the hunt "
+                 "window, so the link was not followed and no record was found or ruled out"),
             ])
         executor = self.fetcher.executor
         begin = getattr(executor, "begin_call", None)

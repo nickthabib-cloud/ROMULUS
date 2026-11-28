@@ -25,7 +25,7 @@ from romulus.agent.tools import QuerySourceRequest
 from romulus.config import Settings, redact_text
 from romulus.detect.packet_preview import WITHHELD, Masker
 from romulus.detect.registry import bind_windows_site, fresh_direct_pack
-from romulus.evidence.credential_fields import credential_field
+from romulus.evidence import credential_fields
 from romulus.evidence.normalize import normalize_hits
 from romulus.evidence.raw_citation import build_raw_record, raw_record_view
 from romulus.evidence.raw_scrub import clean_source
@@ -68,9 +68,14 @@ MAX_ERROR_CHARS = 600
 MAX_REASONS = 20
 # the raw-record cap when no settings are given (Settings.agent_max_raw_records)
 DEFAULT_MAX_RAW_RECORDS = 1_000
-WITHHELD_MEANING = ("values of fields that can hold a credential are withheld, and credential-shaped text is masked, "
-                    "as ROMULUS stores records")
+WITHHELD_MEANING = ("values that can be a credential are withheld or masked, as ROMULUS stores records; a "
+                    "command's argument (FTP, IRC, Redis) is shown in an aggregation that pairs it with its command "
+                    "(multi_terms or composite) when that command sends no credential")
 _LINE_BREAK = re.compile(r"(\r\n|\r|\n)")
+# the aggregations whose bucket keys are values of their field, and those whose results are computed from its values
+_FIELD_KEYED = frozenset({"terms", "rare_terms", "significant_terms", "date_histogram", "histogram", "range",
+                          "date_range", "ip_range", "missing"})
+_VALUE_METRICS = frozenset({"min", "max", "avg", "sum", "stats", "extended_stats", "percentiles"})
 
 
 def _bounded(text: str, limit: int = MAX_ERROR_CHARS) -> str:
@@ -127,11 +132,13 @@ class SourceQueryRunner:
         return _bounded(self._mask_text(self._redact_text(text)))
 
     # ---- what the model may see of returned telemetry ------------------------------------------------------------
-    # A returned record is shown in the form ROMULUS stores it (evidence.raw_scrub.clean_source: each recognized
-    # producer's credentials masked). A value read without its whole record (an aggregation's bucket key or metric,
-    # a top hit cut to some fields, a record a scrubber did not recognize) cannot be scrubbed by its record's kind:
-    # a field a producer scrubber can mask as a credential is withheld whole, and every other text is masked as
-    # credential-shaped text (a URI's userinfo, a password=value pair, an authorization header, a kept Zeek line).
+    # A returned record a producer scrubber recognizes (a Zeek record, a Suricata EVE record, an Arkime session) is
+    # shown in the form ROMULUS stores it (evidence.raw_scrub.clean_source), which that scrubber made value by value.
+    # Any other record, and a top hit cut to some fields, has every field read by name (evidence.credential_fields)
+    # and every other string leaf masked as credential-shaped text (a URI's userinfo, a password=value pair, an
+    # authorization header or scheme, a password option). A value read without its record (an aggregation's bucket
+    # key or metric, a sort value) is shown by its field's class: withheld, scrubbed by its producer's value-level
+    # scrubber, shown beside a known non-credential command, or masked as text. Each value withheld or masked counts.
 
     def _mask_text(self, text: str) -> str:
         if text.lstrip().startswith("{"):
@@ -147,102 +154,199 @@ class SourceQueryRunner:
         pieces = _LINE_BREAK.split(text)
         return "".join(piece if index % 2 else masker.line(piece) for index, piece in enumerate(pieces))
 
+    def _show(self, kind: str | None, field: str | None, value, counter: list[int], *, plain: bool = False,
+              command=None):
+        """One value of `field` read without its record, shown by the field's class; `command` is the command
+        logged beside it, when the value is a command's argument and the command is known."""
+        if value is None or isinstance(value, bool) or value in ("", WITHHELD, STORED_SECRET):
+            return value
+        if kind == credential_fields.COMMAND:
+            known = credential_fields.command_of(field, plain=plain) if field else None
+            if known is None or not known.shows(command):
+                kind = credential_fields.SECRET
+        if kind == credential_fields.SECRET:
+            counter[0] += 1
+            return WITHHELD
+        if not isinstance(value, str):
+            return value
+        if kind in (credential_fields.SQL, credential_fields.LDAP_FILTER, credential_fields.REDIS_REPLY):
+            scrubbed = credential_fields.scrub_value(kind, value)
+            if scrubbed is None:
+                counter[0] += 1
+                return WITHHELD
+            value, changed = scrubbed, scrubbed != value
+        else:
+            changed = False
+        masked = self._mask_text(value)
+        if changed or masked != value:
+            counter[0] += 1
+        return masked
+
     def _scrub_fields(self, node, path: str, counter: list[int]):
-        """A record's fields (or part of them) with each credential field's value withheld and each text field that
-        can carry a credential masked; `counter[0]` counts the values withheld."""
+        """The fields of a record no producer scrubber recognized, each shown by its field's class (a command's
+        argument is withheld: the record's command is not read beside it)."""
         if isinstance(node, dict):
             return {key: self._scrub_fields(value, f"{path}.{key}" if path else str(key), counter)
                     for key, value in node.items()}
         if isinstance(node, list):
             return [self._scrub_fields(item, path, counter) for item in node]
-        kind = credential_field(path) if path else None
-        if kind == "whole" and node not in (None, "", WITHHELD, STORED_SECRET) and not isinstance(node, bool):
-            counter[0] += 1
-            return WITHHELD
-        if kind == "text" and isinstance(node, str):
-            return self._mask_text(node)
-        return node
+        return self._show(credential_fields.field_class(path) if path else None, path, node, counter)
 
     def _shown_source(self, source: dict, counter: list[int]) -> dict:
-        return self._scrub_fields(clean_source(source), "", counter)
+        cleaned = clean_source(source)
+        if credential_fields.producer_recognises(source):
+            return cleaned
+        return self._scrub_fields(cleaned, "", counter)
 
-    def _scrub_aggregations(self, requested, aggregations, counter: list[int]):
-        """The aggregation results with every value the model would read scrubbed: each aggregation is read beside
-        the request that made it, so a bucket key or metric of a credential field is withheld; other text is masked;
-        a top hit is shown as its record would be. An aggregation the request does not name is withheld whole."""
-        def fields(body) -> list[str]:
-            out, stack = [], [body]
-            while stack:
-                node = stack.pop()
-                if isinstance(node, dict):
-                    for key, value in node.items():
-                        if key == "field" and isinstance(value, str):
-                            out.append(value)
-                        elif isinstance(value, (dict, list)):
-                            stack.append(value)
-                elif isinstance(node, list):
-                    stack.extend(node)
-            return out
+    def _scrub_aggregations(self, requested, aggregations, counter: list[int], *, plain: bool = False):
+        """The aggregation results with every value the model would read shown by its field's class: each
+        aggregation is read beside the request that made it, so each bucket key, metric and sort value is known to
+        come from its field (a multi-term or composite key part from its own field, beside the command another part
+        names); a top hit is shown as its record would be. An aggregation the request does not name is withheld."""
+        def kind_of(field):
+            return credential_fields.field_class(field, plain=plain) if isinstance(field, str) else None
+
+        def show(field, value, command=None):
+            if isinstance(value, (dict, list)):
+                return withhold(value)
+            return self._show(kind_of(field), field, value, counter, plain=plain, command=command)
+
+        def withhold(node):
+            if isinstance(node, dict):
+                return {key: withhold(value) for key, value in node.items()}
+            if isinstance(node, list):
+                return [withhold(item) for item in node]
+            return self._show(credential_fields.SECRET, None, node, counter)
+
+        def text(node):
+            """Values no field names (filter names, counts): strings masked as text."""
+            if isinstance(node, dict):
+                return {key: text(value) for key, value in node.items()}
+            if isinstance(node, list):
+                return [text(item) for item in node]
+            return self._show(None, None, node, counter)
+
+        def parts_key(fields: dict, key):
+            """A key of several parts (a multi-term list or a composite map), each shown by its own field, beside
+            the command a part names when another part is a command's argument."""
+            pairs = list(enumerate(key)) if isinstance(key, list) else list(key.items())
+            values = dict(pairs)
+            out = {}
+            for name, value in pairs:
+                field = fields.get(name)
+                command = None
+                known = credential_fields.command_of(field, plain=plain) if isinstance(field, str) else None
+                if known is not None:
+                    command = next((values[other] for other, other_field in fields.items()
+                                    if other in values and other_field in known.paths), None)
+                out[name] = show(field, value, command)
+            return [out[index] for index, _value in pairs] if isinstance(key, list) else out
 
         def aggregation(spec, node):
             spec = spec if isinstance(spec, dict) else {}
             sub = spec.get("aggs") or spec.get("aggregations") or {}
-            own = {key: value for key, value in spec.items() if key not in ("aggs", "aggregations")}
-            whole = not own or any(credential_field(name) == "whole" for name in fields(own))
-            return walk(node, whole, sub if isinstance(sub, dict) else {}, "top_hits" in own, False)
+            sub = sub if isinstance(sub, dict) else {}
+            own = {key: value for key, value in spec.items() if key not in ("aggs", "aggregations", "meta")}
+            if len(own) != 1 or not isinstance(node, dict):
+                return withhold(node)
+            (kind, body), = own.items()
+            body = body if isinstance(body, dict) else {}
+            fields: dict = {}
+            if kind == "multi_terms":
+                fields = {index: item.get("field") for index, item in enumerate(body.get("terms") or [])
+                          if isinstance(item, dict)}
+            elif kind == "composite":
+                for source in body.get("sources") or []:
+                    for name, value in (source.items() if isinstance(source, dict) else ()):
+                        inner = next(iter(value.values()), {}) if isinstance(value, dict) and value else {}
+                        fields[name] = inner.get("field") if isinstance(inner, dict) else None
+            field = body.get("field")
+            out = {}
+            for key, value in node.items():
+                if key in sub and isinstance(value, dict):
+                    out[key] = aggregation(sub[key], value)
+                elif key == "buckets":
+                    out[key] = ({name: bucket(kind, field, fields, sub, item) for name, item in value.items()}
+                                if isinstance(value, dict) else
+                                [bucket(kind, field, fields, sub, item) for item in value]
+                                if isinstance(value, list) else withhold(value))
+                elif key == "after_key":
+                    out[key] = parts_key(fields, value) if isinstance(value, (dict, list)) else show(field, value)
+                elif kind == "top_hits" and key == "hits" and isinstance(value, dict):
+                    out[key] = top_hits(body, value)
+                elif kind in _VALUE_METRICS and key not in ("count", "doc_count"):
+                    # a metric of the field's values (its min, max, average, percentiles) is one of them, or
+                    # computed from them: shown as the field's values are
+                    out[key] = metric(field, value)
+                else:
+                    out[key] = text(value)
+            return out
 
-        def top_hits(block):
+        def metric(field, value):
+            if isinstance(value, dict):
+                return {key: value[key] if key == "count" else metric(field, value[key]) for key in value}
+            if isinstance(value, list):
+                return [metric(field, item) for item in value]
+            kind = kind_of(field)
+            if kind in (credential_fields.SECRET, credential_fields.COMMAND) and isinstance(value, (int, float)):
+                return self._show(credential_fields.SECRET, field, value, counter)
+            return show(field, value)
+
+        def bucket(kind, field, fields, sub, item):
+            if not isinstance(item, dict):
+                return withhold(item)
+            out = {}
+            for key, value in item.items():
+                if key in sub and isinstance(value, dict):
+                    out[key] = aggregation(sub[key], value)
+                elif key == "key" and kind in ("multi_terms", "composite") and isinstance(value, (list, dict)):
+                    out[key] = parts_key(fields, value)
+                elif key == "key_as_string" and kind == "multi_terms" and isinstance(item.get("key"), list):
+                    shown = parts_key(fields, item["key"])
+                    out[key] = "|".join(str(part) for part in shown)
+                elif key in ("key", "key_as_string") and kind in _FIELD_KEYED:
+                    out[key] = show(field, value)
+                elif key == "doc_count":
+                    out[key] = value
+                else:
+                    out[key] = text(value)
+            return out
+
+        def top_hits(body, block):
+            sort = body.get("sort")
+            sort_fields = []
+            for item in (sort if isinstance(sort, list) else [sort] if sort is not None else []):
+                name = item if isinstance(item, str) else next(iter(item), None) if isinstance(item, dict) else None
+                sort_fields.append(name)
             out = {}
             for key, value in block.items():
                 if key != "hits" or not isinstance(value, list):
-                    out[key] = walk(value, False, {}, False, False)
+                    out[key] = text(value)
                     continue
                 hits = []
                 for hit in value:
                     if not isinstance(hit, dict):
-                        hits.append(walk(hit, True, {}, False, False))
+                        hits.append(withhold(hit))
                         continue
                     shown = {}
                     for name, item in hit.items():
                         if name == "_source" and isinstance(item, dict):
                             shown[name] = self._shown_source(item, counter)
-                        elif name == "sort":
-                            # a sort value is a field's value read without its record
-                            shown[name] = walk(item, True, {}, False, True)
+                        elif name == "sort" and isinstance(item, list):
+                            # a sort value is its field's value read without its record
+                            shown[name] = [show(sort_fields[index], part) if index < len(sort_fields)
+                                           else withhold(part) for index, part in enumerate(item)]
                         elif name in ("_index", "_id", "_score"):
                             shown[name] = item
                         else:
-                            shown[name] = walk(item, False, {}, False, False)
+                            shown[name] = withhold(item)
                     hits.append(shown)
                 out[key] = hits
             return out
 
-        def walk(node, whole: bool, sub: dict, is_top: bool, in_key: bool):
-            if isinstance(node, dict):
-                out = {}
-                for key, value in node.items():
-                    if key in sub and isinstance(value, dict):
-                        out[key] = aggregation(sub[key], value)
-                    elif is_top and key == "hits" and isinstance(value, dict):
-                        out[key] = top_hits(value)
-                    else:
-                        out[key] = walk(value, whole, sub, is_top, in_key or key in ("key", "after_key"))
-                return out
-            if isinstance(node, list):
-                return [walk(item, whole, sub, is_top, in_key) for item in node]
-            if isinstance(node, str):
-                if whole:
-                    counter[0] += 1
-                    return WITHHELD
-                return self._mask_text(node)
-            if whole and in_key and node is not None and not isinstance(node, bool):
-                counter[0] += 1
-                return WITHHELD
-            return node
-
         requested = requested if isinstance(requested, dict) else {}
         if not isinstance(aggregations, dict):
-            return walk(aggregations, True, {}, False, True)
+            return withhold(aggregations)
         return {name: aggregation(requested.get(name), value) for name, value in aggregations.items()}
 
     def _spend(self, task_id: str) -> str | None:
@@ -449,7 +553,8 @@ class SourceQueryRunner:
             entities = {key: entities[key] for key in sorted(entities)[:MAX_SEARCH_ENTITIES]}
         status = "complete" if not reasons else "partial"
         found = bool(records) or bool(total)
-        telemetry, cut = self._telemetry(records, (response or {}).get("aggregations"), by_record, raw_kept, args)
+        telemetry, cut = self._telemetry(records, (response or {}).get("aggregations"), by_record, raw_kept, args,
+                                         plain=contract.zeek_sensor is not None)
         if cut:
             reasons.append(cut)
             status = "partial"
@@ -537,7 +642,7 @@ class SourceQueryRunner:
             for item in kept.values()]}
 
     def _telemetry(self, records: list[dict], aggregations, by_record: dict, raw_kept: dict,
-                   args) -> tuple[str, str | None]:
+                   args, *, plain: bool = False) -> tuple[str, str | None]:
         """The redacted, bounded JSON text of the rows (at most MAX_PREVIEW_ROWS, each cut to MAX_ROW_BYTES, showing
         the fields the model asked for) and the aggregations (bucket lists cut and counted), at most
         MAX_STORED_TELEMETRY_BYTES; and why anything was cut. A row a normalizer read is citable evidence (its alias
@@ -569,8 +674,8 @@ class SourceQueryRunner:
             cited = sum(1 for record in beyond if by_record.get(f"{record['_index']}/{record['_id']}"))
             notes.append(f"{len(beyond)} returned row(s) are not in the preview; {cited} of them were normalized and "
                          f"are in evidence, {len(beyond) - cited} were not and are not kept or citable")
-        bounded, buckets_cut = (bound_aggregations(self._redact(self._scrub_aggregations(args.aggs, aggregations,
-                                                                                          withheld)))
+        bounded, buckets_cut = (bound_aggregations(self._redact(self._scrub_aggregations(
+                                    args.aggs, aggregations, withheld, plain=plain)))
                                 if aggregations is not None else (None, 0))
         if buckets_cut:
             notes.append(f"{buckets_cut} aggregation bucket(s) not shown")
