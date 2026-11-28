@@ -10,6 +10,7 @@ from urllib.parse import quote, urlencode
 
 from sqlalchemy import func, select
 
+from romulus.report.bundle import DOCX_ERROR_SUFFIX, IOC_ERROR_SUFFIX, MD_ERROR_SUFFIX, REPORT_ERROR_SUFFIX
 from romulus.report.manifest import UNRESOLVED_STATES, held_history
 from romulus.store import schema as t
 from romulus.store.repo import FINAL_RANK_PASS
@@ -31,8 +32,8 @@ TABS = (("overview", "Overview", ""), ("findings", "Findings", "/findings"),
 LANES = ("urgent", "high", "lead", "context", "suppressed")
 PAGE_SIZE = 50
 TOP_FINDINGS = 10
-FINDING_COLUMNS = ("id", "lane", "severity", "confidence", "priority", "ts", "rule_id", "claim", "provenance",
-                   "agent_hypothesis_id", "entities")
+FINDING_COLUMNS = ("id", "lane", "severity", "confidence", "priority", "ts", "rule_id", "claim", "claim_type",
+                   "provenance", "agent_hypothesis_id", "entities")
 # Report-order segments that hold the Reported set: confirmed (ranked and late) and reported.
 REPORTED_SEGMENTS = (0, 1, 2)
 
@@ -179,10 +180,12 @@ def reports(repo, hunt_id: str, reports_dir=None) -> list[dict]:
     return rows
 
 
-# A revision's notes in place of a file: a failed executive DOCX, a failed indicator export (both written by the report
-# bundle) and a revision whose files could not be written at all.
-WRITE_ERROR_SUFFIX = "write-error.txt"
-NOTE_KINDS = ("docx", "iocs", "write")
+# A revision's notes in place of a file, all written by the report bundle: a failed technical Markdown report, executive
+# DOCX or indicator export, and a revision whose files could not be written at all (`report`). A revision may carry the
+# last as a `write` note instead; it is read and served the same way.
+LEGACY_WRITE_ERROR_SUFFIX = "write-error.txt"
+NOTE_SUFFIXES = (MD_ERROR_SUFFIX, DOCX_ERROR_SUFFIX, IOC_ERROR_SUFFIX, REPORT_ERROR_SUFFIX, LEGACY_WRITE_ERROR_SUFFIX)
+NOTE_KINDS = tuple(suffix.removesuffix("-error.txt") for suffix in NOTE_SUFFIXES)
 NOTE_READ_BYTES = 8192
 
 
@@ -207,10 +210,9 @@ def _note(path) -> str | None:
 
 def revision_files(reports_dir, hunt_id: str, rev_id: str) -> dict:
     """Which files of one revision are on disk, and the note's reason for each that is not: `md`, `json` and `docx`
-    (bools), `indicators` (both export files), `docx_error`, `iocs_error` and `write_error` (a reason or None) and
-    `written` (the JSON manifest and technical report are there and no write failure is recorded). A page links a
-    file only when it is here."""
-    from romulus.report.bundle import DOCX_ERROR_SUFFIX, IOC_ERROR_SUFFIX
+    (bools), `indicators` (both export files), `md_error`, `docx_error`, `iocs_error` and `report_error` (a reason or
+    None; `report_error_note` names the note's file) and `written` (the JSON manifest and technical report are there
+    and no write failure is recorded). A page links a file only when it is here."""
     from romulus.report.iocs import CSV_SUFFIX, STIX_SUFFIX
 
     root = reports_dir.resolve()
@@ -228,27 +230,33 @@ def revision_files(reports_dir, hunt_id: str, rev_id: str) -> dict:
         return _note(found) if found is not None else None
     files = {ext: present("." + ext) for ext in ("md", "json", "docx")}
     files["indicators"] = present(CSV_SUFFIX) and present(STIX_SUFFIX)
-    files.update(docx_error=note(DOCX_ERROR_SUFFIX), iocs_error=note(IOC_ERROR_SUFFIX),
-                 write_error=note(WRITE_ERROR_SUFFIX))
-    files["written"] = files["md"] and files["json"] and files["write_error"] is None
+    files.update(md_error=note(MD_ERROR_SUFFIX), docx_error=note(DOCX_ERROR_SUFFIX), iocs_error=note(IOC_ERROR_SUFFIX))
+    files["report_error"], files["report_error_note"] = None, None
+    for suffix in (REPORT_ERROR_SUFFIX, LEGACY_WRITE_ERROR_SUFFIX):
+        if (reason := note(suffix)) is not None:
+            files["report_error"], files["report_error_note"] = reason, f"{rev_id}.{suffix}"
+            break
+    files["written"] = files["md"] and files["json"] and files["report_error"] is None
     return files
 
 
 def record_write_failure(repo, hunt_id: str, directory, rev_id: str, error: BaseException, *, actor: str) -> None:
-    """A revision is committed but its files could not be written: a note beside it says why (so the pages mark it
-    failed and never link its files) and the audit log records it. The note itself may fail on a full disk; the audit
-    row is still written, and a revision with no files is never linked either way."""
+    """A revision is committed but its files could not be written: one note beside it says why (so the pages mark it
+    failed and never link its files) and the audit log records it. The report bundle writes that note when it fails;
+    this writes it only when the failure came before the bundle could (the reports directory itself). The note may
+    fail on a full disk; the audit row is still written, and a revision with no files is never linked either way."""
     import logging
     logging.getLogger(__name__).exception("Report files for %s were not written", rev_id)
     reason = f"{type(error).__name__}: {error}"[:2000].encode("utf-8", "backslashreplace").decode("utf-8")
-    written = False
-    try:
-        (directory / f"{rev_id}.{WRITE_ERROR_SUFFIX}").write_text(
-            f"The files of report revision {rev_id} were not written.\nReason: {reason}\nPublish a new revision to "
-            "write the report again.\n", encoding="utf-8")
-        written = True
-    except OSError:
-        pass
+    path = directory / f"{rev_id}.{REPORT_ERROR_SUFFIX}"
+    written = path.is_file()
+    if not written:
+        try:
+            path.write_text(f"The report files for report revision {rev_id} were not written.\nReason: {reason}\n"
+                            "Publish a new revision to write the report again.\n", encoding="utf-8")
+            written = True
+        except OSError:
+            pass
     repo.audit(actor, "report.write_failed", hunt_id=hunt_id,
                detail={"revision": rev_id, "error": reason, "note_written": written})
 
