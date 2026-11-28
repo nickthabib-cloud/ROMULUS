@@ -236,6 +236,7 @@ class _Singles:
         self.buffer: list[tuple] = []
         self.full = False
         self.refused: dict[str, int] = {}    # host -> rows the stage volume refused
+        self.refused_high: set[str] = set()  # hosts with a refused row whose own lane was high
 
     def add(self, row: tuple) -> None:
         if self.full:
@@ -283,6 +284,8 @@ class _Singles:
     def _refuse(self, rows: list[tuple]) -> None:
         for row in rows:
             self.refused[row[0]] = self.refused.get(row[0], 0) + 1
+            if row[3]:
+                self.refused_high.add(row[0])
         self.rule.refuse("singles", "the stage volume refused to hold scripts requested once for grouping at "
                                     "finalize; they were not reported, and their hosts' groups are lower bounds",
                          len(rows))
@@ -372,7 +375,8 @@ class AccessLogWebShell(Playbook):
                     "counting every script and client, when one client requested more than five of them or the "
                     "clients that each requested five or fewer requested more than five in all of one kind (kinds: "
                     "linked by a write to the script's own path or its own client's upload; linked only by another "
-                    "client's upload or a command parameter)",
+                    "client's upload or a command parameter). Requests that record no client are pooled by their "
+                    "kind, never counted as one client, and never linked to an upload as the same client's",
         "telemetry": "http_access only (Apache/nginx/IIS access logs: url.original, http.request.method, "
                      "http.response.status_code, source.ip, host). Present in the lab profile. Request bodies, "
                      "content types and response sizes are not typed: multipart uploads are recognised by their "
@@ -514,13 +518,13 @@ class AccessLogWebShell(Playbook):
     def _upload_before(self, host: str, path: str, client: str, first: float):
         """The upload-style request on `host`, to another path than the script's own (a write to the script itself is
         its own link), closest before `first` within the window, preferring the same client: (its compact citation, same
-        client) or None."""
+        client) or None. Two requests that record no client are never called the same client's."""
         if not self._uploads_ready:
             return None
         # read at finalize only, after its first statement wrote every buffered upload row: read the table directly
         row = self._uploads().db.execute(
-            "SELECT blob, src=? FROM uploads WHERE host=? AND path<>? AND ts>=? AND ts<=? "
-            "ORDER BY src=? DESC, ts DESC, id LIMIT 1",
+            "SELECT blob, src=? AND src<>'' FROM uploads WHERE host=? AND path<>? AND ts>=? AND ts<=? "
+            "ORDER BY src=? AND src<>'' DESC, ts DESC, id LIMIT 1",
             (client, host, path, first - self.UPLOAD_WINDOW.total_seconds(), first, client)).fetchone()
         return (row[0], bool(row[1])) if row else None
 
@@ -569,7 +573,10 @@ class AccessLogWebShell(Playbook):
         their own findings."""
         query = singles.query
         p = {"host": host, "n": self.ROLLUP}
-        light = "client IN (SELECT client FROM web_shell_singles WHERE host=:host GROUP BY client HAVING count(*)<=:n)"
+        # Requests that record no client are of unknown, possibly many, clients: never one client past ROLLUP, they
+        # are pooled with the light clients' by their evidence.
+        light = ("(client='' OR client IN (SELECT client FROM web_shell_singles WHERE host=:host GROUP BY client "
+                 "HAVING count(*)<=:n))")
         weak, strong = query(f"SELECT coalesce(sum(strength<2), 0), coalesce(sum(strength>=2), 0) FROM "
                              f"web_shell_singles WHERE host=:host AND {light}", p).fetchone()
         refused = singles.refused.get(host, 0)
@@ -584,12 +591,14 @@ class AccessLogWebShell(Playbook):
                 match = self._rebuild(host, path)
                 if match is not None:
                     yield match
-        heavy = "client IN (SELECT client FROM web_shell_singles WHERE host=:host GROUP BY client HAVING count(*)>:n)"
+        heavy = ("client IN (SELECT client FROM web_shell_singles WHERE host=:host AND client<>'' GROUP BY client "
+                 "HAVING count(*)>:n)")
         pools = [clause for clause, pooled in (("strength<2", weak_pooled), ("strength>=2", strong_pooled))
                  if pooled]
         rolled = f"host=:host AND ({' OR '.join([heavy, *pools])})"
-        count, clients, high, cmd = query(f"SELECT count(*), count(DISTINCT client), max(high), max(cmd) FROM "
-                                          f"web_shell_singles WHERE {rolled}", p).fetchone()
+        count, clients, unrecorded, high, cmd = query(
+            f"SELECT count(*), count(DISTINCT nullif(client, '')), coalesce(sum(client=''), 0), max(high), max(cmd) "
+            f"FROM web_shell_singles WHERE {rolled}", p).fetchone()
         if not count:
             return
         kinds = dict(query(f"SELECT strength, count(*) FROM web_shell_singles WHERE {rolled} GROUP BY strength",
@@ -600,11 +609,14 @@ class AccessLogWebShell(Playbook):
             match = self._rebuild(host, path)
             if match is not None:
                 cited.append(match)
-                addresses.add(address)         # each cited script's first answer, which its finding cites
+                if address:
+                    addresses.add(address)     # each cited script's first answer, which its finding cites
         named = [path for path, _ in members[:self.ROLLUP_NAMED]]
-        client = (query(f"SELECT client FROM web_shell_singles WHERE {rolled} LIMIT 1", p).fetchone()[0]
-                  if clients == 1 and not refused else None)
-        yield self._roll_up(host, client, count, clients, len(addresses), bool(high), bool(cmd), cited, named,
+        client = (query(f"SELECT client FROM web_shell_singles WHERE {rolled} AND client<>'' LIMIT 1",
+                        p).fetchone()[0] if clients == 1 and not unrecorded and not refused else None)
+        # a refused row's own lane counts too: the group stands for it
+        high = bool(high) or host in singles.refused_high
+        yield self._roll_up(host, client, count, clients, unrecorded, len(addresses), high, bool(cmd), cited, named,
                             refused, kinds)
 
     # What linked each script requested once, by the `strength` held for it, strongest first.
@@ -612,21 +624,27 @@ class AccessLogWebShell(Playbook):
               (1, "followed an upload-style request from another client"),
               (0, "rest on a command in a query parameter alone"))
 
-    def _roll_up(self, host, client, count, clients, addresses, high, cmd, cited, named, refused, kinds) -> Match:
+    def _roll_up(self, host, client, count, clients, unrecorded, addresses, high, cmd, cited, named, refused,
+                 kinds) -> Match:
         least = "at least " if refused else ""
         evidence = "; ".join(f"{kinds[k]} {text}" for k, text in self._KINDS if kinds.get(k))
         evidence = f" By evidence, of the {count} counted: {evidence}."
         evs = sorted({e.id: e for m in cited for e in m.events}.values(), key=lambda e: (e.ts, e.id))
         if client is not None:
-            claim = (f"On {host}, the client {client or 'unrecorded'} was answered by {least}{count} distinct scripts "
+            claim = (f"On {host}, the client {client} was answered by {least}{count} distinct scripts "
                      f"matched by this rule, each requested once; the requests of {len(cited)} of them are cited, "
                      f"those linked to an upload first.{evidence} The scripts are named in the notes.")
             key = [host, "client", client]
         else:
+            who, recorded = f"{least}{clients} different clients", ""
+            if unrecorded:
+                who = (f"{least}{clients} different recorded clients, {unrecorded} of them to requests that record no "
+                       "client")
+                recorded = " recorded"
             claim = (f"On {host}, {least}{count} distinct scripts matched by this rule were each requested once, their "
-                     f"first answers going to {least}{clients} different clients; the requests of {len(cited)} of "
-                     f"{least}{count} scripts are cited, those with the strongest evidence first, and {addresses} of "
-                     f"{least}{clients} clients are in cited records.{evidence} The scripts are named in the notes.")
+                     f"first answers going to {who}; the requests of {len(cited)} of {least}{count} scripts are "
+                     f"cited, those with the strongest evidence first, and {addresses} of {least}{clients}{recorded} "
+                     f"clients are in cited records.{evidence} The scripts are named in the notes.")
             key = [host, "clients"]
         notes = [f"scripts, one request each, their records cited only for the first {len(cited)}: "
                  + ", ".join(show(path) for path in named)
@@ -641,7 +659,7 @@ class AccessLogWebShell(Playbook):
                   "requested once of any client that requested more than five of them, and, of all other clients, "
                   "those linked only by another client's upload or a command parameter when they number more than "
                   "five, and those that followed a write to their own path or their own client's upload when they "
-                  "number more than five")]
+                  "number more than five; requests that record no client are of those other clients")]
         if refused:
             notes.append(f"{refused} further script(s) requested once on this host were not held for grouping (the "
                          "stage volume refused them), so they are not counted or named here")

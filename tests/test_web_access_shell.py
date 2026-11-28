@@ -505,7 +505,7 @@ def test_a_grouping_read_that_fails_keeps_the_used_shells_and_marks_the_rule_par
     original = web_access_shell._Singles.query
 
     def query(self, sql, params=()):
-        if "count(DISTINCT client)" in sql:
+        if "count(DISTINCT nullif(client" in sql:
             raise sqlite3.OperationalError("database or disk is full")
         return original(self, sql, params)
     monkeypatch.setattr(web_access_shell._Singles, "query", query)
@@ -636,3 +636,53 @@ def test_spilled_rows_stay_counted_when_their_index_cannot_be_built(monkeypatch)
     assert len(out) == 2 and "60 distinct scripts" in roll[0].claim and "20 different clients" in roll[0].claim
     assert "at least" not in roll[0].claim and sorted(named_in(roll[0])) == sorted(
         f"/uploads/p{a:04d}_{n}.php" for a in range(20) for n in range(3))
+
+
+def test_requests_that_record_no_client_are_pooled_never_one_client():
+    """A log that records no client address: its requests are of unknown, possibly many, clients. A spread scan is
+    still one roll-up, worded as unrecorded clients, and a script written then answered once keeps its own finding."""
+    scan = [req(10 + i * 0.1, f"/uploads/p{i:04d}.php?cmd=id", src=None) for i in range(60)]
+    put = [req(40, "/uploads/zz.jsp", method="PUT", status=201, src=None), req(41, "/uploads/zz.jsp", src=None)]
+    _rule, out = run(history() + live_upload() + scan + put)
+    clean(out)
+    roll = [m for m in out if m.group_key == '["web01", "clients"]']
+    own = [m for m in out if m.group_key == '["web01", "/uploads/zz.jsp"]']
+    assert len(out) == 2 and len(roll) == 1 and len(own) == 1
+    assert own[0].proposed_lane == "high" and "the write targeted the script itself" in own[0].claim
+    assert ("60 distinct scripts matched by this rule were each requested once, their first answers going to 0 "
+            "different recorded clients, 60 of them to requests that record no client") in roll[0].claim
+    assert "0 of 0 recorded clients are in cited records" in roll[0].claim
+    assert "the client " not in roll[0].claim and "/uploads/zz.jsp" not in named_in(roll[0])
+
+
+def test_an_upload_and_a_script_that_record_no_client_are_never_called_the_same_clients():
+    events = history() + [req(0, "/upload.php", method="POST", src=None), req(2, "/uploads/s.php?cmd=id", src=None),
+                          req(3, "/uploads/s.php?cmd=whoami", src=None)]
+    _rule, [m] = run(events)
+    clean([m])
+    assert m.proposed_lane == "high" and "another client (unrecorded) sent an upload-style request" in m.claim
+    assert "the same client" not in m.claim
+
+
+def test_a_refused_high_member_keeps_the_roll_up_high(monkeypatch):
+    """The stage volume refuses the rows past the hot set: a refused member whose own lane was high (a write to its
+    own path) keeps the group high though every held member is a lead."""
+    from romulus.detect import bounded
+    original = bounded.Spill.write
+
+    def write(self, sql, rows, **kwargs):
+        if sql.startswith("INSERT INTO web_shell_singles"):
+            raise bounded.StateExhausted("the stage volume is at its reserve")
+        return original(self, sql, rows, **kwargs)
+    monkeypatch.setattr(bounded.Spill, "write", write)
+    leads = [req(10 + i, f"/uploads/a{i}.php?cmd=id", src=f"198.51.100.{i + 1}") for i in range(6)]
+    put = [req(40, "/uploads/z.jsp", method="PUT", status=201, src="203.0.113.9"),
+           req(41, "/uploads/z.jsp", src="203.0.113.9")]
+    rule = _TinyHot()
+    out, held = run_on(rule, history() + leads + put)
+    clean(out)
+    [roll] = out
+    assert held == 0 and roll.group_key == '["web01", "clients"]' and roll.proposed_lane == "high"
+    assert "at least 4 distinct scripts" in roll.claim and {e.get("http.request.method") for e in roll.events} == {
+        "GET"}
+    assert any(note.startswith("3 further script(s) requested once on this host were not held") for note in roll.notes)
