@@ -7,22 +7,52 @@ from tempfile import NamedTemporaryFile
 
 from romulus.report import executive, iocs, markdown
 
+# the note written beside a revision whose technical Markdown report failed to render
+MD_ERROR_SUFFIX = "md-error.txt"
 # the note written beside a revision whose executive document failed to render
 DOCX_ERROR_SUFFIX = "docx-error.txt"
 # the note written beside a revision whose indicator export failed
 IOC_ERROR_SUFFIX = "iocs-error.txt"
+# the note written beside a revision none of whose files could be written (a host appendix that differs from its
+# manifest, a failed disk write): the error is raised as well
+REPORT_ERROR_SUFFIX = "report-error.txt"
 
 
 def write_reports(repo, manifest, directory, *, settings=None):
     """Write the JSON manifest, technical Markdown and executive DOCX of one revision, and its indicator export
     (STIX 2.1 bundle and CSV). Returns their paths by key (`json`, `md`, `docx`, `iocs_csv`, `iocs_stix`); when the
-    DOCX failed, `docx_error` names the note that says why in place of `docx`, and when the export failed,
-    `iocs_error` names its note. `settings` lets the export withhold values holding a configured secret: pass the
-    same settings the manifest was built with."""
+    Markdown failed, `md_error` names the note that says why in place of `md`, when the DOCX failed `docx_error`
+    does so in place of `docx`, and when the export failed `iocs_error` names its note. A failure that stops the
+    revision's files altogether is named in a `report-error.txt` note and raised, so a committed revision never
+    stands without its files silently. `settings` lets the export withhold values holding a configured secret: pass
+    the same settings the manifest was built with."""
     directory.mkdir(parents=True, exist_ok=True)
     stem = manifest["revision"]["id"]
     if Path(stem).name != stem or any(char in stem for char in ("/", "\\")) or stem in ("", ".", ".."):
         raise ValueError("Invalid report revision filename")
+    failed = directory/f"{stem}.{REPORT_ERROR_SUFFIX}"
+    replaced: list[str] = []
+    try:
+        paths = _write_reports(repo, manifest, directory, stem, settings, replaced)
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"[:2000]
+        # what is on disk now: the files moved into place before the failure are from this write, the rest are as
+        # an earlier write left them (or absent)
+        done = (f"These files were written before the failure: {', '.join(replaced)}. Any other file of this "
+                "revision is as an earlier write left it, or absent." if replaced else
+                "No file of this revision was written; any it had from an earlier write was left as it was.")
+        try:
+            failed.write_text(f"The report files for report revision {stem} were not all written.\nReason: {reason}\n"
+                              f"{done}\n", encoding="utf-8", errors="backslashreplace")
+        except OSError:
+            pass  # the original error is raised either way; the caller checks whether the note exists
+        raise
+    failed.unlink(missing_ok=True)
+    return paths
+
+
+def _write_reports(repo, manifest, directory, stem, settings, replaced: list[str]):
+    """The work of write_reports; each revision file moved into place is appended to `replaced` as it is."""
     paths = {ext: directory/f"{stem}.{ext}" for ext in ("json", "md", "docx")}
     for finding in manifest["findings"]:
         if not (ref := finding.get("fleet_hosts")):
@@ -74,29 +104,45 @@ def write_reports(repo, manifest, directory, *, settings=None):
         for ext in paths:
             with NamedTemporaryFile(dir=directory, prefix=".report-", suffix=".tmp", delete=False) as output:
                 staged[ext] = Path(output.name)
-        with staged["md"].open("w", encoding="utf-8") as output:
-            output.writelines(markdown.iter_render(manifest, host_rows=lambda ref: repo.report_hosts(
-                manifest["hunt"]["id"], ref["sha256"]), visibility_rows=lambda ref: repo.zeek_visibility_rows(
-                    manifest["hunt"]["id"], ref["sha256"])))
+        # The JSON manifest is the revision's authoritative record and is written first; each renderer after it is a
+        # view of the same manifest, so a renderer's failure costs the revision only that file. The failure is named
+        # in a note beside the others, and an earlier file of the same name is left as it was.
         staged["json"].write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
-        # The executive document is a summary of the same manifest: its failure never costs the revision its JSON
-        # and technical report. It is named in a note beside them, and an earlier document is left as it was.
+        targets = {"json": paths["json"]}
+        md_error = None
+        try:
+            with staged["md"].open("w", encoding="utf-8") as output:
+                output.writelines(markdown.iter_render(manifest, host_rows=lambda ref: repo.report_hosts(
+                    manifest["hunt"]["id"], ref["sha256"]), visibility_rows=lambda ref: repo.zeek_visibility_rows(
+                        manifest["hunt"]["id"], ref["sha256"])))
+        except Exception as exc:  # noqa: BLE001 - any renderer failure is reported, never allowed to block the rest
+            md_error = f"{type(exc).__name__}: {exc}"[:2000]
+        md_note = directory/f"{stem}.{MD_ERROR_SUFFIX}"
+        if md_error is not None:
+            staged["md_note"] = staged.pop("md")
+            _note(staged["md_note"], f"The technical Markdown report for report revision {stem} was not written.",
+                  md_error)
+            targets["md_note"] = paths["md_error"] = md_note
+            del paths["md"]
+        else:
+            targets["md"] = paths["md"]
         docx_error = None
         try:
-            executive.write(manifest, staged["docx"], paths["md"].name)
+            # the document names the technical report it points to; when that failed, the JSON manifest stands in
+            technical = (f"{stem}.md" if md_error is None else
+                         f"{stem}.json (the JSON manifest: the technical report of this revision was not written, "
+                         f"{md_note.name} says why)")
+            executive.write(manifest, staged["docx"], technical)
         except Exception as exc:  # noqa: BLE001 - any renderer failure is reported, never allowed to block the rest
             docx_error = f"{type(exc).__name__}: {exc}"[:2000]
         note = directory/f"{stem}.{DOCX_ERROR_SUFFIX}"
         if docx_error is not None:
             staged["note"] = staged.pop("docx")
-            staged["note"].write_text(f"The executive DOCX for report revision {stem} was not written.\n"
-                                      f"Reason: {docx_error}\nThe JSON manifest and the technical report of this "
-                                      "revision were written.\n", encoding="utf-8",
-                                      errors="backslashreplace")  # an unpaired surrogate never costs the rest
-            paths = {**{ext: paths[ext] for ext in ("json", "md")}, "docx_error": note}
-            targets = {"json": paths["json"], "md": paths["md"], "note": note}
+            _note(staged["note"], f"The executive DOCX for report revision {stem} was not written.", docx_error)
+            targets["note"] = paths["docx_error"] = note
+            del paths["docx"]
         else:
-            targets = dict(paths)
+            targets["docx"] = paths["docx"]
         # The indicator export is written the same way: its failure is named in a note beside the revision and costs
         # nothing else. A manifest from before the export existed has no `indicators` section and gets no export.
         ioc_note = directory/f"{stem}.{IOC_ERROR_SUFFIX}"
@@ -112,22 +158,27 @@ def write_reports(repo, manifest, directory, *, settings=None):
         if ioc_error is not None:
             with NamedTemporaryFile(dir=directory, prefix=".report-", suffix=".tmp", delete=False) as output:
                 staged["ioc_note"] = Path(output.name)
-            staged["ioc_note"].write_text(
-                f"The indicator export (STIX 2.1 and CSV) for report revision {stem} was not written.\n"
-                f"Reason: {ioc_error}\nThe other files of this revision were written.\n", encoding="utf-8",
-                errors="backslashreplace")
+            _note(staged["ioc_note"],
+                  f"The indicator export (STIX 2.1 and CSV) for report revision {stem} was not written.", ioc_error)
             targets["ioc_note"] = paths["iocs_error"] = ioc_note
         # All renderers have completed before any existing revision file is replaced.
         for key, temporary in staged.items():
             os.replace(temporary, targets[key])
-        if docx_error is None:
-            note.unlink(missing_ok=True)
-        if ioc_error is None:
-            ioc_note.unlink(missing_ok=True)
+            replaced.append(targets[key].name)
+        for error, stale in ((md_error, md_note), (docx_error, note), (ioc_error, ioc_note)):
+            if error is None:
+                stale.unlink(missing_ok=True)
     finally:
         for temporary in staged.values():
             temporary.unlink(missing_ok=True)
     return paths
+
+
+def _note(path: Path, headline: str, reason: str) -> None:
+    """A failure note: what was not written and why. An unpaired surrogate in the reason is written escaped, so the
+    note itself never fails."""
+    path.write_text(f"{headline}\nReason: {reason}\nThe other files of this revision were written; any other file "
+                    "that failed is named in its own note.\n", encoding="utf-8", errors="backslashreplace")
 
 
 def _stage_indicators(repo, manifest, view, directory, settings) -> dict:

@@ -14,7 +14,6 @@ from typing import NamedTuple
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from romulus.detect.netdef import coverage_shown
-from romulus.evidence.mentions import MENTION_LABEL_SHORT
 from romulus.evidence.raw_citation import RAW_LABEL_PLURAL
 from romulus.report import attack_path, ooxml
 from romulus.report.markdown import (
@@ -25,8 +24,10 @@ from romulus.report.markdown import (
     NARRATIVE_TITLE,
     PRIORITY_TITLES,
     cite_text,
+    claim_text,
     indicator_files,
     is_ranked,
+    labelled_claim,
     narrative_context_reason,
     narrative_heading,
     narrative_muted,
@@ -40,6 +41,7 @@ from romulus.report.markdown import (
     recommendation_findings,
     recommendation_reasons,
     recommendations_intro,
+    repaired_text_note,
 )
 from romulus.report.mentions import coverage_lines, snippet
 from romulus.report.ooxml import LANE_COLORS, MUTED_COLOR, cell, paragraph, run
@@ -234,6 +236,8 @@ def _bottom_line(body: _Body, m: dict, technical_name: str, sections, plan: dict
     if not m["integrity"]["finalizable"]:
         body.p("Degraded report: incomplete evidence or host lists are identified in the technical report.",
                style="Callout")
+    if repaired := repaired_text_note(m):
+        body.p(repaired, style="Callout")
     first = next((findings for _title, _intro, findings in sections if findings), [])
     urgent = sum(finding["lane"] == "urgent" for finding in m["findings"])
     if urgent:
@@ -268,16 +272,6 @@ def _scope(body: _Body, m: dict) -> None:
     body.p(f"Not examined, or examined only in part: {len(coverage.get('gaps') or [])} coverage gap(s) and "
            f"{len(coverage.get('not_assessed') or [])} row(s) of data not assessed. They are listed under Coverage "
            "limitations; what was not searched is unknown, not absent.")
-
-
-# a claim that rests on text a record contains says so wherever it is shown
-MENTION_CLAIM_PREFIX = MENTION_LABEL_SHORT[:1].upper() + MENTION_LABEL_SHORT[1:] + ": "
-
-
-def claim_text(finding: dict) -> str:
-    """A finding's claim, labelled as a mention when that is what it rests on (never read as an action)."""
-    claim = str(finding["claim"])
-    return MENTION_CLAIM_PREFIX + claim if finding.get("claim_type") == "mention" else claim
 
 
 def open_ends_text(incident: dict) -> str:
@@ -851,8 +845,7 @@ def _finding_index(body: _Body, m: dict, sections, numbers: dict, technical_name
                ([str(numbers[finding["id"]]), finding["id"], title, _lane_badge(finding["lane"]),
                  f"{finding.get('severity')} / {finding.get('confidence')}", _time(finding.get("observed_at")),
                  finding.get("rule_title") or finding["rule_id"], _where(finding, ranked),
-                 ("Agent finding (AI-proposed, unconfirmed): " if finding.get("provenance") == "agent" else "")
-                 + claim_text(finding)]
+                 labelled_claim(finding)]
                 for title, _intro, findings in sections for finding in findings))
 
 
