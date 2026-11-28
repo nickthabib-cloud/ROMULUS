@@ -26,3 +26,11 @@ def _default_site_networks():
     netdef.install(netdef.SiteNetworks.default())
     yield
     netdef.install(netdef.SiteNetworks.default())
+
+
+@pytest.fixture(autouse=True)
+def _no_source_retry_waits(monkeypatch):
+    """A source client retries a refused read after a wait; tests do not wait. A test that checks the waits gives the
+    client its own `sleep`."""
+    from romulus.sources import es
+    monkeypatch.setattr(es, "retry_pause", lambda _seconds: None)
