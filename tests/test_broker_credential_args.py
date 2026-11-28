@@ -289,6 +289,17 @@ def test_reads_through_file_and_xargs_are_high_from_a_terminal(command, path):
 
 
 @pytest.mark.parametrize("command", [
+    "/usr/bin/xargs -i cat /etc/shadow",
+    "/usr/bin/xargs -l cat /etc/shadow",
+    "/usr/bin/xargs -e cat /etc/shadow",
+    "/usr/bin/xargs -iX cat /etc/shadow",
+])
+def test_xargs_options_whose_value_must_be_attached_never_swallow_the_command(command):
+    rule, [m] = judge(sudo(command))
+    assert m.proposed_lane == "high" and "/etc/shadow" in m.claim
+
+
+@pytest.mark.parametrize("command", [
     "/usr/bin/file /etc/shadow",                                        # file's own type check prints no lines
     "/usr/bin/xargs -a /tmp/hosts.txt ping -c1",
     "/usr/bin/grep -rE find.+-exec.+shadow /var/log",                   # an analyst's search for the technique

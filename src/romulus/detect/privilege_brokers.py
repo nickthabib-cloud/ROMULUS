@@ -772,6 +772,7 @@ _WRAPPER_VALUES = {
 
 
 _XARGS_VALUED = "adEILnPseil"        # xargs's short options that take a value (attached or the next word)
+_XARGS_ATTACHED_ONLY = "eil"         # GNU xargs -e, -i and -l take an optional value only when it is attached
 
 
 def _xargs_option(rest: list[str]) -> tuple[list[str], str]:
@@ -784,6 +785,8 @@ def _xargs_option(rest: list[str]) -> tuple[list[str], str]:
             return (rest[1:], value) if sep else (rest[2:], rest[1] if len(rest) > 1 else "")
         return rest[1:], ""
     for k, flag in enumerate(word[1:], start=1):
+        if flag in _XARGS_ATTACHED_ONLY:
+            return rest[1:], ""
         if flag in _XARGS_VALUED:
             attached = word[k + 1:]
             value = attached or (rest[1] if len(rest) > 1 else "")
