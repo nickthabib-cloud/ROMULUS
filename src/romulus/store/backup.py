@@ -45,9 +45,12 @@ STEP_PAGES = 16_384
 PROGRESS_SECONDS = 5.0
 # The integrity check says how long it has been running this often.
 CHECK_SECONDS = 30.0
-# The page cache the integrity check may use: as large as the database, within these bounds.
+# The page cache the integrity check may use: as large as the database, within these bounds. The upper bound is
+# deliberately modest. The check's time is the time to read the file from the disk; once the system has the file in
+# memory a larger SQLite cache gains little, and a very large one costs more than it saves (on a 6 GB store, with
+# the file in memory: 29 s with SQLite's default cache, 25 s with 256 MiB, 246 s with 1 GiB).
 CHECK_CACHE_FLOOR = 2 * 1024 * 1024
-CHECK_CACHE_BYTES = 2**30
+CHECK_CACHE_BYTES = 256 * 1024 * 1024
 # How long the source connection waits for another process's lock, per statement.
 BUSY_TIMEOUT_MS = 30_000
 # The most problem lines of a kind a refusal or a note names; the count is always given in full.
@@ -212,9 +215,8 @@ def integrity_verdict(path: Path, say: Say = _quiet) -> str:
 
     clock = threading.Thread(target=tick, name="backup-check-clock", daemon=True)
     with _closing(_immutable(path)) as connection:
-        # The check walks every index against its table, far apart in the file: with SQLite's default cache of a
-        # few megabytes it reads the same pages again and again. A cache as large as the file, up to
-        # CHECK_CACHE_BYTES, lets it read each page once.
+        # The check walks every index against its table, far apart in the file; a cache above SQLite's default of
+        # a few megabytes, up to CHECK_CACHE_BYTES, saves it some reading of the same pages again.
         cache = max(CHECK_CACHE_FLOOR, min(_size(path), CHECK_CACHE_BYTES))
         connection.execute(f"PRAGMA cache_size=-{cache // 1024}")
         clock.start()
