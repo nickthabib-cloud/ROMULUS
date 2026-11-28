@@ -64,8 +64,16 @@ def _ceil_hour(value: datetime) -> datetime:
     return floor if floor == value else floor + _HOUR
 
 
+# Partition tags whose key still names the cell's interval after the tag: the sweep's reads of Arkime sessions that
+# began before the window (their own partitions, before it) and its statement of those it could not read (over the
+# window hours those sessions ran into).
+ARKIME_LOOKBACK_TAG = "arkime-lookback:"
+
+
 def _cell_span(partition: str) -> tuple[datetime, datetime] | None:
-    """A sweep cell's retrieval interval from its partition key (`start/end`), or None when it names none."""
+    """A sweep cell's retrieval interval from its partition key (`start/end`, or ARKIME_LOOKBACK_TAG followed by
+    one), or None when it names none."""
+    partition = partition.removeprefix(ARKIME_LOOKBACK_TAG)
     try:
         first, last = partition.split("/", 1)
         start, end = datetime.fromisoformat(first), datetime.fromisoformat(last)

@@ -144,7 +144,8 @@ class SourceQueryRunner:
         correct; anything else that fails (authorization, a missing index, a timeout, an overloaded or failed source)
         is a source failure, unresolved."""
         try:
-            return self.pivot.client.search(target, body), None, None
+            # the model is answered at once (it can ask again, within its budget): no waiting retries here
+            return self.pivot.client.search(target, body, retry=False), None, None
         except WriteAttemptBlocked as exc:
             return None, _bounded(self._redact_text(f"refused before sending: {exc}")), None
         except SourceError as exc:

@@ -43,7 +43,7 @@ class QueryES:
         self.error = error
         self.calls: list[tuple[str, dict]] = []
 
-    def search(self, target, body):
+    def search(self, target, body, **_options):
         self.calls.append((target, json.loads(json.dumps(body))))
         if self.error is not None:
             raise self.error
