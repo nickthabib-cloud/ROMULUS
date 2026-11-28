@@ -392,10 +392,10 @@ class AccessLogWebShell(Playbook):
                     "own finding; scripts each requested once are one roll-up per host at their strongest lane, "
                     "counting every script and client, when one client requested more than five of them or the "
                     "clients that each requested five or fewer requested more than five in all of one kind (kinds: "
-                    "linked by a write to the script's own path or its own client's upload; linked only by another "
-                    "client's upload or a command parameter). Requests that record no client are pooled by their "
-                    "kind, never counted as one client, and an upload linked across them is called neither the same "
-                    "client's nor another's",
+                    "linked by a write to the script's own path or its own client's upload; linked only by an upload "
+                    "not shown to be its own client's, or by a command parameter). Requests that record no client "
+                    "are pooled by their kind, never counted as one client, and an upload linked across them is "
+                    "called neither the same client's nor another's",
         "telemetry": "http_access only (Apache/nginx/IIS access logs: url.original, http.request.method, "
                      "http.response.status_code, source.ip, host). Present in the lab profile. Request bodies, "
                      "content types and response sizes are not typed: multipart uploads are recognised by their "
@@ -605,9 +605,9 @@ class AccessLogWebShell(Playbook):
         is past POOL, are one roll-up; the rest (no more than POOL in each pool) keep their own findings.
 
         The other clients' scripts form two pools. A script whose own client wrote to its path, or uploaded before
-        it, is pooled apart from those linked only by another client's upload or by a command parameter: a scan
-        spread over many addresses fills the second pool, and it never decides whether the first pool's scripts keep
-        their own findings."""
+        it, is pooled apart from those linked only by an upload not shown to be their own client's or by a command
+        parameter: a scan spread over many addresses fills the second pool, and it never decides whether the first
+        pool's scripts keep their own findings."""
         query = singles.query
         p = {"host": host, "n": self.ROLLUP}
         # Requests that record no client are of unknown, possibly many, clients: never one client past ROLLUP, they
@@ -733,9 +733,10 @@ class AccessLogWebShell(Playbook):
                  ("a script requested more than once (answered twice, answered beside a 500, or sent more than one "
                   "command) keeps a finding of its own and is never in this group; the group holds the scripts each "
                   "requested once of any client that requested more than five of them, and, of all other clients, "
-                  "those linked only by another client's upload or a command parameter when they number more than "
-                  "five, and those that followed a write to their own path or their own client's upload when they "
-                  "number more than five; requests that record no client are of those other clients")]
+                  "those linked only by an upload not shown to be their own client's or by a command parameter when "
+                  "they number more than five, and those that followed a write to their own path or their own "
+                  "client's upload when they number more than five; requests that record no client are of those "
+                  "other clients")]
         if refused:
             notes.append(f"{refused} further script(s) requested once on this host were not held for grouping (the "
                          "stage volume refused them), so they are not counted or named here"

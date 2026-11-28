@@ -749,6 +749,30 @@ def test_a_host_whose_scripts_were_all_refused_still_reports_them(monkeypatch):
                for m in web03)
 
 
+@pytest.mark.parametrize("query, lane", [("", "lead"), ("?cmd=id", "high")])
+def test_short_history_keeps_an_upload_link_for_a_script_answered_once_with_no_client(query, lane):
+    """A script answered once, in a log that records no client, after an upload within the hour: with less than a
+    day of the host's log read, the link is kept (it may be the same client's) and the lane is as with full history."""
+    events = [req(0, "/upload.php", method="POST", src=None), req(1, f"/uploads/s.php{query}", src=None)]
+    rule, out = run(events)
+    clean(out)
+    assert [(m.group_key, m.proposed_lane) for m in out] == [('["web01", "/uploads/s.php"]', lane)]
+    assert "the upload records no client, so which client sent it is unknown" in out[0].claim
+    assert not any("were not linked" in r for r in rule.limit_reasons())
+
+
+def test_a_roll_up_never_calls_an_upload_of_unknown_relation_another_clients():
+    """The roll-up's note names the pool of scripts linked by an upload not shown to be their own client's (another
+    recorded client's, or one where a request records no client), never "another client's" alone."""
+    scan = [req(10 + i, f"/uploads/p{i:02d}.php?cmd=id", src=None) for i in range(8)]
+    _rule, out = run(history() + live_upload() + scan)
+    clean(out)
+    [roll] = out
+    assert roll.group_key == '["web01", "clients"]'
+    assert not any("another client's upload" in note for note in roll.notes)
+    assert any("linked only by an upload not shown to be their own client's" in note for note in roll.notes)
+
+
 @pytest.mark.parametrize("commands, lane", [(False, "lead"), (True, "high")])
 def test_short_history_keeps_an_upload_link_where_a_request_records_no_client(commands, lane):
     """With less than a day of the host's log read, an upload is linked only when it may be the same client's: a
