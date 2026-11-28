@@ -20,6 +20,7 @@ from datetime import UTC
 from pathlib import Path
 from typing import ClassVar
 
+from romulus.content.shipped import shipped_dir
 from romulus.detect.base import Match, Playbook, pf
 from romulus.detect.bounded import StateExhausted, register_store
 from romulus.detect.netdef import DIRECTION_ASSUMED_REASON, assume_direction, current
@@ -27,7 +28,7 @@ from romulus.evidence.typed import TypedEvent
 from romulus.hunt.citations import COMPACT_CITATION_NOTE, compact_event, expand_event
 
 NAME_FIELDS = ("dns.question.name", "dns.question.names", "tls.client.server_name", "http.hostname")
-CATALOG_PATH = Path(__file__).resolve().parents[3] / "content/network/services.json"
+CATALOG_PATH = shipped_dir("network") / "services.json"
 MAX_CATALOG_BYTES = 4 * 1024 * 1024
 MAX_SUFFIXES = 50_000
 MAX_CITATION_BYTES = 64 * 1024

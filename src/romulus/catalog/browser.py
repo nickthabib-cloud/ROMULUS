@@ -15,12 +15,13 @@ from romulus.catalog.applicability import applicability
 from romulus.catalog.build import _rule_metadata, build_catalog, strength_for_rule
 from romulus.catalog.models import COVERAGE_STRENGTH_LEGEND
 from romulus.content.indicator_export import _csv_cell
+from romulus.content.shipped import shipped_dir
 from romulus.content.sigma_store import MAX_ACTIVE_BYTES, MAX_ACTIVE_RULES
 from romulus.detect.registry import ALL_PLAYBOOKS
 from romulus.store import schema as t
 from romulus.store.db import read_snapshot
 
-TAGS = Path(__file__).resolve().parents[3] / 'content/catalog/rule_tags.yaml'
+TAGS = shipped_dir('catalog') / 'rule_tags.yaml'
 PAGE_SIZE = 50
 PROFILE_MAX_AGE = timedelta(days=30)
 PROFILE_LIMIT = 1000

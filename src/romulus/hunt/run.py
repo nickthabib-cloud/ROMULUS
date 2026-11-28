@@ -99,6 +99,9 @@ def create_hunt(s: Settings, start: datetime, end: datetime, created_by: str, st
                 ai_agent: bool | None = None, agent_budget: dict | None = None) -> str:
     """Create a hunt. `agent_budget` is the agent budget chosen for it (romulus.agent.hunt_budget.choose, checked
     against the requester's role); without one the hunt gets the standard budget. It is pinned in the manifest."""
+    from romulus.detect.indicators import default_indicators
+    # the indicator lists every hunt matches: when they did not load, no hunt is created (its sweep could not run)
+    default_indicators()
     repo = open_repo(s)
     if agent_budget is None:
         agent_budget = hunt_budget.choose(s, hunt_budget.DEFAULT_PROFILE, role="analyst", chosen_by=created_by)
