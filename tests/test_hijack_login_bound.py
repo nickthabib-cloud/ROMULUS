@@ -238,10 +238,18 @@ def _withheld(event_id: str) -> bool:
     return int(hashlib.sha256(event_id.encode()).hexdigest(), 16) % 5 == 0
 
 
-def outcome(seed: int, *, withhold: bool = False, spill_dir=None, hot: int | None = None) -> dict:
+def outcome(seed: int, *, withhold: bool = False, spill_dir=None, hot: int | None = None,
+            login_full: bool = False) -> dict:
     """Everything the rule gives for one scenario: per batch the matches it published and the records it staged,
-    then the findings in order and its coverage counts."""
+    then the findings in order and its coverage counts. `login_full`: the login-session store takes no new key."""
     rule = NonRootWriteRootExecutedFile()
+    if login_full:
+        from romulus.detect.bounded import StateBudget
+
+        rule.spill_dir = spill_dir
+        rule.budget = StateBudget(spill_dir, disk_total=2**40, reserve=0)
+        rule.budget.force_full("login runs forced full (test)",
+                               lambda account: account.name.endswith(":hijack_login_runs"))
     if hot is not None:
         rule.files.hot_size = rule.sessions.hot_size = rule.session_pids.hot_size = hot
         for name in ("login_runs",):
@@ -296,6 +304,14 @@ def test_randomized_sequences_give_the_same_findings_with_nearly_every_state_on_
     for seed in SEEDS[::4]:
         spilled = outcome(seed, spill_dir=tmp_path / str(seed), hot=2)
         assert spilled == _held_outcome(seed, False), seed
+
+
+def test_randomized_sequences_give_the_reference_findings_when_the_login_store_takes_no_key(tmp_path):
+    """With the login-session store refusing every new key, every login series is held with its file's state (as the
+    reference implementation held them all): the outcome of every seed is the reference."""
+    digest = hashlib.sha256("".join(outcome_digest(outcome(seed, spill_dir=tmp_path / str(seed), login_full=True))
+                                    for seed in SEEDS).encode())
+    assert digest.hexdigest() == REFERENCE_DIGEST
 
 
 def test_the_randomized_sequences_reach_every_lane_and_reporting_path():
@@ -404,9 +420,12 @@ def test_a_spilled_login_series_reads_back_to_the_finding_it_gave_in_memory(tmp_
     assert [_shape(m) for m in held["findings"]] == [_shape(m) for m in spilled["findings"]]
 
 
-def test_a_new_login_session_refused_by_the_disk_budget_is_not_evaluated_and_said(tmp_path):
-    """Only the disk budget refuses a run: one in a login session not yet held for its file is refused and counted;
-    a run in a session already held, and a run outside any login session, still evaluate."""
+def _store_full_probe(tmp_path, refuse, spilled: bool = False) -> dict:
+    """A web account edits a job and root runs it in login session 21; then `refuse(rule)` stops the login-session
+    store from taking new keys; the web account changes the file (a kernel record), root runs it again in session
+    21, in a new login session 22 (another account's login) and from the service manager. `refuse` None: no
+    refusal (the reference). `spilled`: the stores hold two keys in memory, and root runs the job in ten more login
+    sessions before the refusal, so session 21's series is on disk when the refusal comes."""
     from romulus.detect.bounded import StateBudget
 
     ev = _Events(77)
@@ -418,24 +437,132 @@ def test_a_new_login_session_refused_by_the_disk_budget_is_not_evaluated_and_sai
                    cwd="/var/www/html"),
              _exec(ev, T0 + timedelta(minutes=1), "app01", "bt-1", [job], job, "0", auid="1000", ses=21, pid=5000,
                    ppid=4999, cwd="/root")]
-    rule.consume(first)
+    if spilled:
+        rule.files.hot_size = rule.login_runs.hot_size = 2
+    published = [_shape(m) for m in rule.consume(first)]
     staged = {e.id: e for e in rule.drain_staged()}
-    rule.budget.force_full("login runs forced full (test)",
-                           lambda account: account.name.endswith(":hijack_login_runs"))
-    evaluated = rule.evaluated
-    later = [_exec(ev, T0 + timedelta(minutes=2), "app01", "bt-1", [job], job, "0", auid="1000", ses=21, pid=5001,
+    if spilled:
+        for s in range(10):
+            published += [_shape(m) for m in rule.consume([
+                _exec(ev, T0 + timedelta(minutes=1, seconds=s + 1), "app01", "bt-1", [job], job, "0", auid="1000",
+                      ses=30 + s, pid=5100 + s, ppid=4999, cwd="/root")])]
+        staged.update({e.id: e for e in rule.drain_staged()})
+        assert ("app01", job, ("bt-1", 21), "1000") not in rule.login_runs.hot and rule.login_runs.on_disk >= 9
+    if refuse is not None:
+        refuse(rule)
+        assert not rule.budget.calm
+    later = [ev("file_change", T0 + timedelta(minutes=2), "app01", boot="bt-1", file__path=job,
+                file__change="content", process__uid="33", process__user="www-data", process__session_id=4,
+                process__pid=4001),
+             _exec(ev, T0 + timedelta(minutes=3), "app01", "bt-1", [job], job, "0", auid="1000", ses=21, pid=5001,
                    ppid=4999, cwd="/root"),
-             _exec(ev, T0 + timedelta(minutes=3), "app01", "bt-1", [job], job, "0", auid="1000", ses=22, pid=5002,
-                   ppid=4999, cwd="/root"),
-             _exec(ev, T0 + timedelta(minutes=4), "app01", "bt-1", [job], job, "0", pid=5003, ppid=1, cwd="/")]
-    assert rule.consume(later) == []
-    staged.update({e.id: e for e in rule.drain_staged()})
-    assert rule.capped == 1 and rule.evaluated == evaluated + 2
-    assert any("login-session root runs" in reason for reason in rule.limit_reasons())
+             _exec(ev, T0 + timedelta(minutes=4), "app01", "bt-1", [job], job, "0", auid="1001", ses=22, pid=5002,
+                   ppid=4998, cwd="/root"),
+             _exec(ev, T0 + timedelta(minutes=5), "app01", "bt-1", [job], job, "0", pid=5003, ppid=1, cwd="/")]
+    published += [_shape(m) for m in rule.consume(later)]
+    drained = rule.drain_staged()
+    staged.update({e.id: e for e in drained})
+    rule.bind_loader(lambda ids: [staged[i] for i in ids if i in staged])
+    final = rule.finalize()
+    result = {"published": published, "staged": sorted(staged), "final": [_shape(m) for m in final],
+              "evaluated": rule.evaluated, "capped": rule.capped, "missing_required": rule.missing_required,
+              "limits": rule.limit_reasons(), "login_held": len(rule.login_runs)}
+    rule.close_spill()
+    return result
+
+
+def _low_space(rule):
+    rule.budget.low_space = "test: the stage volume is at its reserve"
+
+
+def _over_total(rule):
+    rule.budget.over_total = "test: the hunt's disk total is spent"
+
+
+def _capacity_refused(rule):
+    rule.budget.refuse_capacity(rule.login_runs.account(), "test: a write to the login-session store failed")
+
+
+def _forced(rule):
+    rule.budget.force_full("login runs forced full (test)", lambda account: account.name.endswith(":hijack_login_runs"))
+
+
+@pytest.mark.parametrize("refuse", [_low_space, _over_total, _capacity_refused, _forced],
+                         ids=["low_space", "over_total", "capacity_refused", "forced"])
+def test_a_new_login_session_the_store_cannot_take_is_held_with_the_file_and_evaluated(tmp_path, refuse):
+    """When the login-session store takes no new key (the stage volume at its reserve, the hunt's disk total spent,
+    a failed write to that store), a run in a login session new to its file is held with the file's own state, as
+    the file's other runs are, and evaluates: the same published matches, staged records, findings (lane, claim,
+    citations) and counts as with no refusal, and no limit says a record went unevaluated. The run in session 22 is
+    the only one after the web account's change by another account's login: without it the finding is not urgent."""
+    reference = _store_full_probe(tmp_path / "calm", None)
+    refused = _store_full_probe(tmp_path / "refused", refuse)
+    [web] = reference["final"]
+    assert web["lane"] == "urgent" and "audit session 22" in web["claim"]
+    assert reference["capped"] == 0 and reference["login_held"] == 2 and reference["limits"] == []
+    assert refused["login_held"] == 1                       # session 22 is held with the file, not in the store
+    _same_as_reference(refused, reference, refuse)
+
+
+def _same_as_reference(refused: dict, reference: dict, refuse) -> None:
+    for name in ("published", "staged", "final", "evaluated", "capped", "missing_required"):
+        assert refused[name] == reference[name], name
+    if refuse in (_forced, _capacity_refused):          # a refusal of the login-session store alone
+        assert refused["limits"] == reference["limits"] == []
+    else:
+        # A budget-wide refusal also reaches the process-lineage store every rule of this kind keeps (a later
+        # process's ancestry is not recorded); no other limit is added.
+        lineage = [reason for reason in refused["limits"]
+                   if "exec_lineage" in reason or "the exec store took no new process" in reason]
+        assert [reason for reason in refused["limits"] if reason not in lineage] == reference["limits"]
+        assert not any("login" in reason for reason in refused["limits"])
+
+
+@pytest.mark.parametrize("refuse", [_low_space, _over_total, _capacity_refused, _forced],
+                         ids=["low_space", "over_total", "capacity_refused", "forced"])
+def test_a_new_login_session_is_evaluated_when_the_refusal_finds_the_login_store_on_disk(tmp_path, refuse):
+    """The same when the login-session store has moved its series to disk before the refusal: a run in a session
+    held on disk is read back (in place below the reserve) and joins that series, a run in a new session is held with
+    the file, and finalize reads both kinds together; each session is stated once."""
+    reference = _store_full_probe(tmp_path / "calm", None, spilled=True)
+    refused = _store_full_probe(tmp_path / "refused", refuse, spilled=True)
+    [web] = reference["final"]
+    assert web["lane"] == "urgent" and "audit session 22" in web["claim"]
+    assert reference["capped"] == 0 and reference["login_held"] == 12 and reference["limits"] == []
+    assert refused["login_held"] == 11
+    for session in (21, 22, 30, 39):
+        assert web["claim"].count(f"(audit session {session}") == 1, session
+    _same_as_reference(refused, reference, refuse)
+
+
+def test_a_login_session_held_with_the_file_keeps_its_later_runs_there_after_the_budget_recovers(tmp_path):
+    """A session first held with the file (the store took no new key) keeps every later run in that one series once
+    the store takes keys again; it is never split into two series of the same session."""
+    from romulus.detect.bounded import StateBudget
+
+    ev = _Events(78)
+    job = "/srv/tasks/rotate.sh"
+    rule = NonRootWriteRootExecutedFile()
+    rule.spill_dir = tmp_path
+    rule.budget = StateBudget(tmp_path, disk_total=2**40, reserve=0)
+    rule.consume([_exec(ev, T0, "app01", "bt-1", ["vi", job], "/usr/bin/vim.basic", "33", ses=4, pid=4000,
+                        ppid=3999, cwd="/var/www/html")])
+    rule.budget.low_space = "test: the stage volume is at its reserve"
+    rule.consume([_exec(ev, T0 + timedelta(minutes=1), "app01", "bt-1", [job], job, "0", auid="1000", ses=21,
+                        pid=5000, ppid=4999, cwd="/root")])
+    rule.budget.low_space = ""
+    assert rule.budget.calm
+    rule.consume([_exec(ev, T0 + timedelta(minutes=2), "app01", "bt-1", [job], job, "0", auid="1000", ses=21,
+                        pid=5001, ppid=4999, cwd="/root")])
+    state = rule.files.peek(("app01", job))
+    assert len(rule.login_runs) == 0
+    [series] = [s for k, s in state.runs.items() if k[0] == "login"]
+    assert len(series.ok_ts) == 2
+    staged = {e.id: e for e in rule.drain_staged()}
     rule.bind_loader(lambda ids: [staged[i] for i in ids if i in staged])
     [m] = rule.finalize()
-    assert "2 root exec record(s) in the window execute" in m.claim               # the held session's two runs
-    assert "audit session 22" not in m.claim and "the service manager (pid 1)" in m.claim
+    assert m.claim.count("in a login session (audit session") == 1
+    assert "2 root exec record(s) in the window execute" in m.claim
     rule.close_spill()
 
 

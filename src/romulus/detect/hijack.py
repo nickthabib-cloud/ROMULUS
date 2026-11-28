@@ -268,7 +268,8 @@ class _File:
     """Everything the rule holds for one (host, file): the non-root writes (commands and kernel records, at most
     WRITE_CITE per account), the kernel change records, the root runs per executor outside login sessions (scheduler,
     service manager, daemon: a few per file), and per account the write-capable command count and how many did not
-    fail. Root runs in login sessions are held apart, one series per session (`login_runs`)."""
+    fail. Root runs in login sessions are held apart, one series per session (`login_runs`), except a session that
+    store could take no key for, whose series is held here like the others."""
 
     __slots__ = ("changes", "counts", "kernel_writes", "runs", "writes")
 
@@ -372,6 +373,8 @@ class NonRootWriteRootExecutedFile(Playbook):
     # Each root login session that runs a file adds a series (a shell or a sudo target runs in every root login), so
     # those series are keyed apart from the file: a run reads and updates its own session's series and the file's
     # writes, never the file's other sessions, and the file's state stays the same size however many sessions run it.
+    # When that store takes no new key, a new session's series is held in the file's own state instead (the file is
+    # already held), so no run of a held file goes unevaluated for want of room in the login-session store.
     HOT = HOT_COUNT  # a count cap only: the hunt's memory budget sizes it in bytes
     DAEMON_CAPACITY = HOT_COUNT  # a count cap only: the hunt's memory budget sizes it in bytes
 
@@ -663,14 +666,15 @@ class NonRootWriteRootExecutedFile(Playbook):
             if state is None:
                 refused = True
                 continue
-            if executor[0] == "login":
-                series = self.login_runs.setdefault((*key, executor[1], executor[2]), lambda: _Series(detail=detail))
-                if series is None:
-                    self.refuse("login_runs_disk", "the login-session root runs' disk budget is spent; a root run in "
-                                                   "a login session not yet held for its file is not evaluated")
-                    refused = True
-                    continue
-            else:
+            series = state.runs.get(executor)
+            if series is None and executor[0] == "login":
+                # A login session's series is held apart from the file; when that store takes no new key (the disk
+                # is at its reserve, the hunt's disk total is spent, or a write to it failed), the new session's
+                # series is held with the file's own state, which the file already holds, and the run evaluates as
+                # every other run of the file does. Later runs of that session find it there first.
+                series = self.login_runs.setdefault((*key, executor[1], executor[2]), lambda: _Series(detail=detail),
+                                                    note=False)
+            if series is None:
                 series = state.runs.setdefault(executor, _Series(detail=detail))
             forms = list(dict.fromkeys(form for _path, form in items))
             run = _Run(event.ts.timestamp(), event.id, items[0][0], " and ".join(forms), auth_id)
