@@ -133,8 +133,8 @@ class FinishSessionArgs(_Args):
 
 # The free-text fields a model's over-length text is kept in, cut to fit and marked, after it was told the limit and
 # its length once and wrote one over it again: narrative a session would otherwise lose. Claims, rationales and rule
-# descriptions are never cut: a shortened claim could say something the model did not. (A sentence that is only an
-# absence statement is replaced wherever it is written, and never part of a sentence: see `checked_text`.)
+# descriptions are never cut: a shortened claim could say something the model did not. (A text with an absence
+# statement is kept whole behind a label wherever it is written: see `checked_text`.)
 CUTTABLE_TEXT = {"finish_session": ("summary", FinishSessionArgs), "update_hypothesis": ("note", UpdateHypothesisArgs),
                  "add_note": ("text", AddNoteArgs)}
 
@@ -166,6 +166,21 @@ def truncated_text(text: str, limit: int, field: str) -> str:
     return f"{head.rstrip()} {marker}"
 
 
+def overflow_cut(text: str, limit: int, field: str) -> str:
+    """Text the label pushed past `limit`, cut by no more than its overflow: at the last word break within the room
+    left for the truncation marker (mid-word when there is none close by), so the label never costs more of the
+    model's text than its own length, the marker and part of one word."""
+    marker = truncation_marker(field, limit)
+    room = limit - len(marker) - 1
+    if len(text) <= limit:
+        return text
+    head = text[:room]
+    space = head.rfind(" ")
+    if space >= room - 40:
+        head = head[:space]
+    return f"{head.rstrip()} {marker}"
+
+
 def truncated_summary(text: str) -> str:
     """An over-length session summary cut to fit SUMMARY_MAX_CHARS with SUMMARY_TRUNCATED at its end."""
     return truncated_text(text, SUMMARY_MAX_CHARS, "summary")
@@ -183,13 +198,13 @@ def checked_text(args: BaseModel, field: str, changes: list[dict], *, fit: bool 
     `changes`, which the tool result returns to the model.
 
     `fit` is for a field the store holds to the argument's own limit (a hypothesis statement, a session summary):
-    a labelled text longer than that is cut to fit at a sentence end and marked as cut, as an over-length summary
-    is, so it keeps its label and never fails the write."""
+    a labelled text the label pushes past that limit loses only its overflow, at a word break, and is marked as cut,
+    so it keeps its label and never fails the write."""
     limit = text_limit(type(args), field)
     checked = neutralise(getattr(args, field).strip())
     text, action = checked.text, ABSENCE_LABELLED
     if fit and len(text) > limit:
-        text, action = truncated_text(text, limit, field), ABSENCE_LABELLED_CUT
+        text, action = overflow_cut(text, limit, field), ABSENCE_LABELLED_CUT
     if checked.labelled:
         changes.append({"field": field, "sentences": list(checked.sentences), "action": action,
                         "stored_text": text})

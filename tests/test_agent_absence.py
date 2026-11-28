@@ -768,3 +768,21 @@ def test_every_checked_field_has_a_length_limit_the_check_can_respect():
                          (OpenHypothesisArgs, "statement"), (UpdateHypothesisArgs, "note"), (AddNoteArgs, "text"),
                          (ProposeLinkArgs, "rationale"), (FinishSessionArgs, "summary")):
         assert text_limit(model, field) >= 400
+
+
+def test_a_label_that_pushes_a_text_past_its_limit_costs_only_the_overflow():
+    from romulus.agent.admission import overflow_cut, truncation_marker
+    from romulus.agent.absence import LABEL
+    limit = 600
+    body = ("No successful session to that host was seen. " + "x" * 180 + ". "
+            + "Then the attacker copied the stolen key to db01 and ran a reverse shell from db01 as root " * 4)
+    body = body[:limit - 2].rstrip()
+    text = f"{LABEL} {body}"
+    cut = overflow_cut(text, limit, "statement")
+    marker = truncation_marker("statement", limit)
+    assert len(cut) <= limit and cut.endswith(marker) and cut.startswith(LABEL)
+    kept = cut[:-len(marker)].rstrip()
+    assert text.startswith(kept)
+    assert len(text) - len(kept) <= len(LABEL) + len(marker) + 40
+    assert "reverse shell from db01" in kept
+    assert overflow_cut("short text", limit, "statement") == "short text"
