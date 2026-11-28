@@ -26,6 +26,11 @@ WITH_CREDENTIALS = [
     f"http://{USER}:{PASSWORD}@[2001:db8::10]:9200",
     f"HTTPS://{USER}:{PASSWORD}@search.example.test?x=1",
     f"{USER}:{PASSWORD}@192.0.2.10:9200",
+    # a backslash in the password: the HTTP client keeps it in the userinfo and sends this user and password
+    f"http://{USER}:Pa\\ss-{PASSWORD}@192.0.2.10:9200",
+    f"http://{USER}:{PASSWORD}\\@192.0.2.10:9200",
+    # scheme-relative: the HTTP client still finds a user and password
+    f"//{USER}:{PASSWORD}@192.0.2.10:9200",
 ]
 WITHOUT = ["http://192.0.2.10:9200", "https://search.example.test/prefix/a@b", "http://[2001:db8::10]:9200",
            "https://search.example.test/?next=http://a@b", "http://192.0.2.10:9200#frag@x"]
@@ -82,6 +87,8 @@ def test_another_unloadable_setting_is_named_without_its_value(tmp_path):
     ("https://a:b@c:d@search.example.test/p@q", "https://***@search.example.test/p@q"),
     (f"  http://{USER}:{PASSWORD}@192.0.2.10 ", "  http://***@192.0.2.10 "),
     ("http://192.0.2.10:9200/a@b", "http://192.0.2.10:9200/a@b"),
+    (f"http://{USER}:Pa\\ss@192.0.2.10:9200/x", "http://***@192.0.2.10:9200/x"),
+    (f"//{USER}:{PASSWORD}@192.0.2.10:9200", "//***@192.0.2.10:9200"),
     ("", ""),
 ])
 def test_a_shown_url_never_shows_credentials(url, masked):
@@ -129,3 +136,20 @@ def test_other_commands_refuse_to_start_and_say_why_without_the_value(tmp_path, 
     out, err = capsys.readouterr()
     assert "ARKIME_URL must not carry credentials" in err and "ARKIME_USERNAME and ARKIME_PASSWORD" in err
     assert PASSWORD not in out + err and USER not in out + err
+
+
+@pytest.mark.parametrize("url", WITH_CREDENTIALS + WITHOUT)
+def test_detection_is_at_least_as_broad_as_the_http_client_that_sends_the_request(url):
+    import httpx
+
+    if httpx.URL(url).userinfo:
+        assert url_has_credentials(url) and USER not in mask_url_credentials(url)
+
+
+def test_credentials_the_http_client_finds_but_the_mask_cannot_locate_hide_the_whole_url(monkeypatch):
+    from romulus import config
+
+    monkeypatch.setattr(config, "_userinfo_span", lambda _url: None)
+    url = f"http://{USER}:{PASSWORD}@192.0.2.10:9200"
+    assert url_has_credentials(url) and mask_url_credentials(url) == "***"
+    assert mask_url_credentials("http://192.0.2.10:9200") == "http://192.0.2.10:9200"

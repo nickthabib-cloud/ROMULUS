@@ -10,6 +10,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -68,30 +69,42 @@ URL_SETTINGS = {
     "ollama_url": ("OLLAMA_URL", "(the Ollama checks send none)"),
 }
 _URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
-# where a URL's authority (host, port and any userinfo) ends; a backslash counts, as some clients read it as "/"
-_AUTHORITY_END = re.compile(r"[/?#\\]")
+# where a URL's authority (host, port and any userinfo) ends. A backslash does not end it: the HTTP client keeps one
+# in the userinfo (user:pa\ss@host sends that user and password), so any "@" before the first / ? # counts.
+_AUTHORITY_END = re.compile(r"[/?#]")
 
 
 def _userinfo_span(url: str) -> tuple[int, int] | None:
     """Where the userinfo of a URL is, through its "@" (the authority's last one), or None when it has none. The
-    authority follows "scheme://", or starts the text (after any leading spaces) when there is no scheme."""
+    authority follows "scheme://" or a scheme-relative "//", or starts the text (after any leading spaces) when there
+    is neither."""
     lead = len(url) - len(url.lstrip())
     scheme = _URL_SCHEME.match(url, lead)
-    start = scheme.end() if scheme else lead
+    start = scheme.end() if scheme else lead + 2 if url.startswith("//", lead) else lead
     end = _AUTHORITY_END.search(url, start)
     at = url.rfind("@", start, end.start() if end else len(url))
     return (start, at + 1) if at != -1 else None
 
 
 def url_has_credentials(url: str) -> bool:
-    """Whether a URL setting carries a user or password before its host."""
-    return _userinfo_span(url.strip()) is not None
+    """Whether a URL setting carries a user or password before its host, as this module reads the URL or as the HTTP
+    client that uses it does (a URL the client cannot parse counts when it holds an "@")."""
+    text = url.strip()
+    if _userinfo_span(text) is not None:
+        return True
+    try:
+        return bool(httpx.URL(text).userinfo)
+    except Exception:  # noqa: BLE001 - any parse failure: refuse rather than guess when credentials could be there
+        return "@" in text
 
 
 def mask_url_credentials(url: str) -> str:
-    """The URL with any user and password before its host replaced by ***, for anything that shows it."""
+    """The URL with any user and password before its host replaced by ***, for anything that shows it; all of it is
+    replaced when credentials are there but cannot be located."""
     span = _userinfo_span(url)
-    return url if span is None else f"{url[:span[0]]}***@{url[span[1]:]}"
+    if span is not None:
+        return f"{url[:span[0]]}***@{url[span[1]:]}"
+    return "***" if url_has_credentials(url) else url
 
 
 def url_credentials_problem(field: str, url: str) -> str | None:
