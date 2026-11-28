@@ -50,9 +50,10 @@ FLOOD_PASSES = 130
 # The most CPU a stream of 200,000 lines may cost, in reference passes: it costs about 220; this is about the 5,000
 # lines a second a quiet host must sustain.
 STREAM_PASSES = 500
-# The most one match over a line built to make the most admitted repeats backtrack may cost, in reference passes:
-# about half a second on a quiet host. The bounded matcher costs under a tenth of a pass.
-PATHOLOGICAL_LINE_PASSES = 4
+# The most one match over a line built to make the most admitted repeats backtrack may cost, in reference passes. The
+# bounded matcher costs about 0.04; trying the expression at every occurrence of its prefix on the line, instead of
+# the first MAX_PREFIX_TRIES, costs about 0.5.
+PATHOLOGICAL_LINE_PASSES = 0.25
 T0 = datetime(2024, 11, 18, 14, 0, tzinfo=UTC)
 WINDOW = Window(start=T0, end=T0 + timedelta(minutes=5))
 TARGET = "logs-linux-x"
@@ -276,8 +277,7 @@ def test_a_pathological_line_stays_within_the_backtracking_bound(tmp_path):
     for line in (("abcd" + "x" * 300) * (MAX_SCAN_CHARS // 304), ("wxyz" + "s" * 600) * 13):
         text = bound_text(line)[0]
         assert matcher.match(text) == []
-        # one match costs a few hundredths of a reference pass (`tests.cost_support`); runaway backtracking costs
-        # many passes, so the bound sits far above the bounded matcher and far below a backtracking one
+        # one match in reference passes timed in this process (`tests.cost_support`), so a busy host slows both alike
         cost = relative_cost(lambda: matcher.match(text), limit=PATHOLOGICAL_LINE_PASSES)
         assert cost <= PATHOLOGICAL_LINE_PASSES, cost
 
