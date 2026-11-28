@@ -87,6 +87,8 @@ def decide(m: Match, hunt_id: str) -> Decision:
                              "supporting record); the operation this finding is about succeeded.")
         elif m.outcome_judged:
             gates["outcome"] = "pass:outcome judged by the rule over every record it counted"
+            if Outcome.failure in outcomes:
+                confidence = "medium" if confidence == "high" else confidence   # every cited record failed
         elif Outcome.failure in outcomes:
             gates["outcome"] = "pass:failed operation (worded as attempt)"
             if lane in ("urgent", "high"):

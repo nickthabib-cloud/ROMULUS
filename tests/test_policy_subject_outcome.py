@@ -120,6 +120,7 @@ def test_failure_and_unknown_with_no_success_is_an_attempt():
 def test_a_rule_that_judged_the_outcome_itself_keeps_its_lane():
     decision = decide(match([ev("a", Outcome.failure)], judged=True), "h1")
     assert decision.lane == "high" and decision.gates["outcome"].startswith("pass:outcome judged by the rule")
+    assert decision.confidence == "medium"          # every cited record failed
     assert decide(match([ev("a", Outcome.failure)], lane="lead", judged=True), "h1").lane == "lead"
 
 

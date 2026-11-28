@@ -819,14 +819,19 @@ def _unwrap(words: list[str], reads: list[str] | None = None) -> list[str]:
     return words
 
 
-def _statements(words: list[str], cwd=None, selected: dict[str, str] | None = None) -> list[list[str]]:
+def _statements(words: list[str], cwd=None, selected: dict | None = None,
+                budget: BrokerStatements | None = None) -> list[list[str]]:
     """A logged command as statements. A shell's `-c` script (sudo logs the words joined by spaces, so its quoting
     is gone) is parsed with the shell grammar (`romulus.evidence.shellparse`), so unspaced pipes, separators and
     redirects (`cat</etc/shadow|base64`) are read; a script the grammar cannot model is split on spaced separators.
     Each command's input redirects are kept as `<` operands; wrappers are stepped over, and a file a wrapper reads
     (`xargs -a FILE`) is a `<` operand of the wrapper. The commands a find runs on the files it selects (-exec,
-    -execdir, -ok, -okdir) are statements of their own, with `{}` replaced by each file selected (those find
-    selected without the command naming them are added to `selected`)."""
+    -execdir, -ok, -okdir) are statements of their own, with `{}` replaced by each credential file it can select (added
+    to `selected`). The work is bounded by `budget`: past it the rest of the command is not read and the budget says
+    so."""
+    budget = budget if budget is not None else BrokerStatements()
+    if not budget.take():
+        return []
     reads: list[str] = []
     words = _unwrap(words, reads)
     out_reads = [["xargs", "<", read] for read in reads]
@@ -834,10 +839,22 @@ def _statements(words: list[str], cwd=None, selected: dict[str, str] | None = No
         return out_reads
     name = basename(words[0])
     if name == "find":
-        return [*out_reads, words, *(statement for command in _find_commands(words[1:], cwd, selected)
-                                     for statement in _statements(command, cwd, selected))]
+        out = [*out_reads, words]
+        if budget.depth_left <= 0:
+            budget.exhausted = True         # a find run by finds nested deeper than the budget
+            return out
+        budget.depth_left -= 1
+        try:
+            for command in _find_commands(words[1:], cwd, selected):
+                if budget.left <= 0:
+                    budget.exhausted = True
+                    break
+                out.extend(_statements(command, cwd, selected, budget))
+        finally:
+            budget.depth_left += 1
+        return out
     if out_reads:
-        return [*out_reads, *_statements(words, cwd, selected)]
+        return [*out_reads, *_statements(words, cwd, selected, budget)]
     if name in SHELLS and "-c" in words[1:]:
         script = " ".join(words[words.index("-c", 1) + 1:])
         if len(script) > 1 and script[0] == script[-1] and script[0] in "'\"":
@@ -852,7 +869,7 @@ def _statements(words: list[str], cwd=None, selected: dict[str, str] | None = No
                     if read:
                         argv += ["<", read]
                 if argv:
-                    out.extend(_statements(argv, cwd, selected))
+                    out.extend(_statements(argv, cwd, selected, budget))
             return out
         out, current = [], []
         for word in [*words[words.index("-c", 1) + 1:], ";"]:
@@ -860,7 +877,7 @@ def _statements(words: list[str], cwd=None, selected: dict[str, str] | None = No
                 if word.endswith(";") and word not in _SCRIPT_SEPARATORS:
                     current.append(word[:-1])
                 if current:
-                    out.extend(_statements([w.strip("'\"") for w in current], cwd, selected))
+                    out.extend(_statements([w.strip("'\"") for w in current], cwd, selected, budget))
                 current = []
             else:
                 current.append(word)
@@ -897,9 +914,12 @@ def _world_readable(mode: str, bit: str = "r") -> bool:
 
 
 def _widened(args: list[str], cwd) -> list[tuple[str, str, str]]:
-    """chmod operands that are the hash files or a private key, when the mode makes them readable by every account
-    (a tightening such as `chmod 600 id_rsa` is routine)."""
+    """chmod operands that are the hash files or a private key (or, recursively, a tree holding them: `chmod -R o+r
+    /root`), when the mode makes them readable by every account (a tightening such as `chmod 600 id_rsa` is
+    routine)."""
     operands = [arg for arg in args if not arg.startswith("-") or _OCTAL_MODE.fullmatch(arg.lstrip("-"))]
+    recursive = any(arg == "--recursive" or arg.startswith("-") and not arg.startswith("--")
+                    and not _OCTAL_MODE.fullmatch(arg.lstrip("-")) and "R" in arg[1:] for arg in args)
     if len(operands) < 2:
         return []
     readable, writable = _world_readable(operands[0]), _world_readable(operands[0], "w")
@@ -907,7 +927,12 @@ def _widened(args: list[str], cwd) -> list[tuple[str, str, str]]:
     for item in operands[1:]:
         path = normalize_path(item, cwd)
         cls = broker_credential_class(path) if path else None
-        if readable and cls and cls[0] in _HASH_AND_KEY:
+        reached = _reached(item, True, cwd) if recursive and not cls else None
+        if reached and (readable or writable and reached[0] in _HASH_FILES):
+            access = "readable" if readable else "writable"
+            found.append(("chmod", reached[0], (f"widened:Its mode makes {reached[1]} {access} by every account on "
+                                               "the host.")))
+        elif readable and cls and cls[0] in _HASH_AND_KEY:
             found.append(("chmod", path, "widened"))
         elif writable and path in _HASH_FILES:
             # every account may then rewrite the stored hashes (root's among them)
@@ -922,83 +947,176 @@ _FIND_TERMINATORS = frozenset({";", "\\;"})
 # name and path tests: (test, whether it matches the whole path, whether it ignores case)
 _FIND_TESTS = {"-name": (False, False), "-iname": (False, True), "-path": (True, False), "-ipath": (True, True),
                "-wholename": (True, False), "-iwholename": (True, True)}
+# tests that select files by something this rule does not evaluate (an attacker's regular expression is never run)
+_FIND_OPAQUE_TESTS = frozenset({"-regex", "-iregex", "-samefile", "-inum", "-lname", "-ilname"})
 _FIND_NEGATIONS = frozenset({"!", "\\!", "-not"})
+_FIND_OPEN, _FIND_CLOSE = frozenset({"(", "\\("}), frozenset({")", "\\)"})
+# operators that can keep a file a test selects away from an action (-prune, -o, a list, a group)
+_FIND_STRUCTURE = frozenset({"-prune", "-o", "-or", ","}) | _FIND_OPEN | _FIND_CLOSE
 # System credential files a find's name or path test can select below its starting points without naming them
 _KNOWN_CREDENTIAL_FILES = ("/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-", "/etc/security/opasswd",
                            "/etc/sudoers", "/etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_ecdsa_key",
                            "/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_dsa_key")
 _GLOB = re.compile(r"[*?\[]")
+# A logged command is judged as at most this many statements and this many nested finds; a record that needs more is
+# judged on the statements read and its window cell is partial (`BrokerStatements.exhausted`).
+_MAX_STATEMENTS = 2048
+_MAX_FIND_DEPTH = 6
+
+
+class BrokerStatements:
+    """The work budget of one logged command: statements read and the depth of finds run by finds."""
+
+    def __init__(self, limit: int = _MAX_STATEMENTS, depth: int = _MAX_FIND_DEPTH):
+        self.left, self.depth_left, self.exhausted = limit, depth, False
+
+    def take(self) -> bool:
+        if self.left <= 0:
+            self.exhausted = True
+            return False
+        self.left -= 1
+        return True
 
 
 def _unquoted(word: str) -> str:
     return word[1:-1] if len(word) > 1 and word[0] == word[-1] and word[0] in "'\"" else word
 
 
-def _find_targets(args: list[str], cwd) -> dict[str, str]:
-    """The files a find command can hand its actions that this rule can name, each with how the claim words it ('' for
-    a starting point the command names itself): each starting point its name and path tests accept (every starting
-    point when it has no such test), and the well-known system credential files below a starting point that a test
-    selects. A literal name test (`-name id_rsa`) also stands for every file of that name at any depth below each
-    starting point (`/home/.../id_rsa`). A negated test selects nothing here, and a find over a whole tree with no
-    name or path test is not taken to name the files in it (an administrator's search of /etc reads every file in
-    it). The targets are bounded by the logged command's own words."""
+def _action_end(args: list[str], i: int) -> tuple[list[str], int]:
+    """The command of the find action at args[i] and the index after its terminator (`;`, or `+` after `{}`)."""
+    j, command = i + 1, []
+    while j < len(args) and args[j] not in _FIND_TERMINATORS and not (
+            args[j] == "+" and command and command[-1].endswith("{}")):
+        command.append(args[j])
+        j += 1
+    return command, j + 1
+
+
+def _find_targets(args: list[str], cwd) -> dict[str, tuple[str, bool]]:
+    """The credential files a find command can hand its actions: path -> (how a claim words the selection, '' for a
+    starting point the command names itself; whether the record leaves open that find hands it at all).
+
+    - A starting point that is a credential file, when the name and path tests accept it (or there are none).
+    - A well-known system credential file below a starting point that a name or path test selects.
+    - A literal credential name test (`-name id_rsa`) stands for every file of that name below each starting point.
+    - A test this rule does not evaluate (-regex, -samefile, -inum, -lname) may select any well-known credential file
+      below a starting point.
+    The selection is open ("may") whenever the expression has -prune, -o, a list or a group (any of which can keep a
+    selected file from the action), when only a glob selects the file, or for an unevaluated test. Tests under a
+    negation (`! -name x`, `! ( ... )`) select nothing. A find over a tree with no test is not taken to hand its
+    action the files in it. Only credential files are targets, and never a word holding `{}`, so substitution cannot
+    grow: the targets are bounded by the known files and the command's own words."""
     i = 0
     while i < len(args) and (args[i] in ("-H", "-L", "-P", "-D") or args[i].startswith("-O")):
         i += 2 if args[i] == "-D" else 1
-    starts = []
-    while i < len(args) and not args[i].startswith("-") and args[i] not in ("(", "\\(", ")", "\\)", "!", "\\!", ","):
-        starts.append(args[i])
+    raw_starts = []
+    while i < len(args) and not args[i].startswith("-") and args[i] not in (
+            *_FIND_OPEN, *_FIND_CLOSE, *_FIND_NEGATIONS, ","):
+        raw_starts.append(args[i])
         i += 1
-    starts = [path for path in (normalize_path(start, cwd) for start in (starts or ["."])) if path]
-    tests = [(args[j + 1], *_FIND_TESTS[args[j]]) for j in range(i, len(args) - 1)
-             if args[j] in _FIND_TESTS and not (j and args[j - 1] in _FIND_NEGATIONS)]
+    starts = [path for path in (normalize_path(start, cwd) for start in (raw_starts or ["."])
+                                if "{}" not in start) if path]
+    expression = args[i:]
+    open_expression = False
+    tests: list[tuple[str, bool, bool]] = []
+    opaque: list[str] = []
+    groups: list[bool] = []                         # whether each open group is negated
+    negate = False
+    j = 0
+    while j < len(expression):
+        word = expression[j]
+        if word in _FIND_ACTIONS:
+            _command, j = _action_end(expression, j)
+            negate = False
+            continue
+        if word in _FIND_STRUCTURE:
+            open_expression = True
+        if word in _FIND_NEGATIONS:
+            negate = not negate
+            j += 1
+            continue
+        if word in _FIND_OPEN:
+            groups.append(negate != (groups[-1] if groups else False))
+            negate = False
+            j += 1
+            continue
+        if word in _FIND_CLOSE:
+            if groups:
+                groups.pop()
+            j += 1
+            continue
+        negated = negate != (groups[-1] if groups else False)
+        negate = False
+        if word in _FIND_TESTS and j + 1 < len(expression):
+            if not negated:
+                tests.append((expression[j + 1], *_FIND_TESTS[word]))
+            j += 2
+            continue
+        if word in _FIND_OPAQUE_TESTS and j + 1 < len(expression):
+            if not negated:
+                opaque.append(word)
+            j += 2
+            continue
+        j += 1
 
-    def selected(path: str) -> bool:
+    def matching(path: str) -> list[str]:
+        """The patterns of the tests that select a path."""
+        found = []
         for pattern, whole, fold in tests:
             subject = path if whole else basename(path) or path
             if fnmatch.fnmatchcase(subject.lower() if fold else subject, pattern.lower() if fold else pattern):
-                return True
-        return False
+                found.append(pattern)
+        return found
 
-    if not tests:
-        return dict.fromkeys(starts, "")
-    found = dict.fromkeys((start for start in starts if selected(start)), "")
+    def credential(path: str) -> bool:
+        return "{}" not in path and broker_credential_class(path) is not None
+
+    found: dict[str, tuple[str, bool]] = {}
+    for start in starts:
+        if credential(start) and (not tests and not opaque or matching(start)):
+            found[start] = ("", open_expression or bool(opaque and not matching(start)))
+    if not tests and not opaque:
+        return found
     for start in starts:
         for known in _KNOWN_CREDENTIAL_FILES:
-            if known != start and is_under(known, (start,)) and selected(known):
-                found.setdefault(known, f"the files its name or path test selects below {start}, which include "
-                                        "{description}")
+            if known == start or not is_under(known, (start,)):
+                continue
+            patterns = matching(known)
+            if patterns:
+                literal = any(not _GLOB.search(pattern) for pattern in patterns)
+                found.setdefault(known, ((f"the files its name or path test selects below {start}, which include "
+                                         "{description}"), open_expression or not literal))
+            elif opaque:
+                found.setdefault(known, ((f"the files its {opaque[0]} test, which is not evaluated here, may select "
+                                         f"below {start}, which can include {{description}}"), True))
         for pattern, whole, _fold in tests:
-            if not whole and not _GLOB.search(pattern) and "/" not in pattern:
-                found.setdefault(f"{start.rstrip('/')}/.../{pattern}",
-                                 f"every file named {_quote(pattern)} below {start}, a name its test selects")
+            placeholder = f"{start.rstrip('/')}/.../{pattern}"
+            if not whole and not _GLOB.search(pattern) and "/" not in pattern and credential(placeholder):
+                found.setdefault(placeholder, ((f"every file named {_quote(pattern)} below {start}, a credential "
+                                               "name its test selects"), open_expression))
     return found
 
 
-def _find_commands(args: list[str], cwd, selected: dict[str, str] | None = None) -> list[list[str]]:
-    """The commands a find's -exec, -execdir, -ok and -okdir actions run, once for each file `_find_targets` names,
-    with `{}` replaced by that file wherever it appears in a word (as GNU find replaces it); a command is kept once
-    as logged when no file is named. The files find selected without naming them are added to `selected`, with how
-    a claim words them."""
+def _find_commands(args: list[str], cwd, selected: dict | None = None) -> list[list[str]]:
+    """The commands a find's -exec, -execdir, -ok and -okdir actions run, once for each credential file
+    `_find_targets` names, with `{}` replaced by that file wherever it appears in a word (as GNU find replaces it); a
+    command is kept once as logged when no credential file is named. Every target is added to `selected` with how a
+    claim words it."""
     args = [_unquoted(word) for word in args]
     commands, i = [], 0
     while i < len(args):
         if args[i] not in _FIND_ACTIONS:
             i += 1
             continue
-        j, command = i + 1, []
-        while j < len(args) and args[j] not in _FIND_TERMINATORS and not (
-                args[j] == "+" and command and command[-1].endswith("{}")):
-            command.append(args[j])
-            j += 1
+        command, i = _action_end(args, i)
         if command:
             commands.append(command)
-        i = j + 1
     if not commands:
         return []
     targets = _find_targets(args, cwd)
     if selected is not None:
-        selected.update({path: phrase for path, phrase in targets.items() if phrase})
+        for path, entry in targets.items():
+            selected.setdefault(path, entry)
     out = []
     for command in commands:
         if targets and any("{}" in word for word in command):
@@ -1330,9 +1448,14 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
         "next_pivot": "the caller's session after the record: copies, archives, transfers and outbound connections",
         "adds": "hosts without process auditing: host.credential_store_read and host.credential_material_access "
                 "read exec and file-access records, which such hosts do not have. The commands find's -exec, "
-                "-execdir, -ok and -okdir run are judged with {} replaced by each file find selects (its starting "
-                "points, and the system credential files or literal names its -name and -path tests select); "
-                "xargs -a and file -f read their file",
+                "-execdir, -ok and -okdir run are judged with {} replaced by each credential file find can select "
+                "(a credential starting point, the system credential files its -name and -path tests select, a "
+                "literal credential name at any depth). A literal selection by a simple expression reads as the "
+                "command's read; one left open by -prune, -o, a list, a group, a glob or a test not evaluated here "
+                "(-regex, -samefile, -inum, -lname) is a lead worded as possibly handed. A logged command is read as "
+                "at most 2048 statements and 6 nested finds; past that the record's cell is partial. xargs -a and "
+                "file -f read their file; chmod, chown, chgrp and setfacl -R reach the credential files of the tree "
+                "they change",
         "research_basis": _RESEARCH + "sudoers(5) COMMAND field; GTFOBins find, file, xargs (file read through "
                           "sudo), chown, chgrp, setfacl and chmod (file permissions); GNU findutils find(1) -exec "
                           "and {} substitution; coreutils chown(1)/chgrp(1); acl setfacl(1) ACL entry syntax; "
@@ -1362,9 +1485,19 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
             self.missing_required += 1      # the command was not recorded: it cannot be judged
             return []
         cwd = e.get("process.cwd")
-        selected: dict[str, str] = {}       # files a find handed its action without the command naming them
-        hits = [hit for statement in _statements(command.split(), cwd, selected)
+        # credential files a find hands its action -> (how the claim words it, whether the record leaves that open)
+        selected: dict[str, tuple[str, bool]] = {}
+        budget = BrokerStatements()
+        hits = [hit for statement in _statements(command.split(), cwd, selected, budget)
                 for hit in _named_paths(statement, cwd)]
+        if budget.exhausted:
+            # judged on the statements read; the rest of this record is not evaluated
+            self.note_limit("statements", f"a logged command needed more than {_MAX_STATEMENTS} statements or "
+                                          f"finds nested deeper than {_MAX_FIND_DEPTH}; the rest of it was not "
+                                          "judged", records=1)
+        # a file find may not hand the program (the expression leaves it open) is named, never read
+        hits = [(program, path, "named" if how == "read" and selected.get(path, ("", False))[1] else how)
+                for program, path, how in hits]
         if not hits:
             return []
         if e.outcome == Outcome.unknown:
@@ -1392,9 +1525,13 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
                  f"a command of {len(command)} characters beginning `{show(command, 300)}`")
         claim = (f"On {e.host}, {said} {_quote(actor)} to run as {_quote(target)} {shown}"
                  + (f" from terminal {tty}" if on_tty else " without a terminal") + ". ")
-        if how == "read" and path in selected:
-            claim += (f"'{program}' reads the files it is given, and find hands it "
-                      + selected[path].replace("{description}", description) + ".")
+        phrase, open_selection = selected.get(path, ("", False))
+        phrase = phrase.replace("{description}", description) if phrase else description
+        if path in selected and open_selection:
+            claim += (f"'{program}' runs on files find may hand it, among them {phrase}; the find expression (-prune, "
+                      "-o, a list, a group, a glob or a test not evaluated here) does not establish that it does.")
+        elif how == "read" and path in selected:
+            claim += f"'{program}' reads the files it is given, and find hands it {phrase}."
         elif how == "read":
             claim += f"'{program}' reads the files it is given, and its arguments name {description}."
         elif how == "widened":
@@ -1404,15 +1541,18 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
         else:
             claim += (f"An argument of '{program}', a program not known here to read its arguments, names "
                       f"{description}.")
-        if how != "read" and path in selected:
+        if how != "read" and path in selected and not open_selection and selected[path][0]:
             claim += (" The command does not name the file: find hands it "
-                      + selected[path].replace("{description}", "it") + ".")
+                      + selected[path][0].replace("{description}", "it") + ".")
         claim += " The record shows the broker's decision, not that the command ran to completion or read the file."
         others = sorted({hit[1] for hit in hits[1:] if hit[1] != path})
         if others:
             claim += f" Its arguments also name {len(others)} other credential path(s): {[show(o) for o in others[:5]]}."
         if kind in {"web", "never", "daemon"}:
             claim += f" {_quote(actor)} is a {'web-service' if kind == 'web' else 'system or daemon'} account."
+        if budget.exhausted:
+            claim += (f" The command needed more than {_MAX_STATEMENTS} statements or finds nested deeper than "
+                      f"{_MAX_FIND_DEPTH}; only the part read is judged.")
         if e.has("sudo.chunk") or SUDO_AMBIGUOUS_CAVEAT in e.caveats or PKEXEC_AMBIGUOUS_CAVEAT in e.caveats:
             claim += (" The record is incomplete or ambiguous, so the command may be cut short; only the words read "
                       "are judged.")
