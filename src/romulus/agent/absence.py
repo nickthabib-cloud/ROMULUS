@@ -6,7 +6,7 @@ rules (no model call) and either replaces them with a fixed marker or keeps the 
 
 A sentence is replaced only when it holds nothing but the absence statement ("No session to that address was
 seen."). A sentence that also says something else (it has a comma, a bracket, a dash, a colon, a word that joins or
-opens a clause such as "but", "so" or "after", a quoted span, a second sentence run into it with no space, or any
+opens a clause such as "but", "so", "after" or a "that" with no preposition before it, a quoted span, a second sentence run into it with no space, or any
 words before the negative other than "there is" or a short finder such as "the analysis found") is never cut:
 cutting it would remove an observed action or the caveat that made it honest. A sentence whose negative is "not"
 or "never" has its subject before it ("the login was not seen"), so it is never cut either. When any absence
@@ -54,8 +54,8 @@ _BOUNDARY = re.compile(r"(?<![.!?])[.!?]+(?=\s|$)|;|\n")
 # two sentences.
 _ABBREVIATIONS = frozenset({"e.g", "i.e", "vs", "approx"})
 _LAST_WORD = re.compile(r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z.]*)\.$")
-# Quote marks. A backtick or a double quote with no partner quotes the rest of the text; a single quote counts only
-# with a partner on its line, and an apostrophe after a letter or digit opens nothing.
+# Quote marks. A mark with no partner quotes the rest of the text; a single quote's partner must stand on its line,
+# and an apostrophe after a letter or digit opens nothing.
 _QUOTE_MARKS = re.compile("[`\"\u201c'\u2018]")
 _QUOTE_ENDS = {"`": "`", '"': '"', "\u201c": "\u201d"}
 _SINGLE_ENDS = {"'": re.compile(r"'(?![^\W_])|\n"), "\u2018": re.compile("\u2019(?![^\\W_])|\n")}
@@ -122,6 +122,11 @@ _JOINING_WORDS = (_CLAUSE_WORDS - _DO_WORDS) | {"whereas", "however", "therefore
                                                 "before", "once", "as", "then", "where", "who", "whom", "whose"}
 # Two sentences run together with no space between them ("no session was seen.The account ran curl"): one
 # sentence end is followed directly by a capital letter, or a ! or ? by any letter.
+# "the account that ran sudo" opens a relative clause, "to that address" does not: "that" joins a second statement
+# unless one of these stands right before it.
+_THAT_LEADS = frozenset({"of", "for", "from", "to", "in", "on", "by", "with", "about", "behind", "at", "after",
+                         "before", "during", "between", "within", "across", "around", "into", "onto", "upon", "via",
+                         "over", "through", "under", "like", "than", "near", "toward", "towards", "against"})
 _RUN_ON = re.compile(r"[.!?](?=[A-Z])|[!?](?=[a-z])")
 # "no egress flow seen": a participle with no auxiliary counts when it closes the phrase, so when one of these or
 # the sentence's end follows it; before a noun it describes that noun ("no match for the tooling seen earlier").
@@ -182,7 +187,6 @@ def quoted_spans(text: str, work: list[int] | None = None) -> list[tuple[int, in
     of characters the partner searches read."""
     spans: list[tuple[int, int]] = []
     size, read = len(text), 0
-    dead = {mark: 0 for mark in _SINGLE_ENDS}     # no partner for this single quote before this position
     mark = _QUOTE_MARKS.search(text)
     while mark:
         start, kind = mark.start(), mark.group()
@@ -195,15 +199,15 @@ def quoted_spans(text: str, work: list[int] | None = None) -> list[tuple[int, in
                 break
             spans.append((start, end + 1))
             after = end + 1
-        elif not (start and text[start - 1].isalnum()) and start >= dead[kind]:
+        elif not (start and text[start - 1].isalnum()):
             partner = _SINGLE_ENDS[kind].search(text, after)
-            stop = size if partner is None else partner.start()
-            read += stop - start
             if partner is None or partner.group() == "\n":
-                dead[kind] = stop
-            else:
-                spans.append((start, stop + 1))
-                after = stop + 1
+                read += size - start
+                spans.append((start, size))
+                break
+            read += partner.start() - start
+            spans.append((start, partner.start() + 1))
+            after = partner.start() + 1
         mark = _QUOTE_MARKS.search(text, after)
     if work is not None:
         work.append(read)
@@ -346,6 +350,9 @@ def _mixed(masked: str, tokens: list[str], index: int) -> bool:
     remove more than the absence statement."""
     body = masked.strip().rstrip(";.!?")
     if _MASK in masked or _PARTS.search(body) or _RUN_ON.search(body) or _JOINING_WORDS.intersection(tokens):
+        return True
+    if any(token == "that" and position and tokens[position - 1] not in _THAT_LEADS
+           for position, token in enumerate(tokens)):
         return True
     # before "not" or "never" stands the subject and its auxiliary ("the login was not seen"): never a finder
     before = tokens[:index]
