@@ -41,7 +41,7 @@ from romulus.sources.models import Window
 from romulus.sources.profile import contract_from_types
 from romulus.store.db import make_engine, migrate
 from romulus.store.repo import Repo
-from tests.cost_support import reference_cpu
+from tests.cost_support import reference_cpu, relative_cost
 
 FIXTURES = Path(__file__).parent / "data" / "mentions"
 # The most CPU a scan of 20,000 distinct matching lines may cost, in reference passes (`tests.cost_support`): it costs
@@ -50,6 +50,9 @@ FLOOD_PASSES = 130
 # The most CPU a stream of 200,000 lines may cost, in reference passes: it costs about 220; this is about the 5,000
 # lines a second a quiet host must sustain.
 STREAM_PASSES = 500
+# The most one match over a line built to make the most admitted repeats backtrack may cost, in reference passes:
+# about half a second on a quiet host. The bounded matcher costs under a tenth of a pass.
+PATHOLOGICAL_LINE_PASSES = 4
 T0 = datetime(2024, 11, 18, 14, 0, tzinfo=UTC)
 WINDOW = Window(start=T0, end=T0 + timedelta(minutes=5))
 TARGET = "logs-linux-x"
@@ -271,10 +274,12 @@ def test_a_pathological_line_stays_within_the_backtracking_bound(tmp_path):
     assert loaded.refused == [] and len(loaded.compiled) == 2
     matcher = MentionMatcher(loaded.compiled)
     for line in (("abcd" + "x" * 300) * (MAX_SCAN_CHARS // 304), ("wxyz" + "s" * 600) * 13):
-        began = time.perf_counter()
-        for _ in range(5):
-            assert matcher.match(bound_text(line)[0]) == []
-        assert (time.perf_counter() - began) / 5 < 0.5
+        text = bound_text(line)[0]
+        assert matcher.match(text) == []
+        # one match costs a few hundredths of a reference pass (`tests.cost_support`); runaway backtracking costs
+        # many passes, so the bound sits far above the bounded matcher and far below a backtracking one
+        cost = relative_cost(lambda: matcher.match(text), limit=PATHOLOGICAL_LINE_PASSES)
+        assert cost <= PATHOLOGICAL_LINE_PASSES, cost
 
 
 def test_decoy_prefixes_and_long_windows_are_counted_as_not_ruled_out(tmp_path):

@@ -442,10 +442,15 @@ def test_weeks_long_hunt_streams_merged_rows_without_using_list_readers(monkeypa
     monkeypatch.setattr(repo, "baseline_window_merged_scope_hours", hours)
     monkeypatch.setattr(repo, "baseline_window_merged_event_hours", event_hours)
 
+    from tests.cost_support import HOLD_PASSES, WriteWork, reference_cpu
+    # each write transaction's hold is the CPU time its thread spends in it, which a busy host cannot lengthen
+    work = WriteWork(monkeypatch)
     result = run_hunt_segment_writer(repo, "hunt-a", hunt_partial=False)
+    work.uninstall()
 
     segment = repo.baseline_segments(statuses=["active"])[0]
-    assert result["written"] == 1 and result["max_write_seconds"] < 3
+    assert result["written"] == 1 and work.transactions
+    assert work.most_cpu <= HOLD_PASSES * reference_cpu(), work.most_cpu
     assert sum(1 for _ in repo.baseline_counts(segment["id"])) == 672
     assert sum(1 for _ in repo.baseline_scope_hours(segment["id"])) == 672
 
