@@ -686,3 +686,51 @@ def test_a_refused_high_member_keeps_the_roll_up_high(monkeypatch):
     assert "at least 4 distinct scripts" in roll.claim and {e.get("http.request.method") for e in roll.events} == {
         "GET"}
     assert any(note.startswith("3 further script(s) requested once on this host were not held") for note in roll.notes)
+
+
+def test_each_host_is_grouped_on_its_own():
+    """A spread scan of one host is its roll-up; a few scripts on another host keep their own findings, and two hosts
+    whose scripts pass five only when summed are never grouped."""
+    other = [req(10 + i, f"/uploads/o{i}.php?cmd=id", src=f"203.0.113.{i + 1}", host="web02") for i in range(4)]
+    third = [req(10 + i, f"/uploads/t{i}.php?cmd=id", src=f"203.0.113.{i + 1}", host="web03") for i in range(3)]
+    events = (history() + history(host="web02") + history(host="web03") + live_upload() + spread_scan()
+              + other + third)
+    _rule, out = run(events)
+    clean(out)
+    assert [m.group_key for m in out if m.group_key.startswith('["web01"')] == ['["web01", "clients"]']
+    assert sorted(m.group_key for m in out if not m.group_key.startswith('["web01"')) == sorted(
+        [f'["web02", "/uploads/o{i}.php"]' for i in range(4)] + [f'["web03", "/uploads/t{i}.php"]' for i in range(3)])
+    _rule, backward = run(list(reversed(events)))
+    assert view(backward) == view(out)
+
+
+def test_a_host_whose_scripts_were_all_refused_still_reports_them(monkeypatch):
+    """The stage volume refuses every row past the hot set: a host none of whose rows was held still reports its
+    refused scripts on their own (the strongest five), so a write to a script's own path is never lost."""
+    from romulus.detect import bounded
+    original = bounded.Spill.write
+
+    def write(self, sql, rows, **kwargs):
+        if sql.startswith("INSERT INTO web_shell_singles"):
+            raise bounded.StateExhausted("the stage volume is at its reserve")
+        return original(self, sql, rows, **kwargs)
+    monkeypatch.setattr(bounded.Spill, "write", write)
+    leads = [req(10 + i, f"/uploads/a{i}.php?cmd=id", src=f"198.51.100.{i + 1}") for i in range(4)]
+    put = [req(40, "/uploads/z.jsp", method="PUT", status=201, src="203.0.113.9", host="web02"),
+           req(41, "/uploads/z.jsp", src="203.0.113.9", host="web02")]
+    rule = _TinyHot()
+    out, held = run_on(rule, history() + history(host="web02") + leads + put)
+    clean(out)
+    assert held == 0 and rule.capped == 1
+    assert [(m.group_key, m.proposed_lane) for m in out] == [
+        *((f'["web01", "/uploads/a{i}.php"]', "lead") for i in range(4)), ('["web02", "/uploads/z.jsp"]', "high")]
+    assert "the write targeted the script itself" in out[-1].claim
+    # a refused pool of more than five with no held member: the strongest five are reported on their own
+    many = [req(50 + i, f"/uploads/m{i}.php?cmd=id", src=f"198.51.100.{i + 1}", host="web03") for i in range(8)]
+    rule = _TinyHot()
+    out, held = run_on(rule, history() + history(host="web03") + leads + many)
+    clean(out)
+    web03 = [m for m in out if m.group_key.startswith('["web03"')]
+    assert [m.group_key for m in web03] == [f'["web03", "/uploads/m{i}.php"]' for i in range(5)]
+    assert all(any(note.startswith("8 scripts requested once on this host were refused") for note in m.notes)
+               for m in web03)

@@ -214,6 +214,11 @@ class _Script:
 _STRONGEST = "high DESC, strength DESC, cmd DESC, ts, path"
 # A roll-up's members in that order, taking one script of each client in turn within each kind of evidence, so the
 # few it cites stand for as many of its clients as they can.
+def _strongest(row: tuple) -> tuple:
+    """A row (host, client, path, high, strength, cmd, ts) in the order of _STRONGEST."""
+    return (-row[3], -row[4], -row[5], row[6], row[2])
+
+
 _MEMBERS = ("SELECT path, client FROM (SELECT path, client, high, strength, cmd, ts, row_number() OVER (PARTITION BY "
             "client, high, strength, cmd ORDER BY ts, path) AS turn FROM web_shell_singles WHERE {rolled}) "
             "ORDER BY high DESC, strength DESC, cmd DESC, turn, ts, path LIMIT {limit}")
@@ -222,7 +227,9 @@ _MEMBERS = ("SELECT path, client FROM (SELECT path, client, high, strength, cmd,
 class _Singles:
     """The scripts that were each requested once, as finalize meets them: one row (host, client, path, high, strength,
     cmd, ts) each, held in an in-memory table up to the rule's hot size and then in the rule's disk spill, never
-    released. A row the stage volume refuses is counted per host, never dropped silently."""
+    released. A row the stage volume refuses is counted per host, never dropped silently, and the strongest refused
+    rows of each host (at most ROLLUP) are kept in memory, so a host's refused scripts are reported even when they
+    join no group."""
     COLUMNS = "host TEXT, client TEXT, path TEXT, high INTEGER, strength INTEGER, cmd INTEGER, ts REAL"
     INSERT = "INSERT INTO web_shell_singles VALUES (?,?,?,?,?,?,?)"
     BATCH = 2048
@@ -237,6 +244,7 @@ class _Singles:
         self.full = False
         self.refused: dict[str, int] = {}    # host -> rows the stage volume refused
         self.refused_high: set[str] = set()  # hosts with a refused row whose own lane was high
+        self.kept: dict[str, list[tuple]] = {}  # host -> its strongest refused rows, at most ROLLUP
 
     def add(self, row: tuple) -> None:
         if self.full:
@@ -286,8 +294,13 @@ class _Singles:
             self.refused[row[0]] = self.refused.get(row[0], 0) + 1
             if row[3]:
                 self.refused_high.add(row[0])
+            kept = self.kept.setdefault(row[0], [])
+            kept.append(row)
+            kept.sort(key=_strongest)
+            del kept[self.rule.ROLLUP:]
         self.rule.refuse("singles", "the stage volume refused to hold scripts requested once for grouping at "
-                                    "finalize; they were not reported, and their hosts' groups are lower bounds",
+                                    "finalize; their hosts' groups are lower bounds, and of a host whose refused "
+                                    "scripts join no group only the strongest five are reported, each on its own",
                          len(rows))
 
     def ready(self) -> None:
@@ -404,7 +417,8 @@ class AccessLogWebShell(Playbook):
                  "first answered request, the earliest exact-path write and the first command requests (keyed store, "
                  "hot set over the rule's disk spill); upload-style requests in a disk table; at finalize, one row per "
                  "script requested once, held in memory up to the hot size and then in the disk spill, grouped per "
-                 "host by SQL; never released",
+                 "host by SQL; never released. Rows the stage volume refuses are counted per host, and each host's "
+                 "strongest five refused rows are kept in memory and reported on their own when they join no group",
         "lanes": "high when an upload link and command parameters both hold, or a write request targeted the "
                  "script's own path before it was answered; lead for either alone. With less than 24 h of the "
                  "host's log read before the first answer, only the same client's upload links (another client's is "
@@ -552,11 +566,17 @@ class AccessLogWebShell(Playbook):
                              int(bool(state.commands)), at))
             singles.ready()
             try:
-                (host,) = singles.query("SELECT min(host) FROM web_shell_singles").fetchone()
-                while host is not None:
+                # every host with a held row, and every host whose rows were all refused, in host order
+                refused_hosts = sorted(singles.kept)
+                (held,) = singles.query("SELECT min(host) FROM web_shell_singles").fetchone()
+                while held is not None or refused_hosts:
+                    host = min(h for h in (held, refused_hosts[0] if refused_hosts else None) if h is not None)
                     yield from self._host_singles(singles, host)
-                    (host,) = singles.query("SELECT min(host) FROM web_shell_singles WHERE host>?",
-                                            (host,)).fetchone()
+                    while refused_hosts and refused_hosts[0] <= host:
+                        refused_hosts.pop(0)
+                    if held is not None and held <= host:
+                        (held,) = singles.query("SELECT min(host) FROM web_shell_singles WHERE host>?",
+                                                (host,)).fetchone()
             except sqlite3.OperationalError as exc:
                 # a grouping read whose sort could not get temporary disk: the hunt records the rule as partial
                 raise StateExhausted(f"grouping scripts requested once failed ({exc})") from exc
@@ -583,6 +603,20 @@ class AccessLogWebShell(Playbook):
         # rows the stage volume refused are of unknown clients and evidence: counted into the pool a scan fills, so
         # the group stands for them
         weak_pooled, strong_pooled = weak + refused > self.POOL, strong > self.POOL
+        if refused and not (weak_pooled and weak):
+            # The refused rows join no group: the pool stays at POOL or under (every refused row is then kept), or it
+            # holds refused rows alone, with no held member to cite. The strongest kept are reported on their own, so
+            # a refused write or upload link is never lost to the stage volume.
+            kept = singles.kept.get(host, [])
+            for row in kept:
+                match = self._rebuild(host, row[2])
+                if match is not None:
+                    if refused > len(kept):
+                        match.notes.append(f"{refused} scripts requested once on this host were refused by the stage "
+                                           f"volume before grouping; the strongest {len(kept)} are reported on "
+                                           "their own and the rest are counted in the rule's limits")
+                    yield match
+            refused = 0                      # none of them is in this host's group
         own = [clause for clause, pooled in (("strength<2", weak_pooled), ("strength>=2", strong_pooled))
                if not pooled]
         if own:
@@ -615,7 +649,7 @@ class AccessLogWebShell(Playbook):
         client = (query(f"SELECT client FROM web_shell_singles WHERE {rolled} AND client<>'' LIMIT 1",
                         p).fetchone()[0] if clients == 1 and not unrecorded and not refused else None)
         # a refused row's own lane counts too: the group stands for it
-        high = bool(high) or host in singles.refused_high
+        high = bool(high) or (bool(refused) and host in singles.refused_high)
         yield self._roll_up(host, client, count, clients, unrecorded, len(addresses), high, bool(cmd), cited, named,
                             refused, kinds)
 
