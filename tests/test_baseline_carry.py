@@ -14,7 +14,14 @@ from romulus.evidence.typed import Outcome, TypedEvent, fv
 from romulus.store import schema as tables
 from romulus.store.db import make_engine, migrate
 from romulus.store.repo import Repo
-from tests.cost_support import WriteWork
+from tests.cost_support import WriteWork, reference_cpu
+
+# The CPU (in reference passes of CPU time, `tests.cost_support.reference_cpu`) that a million repeated parent
+# observations, and ten million parent execs, may cost: CPU time is not lengthened by a busy host the way elapsed
+# time is, and a throttled host slows the reference pass alike. They cost about 600 and 1,400; each bound is about
+# twice that, below what writing each record's boot span in its own transaction costs.
+MILLION_OBSERVATIONS_PASSES = 1250
+TEN_MILLION_EXECS_PASSES = 2880
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -400,18 +407,18 @@ def test_parent_observation_compaction_plan_never_scans_the_observation_table():
 def test_a_million_repeated_parent_observations_compact_to_two_run_boundaries():
     repo, store = _store()
 
-    started = time.perf_counter()
+    started = time.process_time()
     written = store.observe_observation_rows(
         (_observed(10, second, "/usr/sbin/nginx") for second in range(1_000_000)),
         chunk_size=100_000,
     )
-    elapsed = time.perf_counter() - started
+    passes = (time.process_time() - started) / reference_cpu()
     retained = repo.baseline_parent_observation_count("hunt")
-    print(f"1m repeated parent observations in {elapsed:.1f}s; retained rows {retained}")
+    print(f"1m repeated parent observations in {passes:.0f} reference passes of CPU; retained rows {retained}")
 
     assert written == 1_000_000
     assert retained == 2
-    assert elapsed < 180
+    assert passes <= MILLION_OBSERVATIONS_PASSES, passes
 
 
 @pytest.mark.slow
@@ -422,12 +429,12 @@ def test_ten_million_exec_history_is_bounded_by_live_pids():
         for index in range(10_000_000):
             yield _row(index % 1000, index, f"/bin/tool-{index % 7}", ppid=(index - 1) % 1000)
 
-    started = time.perf_counter()
+    started = time.process_time()
     maximum = store.observe_rows(history(), chunk_size=100_000)
-    elapsed = time.perf_counter() - started
-    print(f"10m parent execs in {elapsed:.1f}s; max stored live pids {maximum}")
+    passes = (time.process_time() - started) / reference_cpu()
+    print(f"10m parent execs in {passes:.0f} reference passes of CPU; max stored live pids {maximum}")
     assert maximum == 1000 and repo.baseline_parent_count("hunt") == 1000
-    assert elapsed < 180
+    assert passes <= TEN_MILLION_EXECS_PASSES, passes
 
 
 def test_lookup_requires_continuous_observation_from_parent_exec_to_child():
