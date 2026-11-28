@@ -2274,33 +2274,6 @@ def _credential_paths(log: ZeekLog, shape: str) -> list[str]:
     return paths
 
 
-@lru_cache(maxsize=1)
-def credential_field_paths() -> tuple[frozenset[str], frozenset[str]]:
-    """Every record path, in any shape, where a stored Zeek record can have a credential masked, read from the
-    catalog: (paths whose value can be a credential as a whole: a password column, a credential command's arguments
-    and their echo, an LDAP bind argument or search filter, a Redis reply; paths of text that can carry one inside it:
-    a URI, a SIP URI, a host name, a kept original line). A value read without its record (an aggregation bucket's
-    key, say) cannot be scrubbed by its record's log: the first kind is withheld whole, the second masked as text."""
-    whole: set[str] = set(_MALCOLM_PASSWORDS)
-    text: set[str] = set(ORIGINAL_LINES)
-    for log in ZEEK_LOGS:
-        rule = _COMMAND_ARGUMENTS.get(log.name)
-        secret = {*(rule.arguments + rule.echoes if rule else ())}
-        secret.update({"ldap": ("ldap.arguments",), "ldap_search": ("ldap.filter",),
-                       "redis": ("app.reply",)}.get(log.name, ()))
-        textual = {*_URI_FIELDS.get(log.name, ()), *_SIP_FIELDS.get(log.name, ()),
-                   *_HOST_FIELDS.get(log.name, ())} - secret
-        typed = {item.typed for item in log.fields}
-        for shape in log.names:
-            whole.update(_secret_paths(log, shape))
-            for names, bucket in ((secret, whole), (textual, text)):
-                for name in names & typed:
-                    for path in log.spec(name).paths.get(shape, ()):
-                        if not path.startswith("original:"):
-                            bucket.add(path[:-3] if path.endswith((":ns", ":ms")) else path)
-    return frozenset(whole), frozenset(text - whole)
-
-
 def _fail_closed(src: dict, logs: list[ZeekLog], shapes: tuple[str, ...], record: ZeekRecord, depth: int) -> dict:
     """A record whose credentials cannot be decided (its typed path could not read it, its shipper cannot be told, or
     its log is not declared): every field of its candidate logs that can hold one is masked."""

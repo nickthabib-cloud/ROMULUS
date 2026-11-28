@@ -25,9 +25,10 @@ from romulus.agent.tools import QuerySourceRequest
 from romulus.config import Settings, redact_text
 from romulus.detect.packet_preview import WITHHELD, Masker
 from romulus.detect.registry import bind_windows_site, fresh_direct_pack
+from romulus.evidence.credential_fields import credential_field
 from romulus.evidence.normalize import normalize_hits
 from romulus.evidence.raw_citation import build_raw_record, raw_record_view
-from romulus.evidence.raw_scrub import clean_source, credential_field
+from romulus.evidence.raw_scrub import clean_source
 from romulus.evidence.zeek import STORED_SECRET
 from romulus.hunt.pivot import (
     _AGENT_CAP_EXPLAINED,

@@ -10,8 +10,8 @@ import pytest
 
 from romulus.config import Settings
 from romulus.evidence.arkime_protocols import _CREDENTIAL_HEADERS
-from romulus.evidence.raw_scrub import credential_field
-from romulus.evidence.zeek import ZEEK_LOGS, _credential_paths, credential_field_paths
+from romulus.evidence.credential_fields import credential_field, zeek_credential_paths
+from romulus.evidence.zeek import ZEEK_LOGS, _credential_paths
 from romulus.hunt.agent_query import WITHHELD_MEANING, SourceQueryRunner
 from romulus.sources.es import SourceError
 from tests.fixtures import zeek_logs as zl
@@ -113,7 +113,7 @@ def test_every_field_a_scrubber_masks_is_withheld_or_masked_when_read_without_it
                  "suricata.eve.ldap.request.bind_request.password", "zeek.http.post_password_plain"):
         assert credential_field(path) == "whole", path
     assert credential_field("dns.question.name") is None and credential_field("event.code") is None
-    whole, text = credential_field_paths()
+    whole, text = zeek_credential_paths()
     assert whole and text and not whole & text
 
 

@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-import romulus.agent.assessment as assessment
+from romulus.agent import assessment
 from romulus.agent.assessment import _assessment_input, _dumped, _SerializedSize
 from romulus.agent.provider.base import estimate_tokens
 from romulus.store.db import make_engine, migrate
@@ -62,7 +62,7 @@ def _serialized(monkeypatch, findings: int, budget: int) -> tuple[int, dict]:
 
 
 def test_trimming_serializes_each_card_once(monkeypatch):
-    full_chars, full = _serialized(monkeypatch, 400, 10_000_000)
+    _chars, full = _serialized(monkeypatch, 400, 10_000_000)
     assert len(full["incidents"]) == 400 and "omitted" not in full
     size = len(_dumped(full))
     # a budget that keeps a tenth of the cards: about 360 cards are removed one at a time
