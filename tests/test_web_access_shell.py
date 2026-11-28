@@ -451,7 +451,7 @@ def test_a_roll_up_counts_its_members_by_evidence():
     [roll] = out
     assert roll.proposed_lane == "high" and "66 distinct scripts" in roll.claim and "26 different clients" in roll.claim
     assert ("By evidence, of the 66 counted: 6 followed a 2xx write to its own path; 60 followed an upload-style "
-            "request from another client.") in roll.claim
+            "request not shown to be the same client's.") in roll.claim
     assert any("for the 6 that followed a 2xx write to their own path, the write may have put the script there"
                in note for note in roll.notes)
     # the strongest are cited first: the five cited are writes and their answers
@@ -660,8 +660,9 @@ def test_an_upload_and_a_script_that_record_no_client_are_never_called_the_same_
                           req(3, "/uploads/s.php?cmd=whoami", src=None)]
     _rule, [m] = run(events)
     clean([m])
-    assert m.proposed_lane == "high" and "another client (unrecorded) sent an upload-style request" in m.claim
-    assert "the same client" not in m.claim
+    assert m.proposed_lane == "high" and ("the upload records no client, so whether it came from the same client is "
+                                          "unknown") in m.claim
+    assert "the same client sent" not in m.claim and "another client" not in m.claim
 
 
 def test_a_refused_high_member_keeps_the_roll_up_high(monkeypatch):
@@ -681,11 +682,24 @@ def test_a_refused_high_member_keeps_the_roll_up_high(monkeypatch):
     rule = _TinyHot()
     out, held = run_on(rule, history() + leads + put)
     clean(out)
-    [roll] = out
-    assert held == 0 and roll.group_key == '["web01", "clients"]' and roll.proposed_lane == "high"
+    # the refused write keeps its own high finding, as without the refusal; the group of leads stays a lead, its
+    # cited records all leads, and counts the other refused scripts
+    assert held == 0 and [(m.group_key, m.proposed_lane) for m in out] == [
+        ('["web01", "/uploads/z.jsp"]', "high"), ('["web01", "clients"]', "lead")]
+    own, roll = out
+    assert "the write targeted the script itself" in own.claim
     assert "at least 4 distinct scripts" in roll.claim and {e.get("http.request.method") for e in roll.events} == {
         "GET"}
-    assert any(note.startswith("3 further script(s) requested once on this host were not held") for note in roll.notes)
+    assert any(note.startswith("2 further script(s) requested once on this host were not held") for note in roll.notes)
+    # a refused high member beyond the ones reported on their own still keeps the group high, and the notes say so
+    many = [req(50 + i, f"/uploads/b{i}.php?cmd=id", src=f"198.51.100.{i + 40}") for i in range(7)]
+    rule = _TinyHot()
+    out, _held = run_on(rule, history() + leads + [req(49, "/upload.php", method="POST", src=EDITOR)] + many)
+    clean(out)
+    roll = next(m for m in out if m.group_key == '["web01", "clients"]')
+    assert [m.proposed_lane for m in out if m.group_key != '["web01", "clients"]'] == ["high"] * 5
+    assert roll.proposed_lane == "high" and any(
+        "2 of them were at the high lane by their own evidence" in note for note in roll.notes)
 
 
 def test_each_host_is_grouped_on_its_own():
@@ -734,3 +748,62 @@ def test_a_host_whose_scripts_were_all_refused_still_reports_them(monkeypatch):
     assert [m.group_key for m in web03] == [f'["web03", "/uploads/m{i}.php"]' for i in range(5)]
     assert all(any(note.startswith("8 scripts requested once on this host were refused") for note in m.notes)
                for m in web03)
+
+
+@pytest.mark.parametrize("commands, lane", [(False, "lead"), (True, "high")])
+def test_short_history_keeps_an_upload_link_where_a_request_records_no_client(commands, lane):
+    """With less than a day of the host's log read, an upload is linked only when it may be the same client's: a
+    request that records no client may be, so the link is kept and called neither the same nor another client's."""
+    query = ("?cmd=id", "?cmd=whoami") if commands else ("", "")
+    events = [req(0, "/upload.php", method="POST", src=None), req(1, f"/uploads/s.php{query[0]}", src=None),
+              req(2, f"/uploads/s.php{query[1]}", src=None)]
+    rule, out = run(events)
+    clean(out)
+    [m] = out
+    assert m.proposed_lane == lane and "records no client" in m.claim
+    assert "the same client sent" not in m.claim and "another client" not in m.claim
+    assert "whether it came from the same client is unknown" in m.claim
+    assert not any("short_history" in r or "were not linked" in r for r in rule.limit_reasons())
+    _rule, backward = run(list(reversed(events)))
+    assert [(b.group_key, b.proposed_lane) for b in backward] == [(m.group_key, m.proposed_lane)]
+
+
+@pytest.mark.parametrize("upload_src, script_src", [(None, ATTACKER), ("198.51.100.9", None)])
+def test_short_history_keeps_an_upload_link_when_either_side_records_no_client(upload_src, script_src):
+    events = [req(0, "/upload.php", method="POST", src=upload_src), req(1, "/uploads/s.php?cmd=id", src=script_src),
+              req(2, "/uploads/s.php?cmd=whoami", src=script_src)]
+    _rule, out = run(events)
+    clean(out)
+    [m] = out
+    assert m.proposed_lane == "high" and "whether it came from the same client is unknown" in m.claim
+
+
+def test_a_refused_write_is_reported_on_its_own_even_when_the_refused_rows_join_a_group(monkeypatch):
+    """The stage volume refuses rows past the hot set while a scan fills the weak pool: a refused script linked by a
+    write to its own path keeps its own high finding, and a refused high member is never folded into a group whose
+    cited records are all leads."""
+    from romulus.detect import bounded
+    original = bounded.Spill.write
+
+    def write(self, sql, rows, **kwargs):
+        if sql.startswith("INSERT INTO web_shell_singles"):
+            raise bounded.StateExhausted("the stage volume is at its reserve")
+        return original(self, sql, rows, **kwargs)
+    monkeypatch.setattr(bounded.Spill, "write", write)
+    leads = [req(10 + i, f"/uploads/a{i}.php?cmd=id", src=f"198.51.100.{i + 1}") for i in range(6)]
+    upload = [req(30, "/upload.php", method="POST", src=EDITOR)]
+    linked = [req(31 + i, f"/uploads/b{i}.php?cmd=id", src=f"198.51.100.{i + 20}") for i in range(2)]
+    put = [req(40, "/uploads/z.jsp", method="PUT", status=201, src="203.0.113.9"),
+           req(41, "/uploads/z.jsp", src="203.0.113.9")]
+    rule = _TinyHot()
+    out, held = run_on(rule, history() + leads + upload + linked + put)
+    clean(out)
+    assert held == 0
+    lanes = {m.group_key: m.proposed_lane for m in out}
+    assert lanes == {'["web01", "/uploads/z.jsp"]': "high", '["web01", "/uploads/b0.php"]': "high",
+                     '["web01", "/uploads/b1.php"]': "high", '["web01", "clients"]': "lead"}
+    roll = next(m for m in out if m.group_key == '["web01", "clients"]')
+    assert "at least 4 distinct scripts" in roll.claim
+    assert any(note.startswith("2 further script(s) requested once on this host were not held") for note in roll.notes)
+    z = next(m for m in out if m.group_key == '["web01", "/uploads/z.jsp"]')
+    assert "the write targeted the script itself" in z.claim and "PUT" in {e.get("http.request.method") for e in z.events}

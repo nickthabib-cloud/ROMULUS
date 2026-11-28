@@ -243,7 +243,7 @@ class _Singles:
         self.buffer: list[tuple] = []
         self.full = False
         self.refused: dict[str, int] = {}    # host -> rows the stage volume refused
-        self.refused_high: set[str] = set()  # hosts with a refused row whose own lane was high
+        self.refused_high: dict[str, int] = {}  # host -> refused rows whose own lane was high
         self.kept: dict[str, list[tuple]] = {}  # host -> its strongest refused rows, at most ROLLUP
 
     def add(self, row: tuple) -> None:
@@ -293,14 +293,17 @@ class _Singles:
         for row in rows:
             self.refused[row[0]] = self.refused.get(row[0], 0) + 1
             if row[3]:
-                self.refused_high.add(row[0])
+                self.refused_high[row[0]] = self.refused_high.get(row[0], 0) + 1
             kept = self.kept.setdefault(row[0], [])
             kept.append(row)
             kept.sort(key=_strongest)
             del kept[self.rule.ROLLUP:]
         self.rule.refuse("singles", "the stage volume refused to hold scripts requested once for grouping at "
-                                    "finalize; their hosts' groups are lower bounds, and of a host whose refused "
-                                    "scripts join no group only the strongest five are reported, each on its own",
+                                    "finalize; their hosts' groups are lower bounds; of each host's strongest five "
+                                    "refused scripts, those linked by a write to their own path or their own "
+                                    "client's upload, or at the high lane beside a group with no high member, are "
+                                    "reported each on its own, and all five are when the refused scripts join no "
+                                    "group",
                          len(rows))
 
     def ready(self) -> None:
@@ -389,7 +392,8 @@ class AccessLogWebShell(Playbook):
                     "clients that each requested five or fewer requested more than five in all of one kind (kinds: "
                     "linked by a write to the script's own path or its own client's upload; linked only by another "
                     "client's upload or a command parameter). Requests that record no client are pooled by their "
-                    "kind, never counted as one client, and never linked to an upload as the same client's",
+                    "kind, never counted as one client, and an upload linked across them is called neither the same "
+                    "client's nor another's",
         "telemetry": "http_access only (Apache/nginx/IIS access logs: url.original, http.request.method, "
                      "http.response.status_code, source.ip, host). Present in the lab profile. Request bodies, "
                      "content types and response sizes are not typed: multipart uploads are recognised by their "
@@ -418,11 +422,14 @@ class AccessLogWebShell(Playbook):
                  "hot set over the rule's disk spill); upload-style requests in a disk table; at finalize, one row per "
                  "script requested once, held in memory up to the hot size and then in the disk spill, grouped per "
                  "host by SQL; never released. Rows the stage volume refuses are counted per host, and each host's "
-                 "strongest five refused rows are kept in memory and reported on their own when they join no group",
+                 "strongest five refused rows are kept in memory: those linked by a write to their own path or their "
+                 "own client's upload are reported on their own, the high ones too beside a group with no high "
+                 "member, and all of them when they join no group",
         "lanes": "high when an upload link and command parameters both hold, or a write request targeted the "
                  "script's own path before it was answered; lead for either alone. With less than 24 h of the "
-                 "host's log read before the first answer, only the same client's upload links (another client's is "
-                 "named on coverage as not linked). Severity high: a web shell is remote command execution on the "
+                 "host's log read before the first answer, only an upload that may be the same client's links (the "
+                 "same recorded client, or either request records no client); another recorded client's is named "
+                 "on coverage as not linked. Severity high: a web shell is remote command execution on the "
                  "server",
     }
 
@@ -529,18 +536,25 @@ class AccessLogWebShell(Playbook):
         event = expand_event(blob)
         return event.model_copy(update={"caveats": [*event.caveats, COMPACT_CITATION_NOTE]})
 
+    # How an upload's client relates to a script's first answer's: the same recorded client, unknown (either request
+    # records no client, so it may or may not be the same), or another recorded client.
+    SAME, UNKNOWN, OTHER = 2, 1, 0
+
     def _upload_before(self, host: str, path: str, client: str, first: float):
         """The upload-style request on `host`, to another path than the script's own (a write to the script itself is
-        its own link), closest before `first` within the window, preferring the same client: (its compact citation, same
-        client) or None. Two requests that record no client are never called the same client's."""
+        its own link), closest before `first` within the window, preferring the same client, then one whose relation
+        is unknown: (its compact citation, SAME/UNKNOWN/OTHER) or None. Requests that record no client are never
+        called the same client's, nor another client's."""
         if not self._uploads_ready:
             return None
+        relation = "CASE WHEN src=:client AND src<>'' THEN 2 WHEN src='' OR :client='' THEN 1 ELSE 0 END"
         # read at finalize only, after its first statement wrote every buffered upload row: read the table directly
         row = self._uploads().db.execute(
-            "SELECT blob, src=? AND src<>'' FROM uploads WHERE host=? AND path<>? AND ts>=? AND ts<=? "
-            "ORDER BY src=? AND src<>'' DESC, ts DESC, id LIMIT 1",
-            (client, host, path, first - self.UPLOAD_WINDOW.total_seconds(), first, client)).fetchone()
-        return (row[0], bool(row[1])) if row else None
+            f"SELECT blob, {relation} FROM uploads WHERE host=:host AND path<>:path AND ts>=:start AND ts<=:first "
+            f"ORDER BY {relation} DESC, ts DESC, id LIMIT 1",
+            {"client": client, "host": host, "path": path, "start": first - self.UPLOAD_WINDOW.total_seconds(),
+             "first": first}).fetchone()
+        return (row[0], int(row[1])) if row else None
 
     def finalize(self):
         if self._uploads_ready:
@@ -561,7 +575,8 @@ class AccessLogWebShell(Playbook):
                 if self._used(state):
                     yield self._decided(host, path, state, first, upload, write)
                     continue
-                strength = 3 if write is not None else 2 if upload is not None and upload[1] else int(bool(upload))
+                strength = (3 if write is not None else 2 if upload is not None and upload[1] == self.SAME
+                            else int(upload is not None))
                 singles.add((str(host), client, str(path), int(self._high(upload, write, state.commands)), strength,
                              int(bool(state.commands)), at))
             singles.ready()
@@ -599,24 +614,37 @@ class AccessLogWebShell(Playbook):
                  "HAVING count(*)<=:n))")
         weak, strong = query(f"SELECT coalesce(sum(strength<2), 0), coalesce(sum(strength>=2), 0) FROM "
                              f"web_shell_singles WHERE host=:host AND {light}", p).fetchone()
-        refused = singles.refused.get(host, 0)
-        # rows the stage volume refused are of unknown clients and evidence: counted into the pool a scan fills, so
-        # the group stands for them
+        total = refused = singles.refused.get(host, 0)
+        refused_high = singles.refused_high.get(host, 0)
+        kept = list(singles.kept.get(host, []))
+
+        def alone(rows):
+            """Report refused rows each on its own: they leave the counts the group stands for."""
+            nonlocal refused, refused_high
+            for row in rows:
+                kept.remove(row)
+                refused -= 1
+                refused_high -= row[3]
+                match = self._rebuild(host, row[2])
+                if match is not None:
+                    if total > 1:
+                        match.notes.append(f"{total} scripts requested once on this host were refused by the stage "
+                                           "volume before grouping; this one is reported on its own for its "
+                                           "evidence, and the others are reported on their own, grouped or counted "
+                                           "in the rule's limits")
+                    yield match
+        # A refused row's evidence is known: one linked by a write to its own path or its own client's upload is
+        # reported on its own, as a held one would be (a scan never pulls those into its group).
+        yield from alone([row for row in kept if row[4] >= 2])
+        # the other refused rows are of unknown clients: counted into the pool a scan fills, so the group stands
+        # for them
         weak_pooled, strong_pooled = weak + refused > self.POOL, strong > self.POOL
         if refused and not (weak_pooled and weak):
             # The refused rows join no group: the pool stays at POOL or under (every refused row is then kept), or it
             # holds refused rows alone, with no held member to cite. The strongest kept are reported on their own, so
-            # a refused write or upload link is never lost to the stage volume.
-            kept = singles.kept.get(host, [])
-            for row in kept:
-                match = self._rebuild(host, row[2])
-                if match is not None:
-                    if refused > len(kept):
-                        match.notes.append(f"{refused} scripts requested once on this host were refused by the stage "
-                                           f"volume before grouping; the strongest {len(kept)} are reported on "
-                                           "their own and the rest are counted in the rule's limits")
-                    yield match
-            refused = 0                      # none of them is in this host's group
+            # a refused upload link or command is never lost to the stage volume.
+            yield from alone(list(kept))
+            refused = refused_high = 0       # none of them is in this host's group
         own = [clause for clause, pooled in (("strength<2", weak_pooled), ("strength>=2", strong_pooled))
                if not pooled]
         if own:
@@ -648,18 +676,23 @@ class AccessLogWebShell(Playbook):
         named = [path for path, _ in members[:self.ROLLUP_NAMED]]
         client = (query(f"SELECT client FROM web_shell_singles WHERE {rolled} AND client<>'' LIMIT 1",
                         p).fetchone()[0] if clients == 1 and not unrecorded and not refused else None)
+        if refused_high and not high:
+            # A refused high row would make a group high that no cited record supports: the strongest refused high
+            # rows are reported on their own instead, and only refused high rows beyond them still count for the
+            # group, which its notes then say.
+            yield from alone([row for row in kept if row[3]])
         # a refused row's own lane counts too: the group stands for it
-        high = bool(high) or (bool(refused) and host in singles.refused_high)
+        high = bool(high) or refused_high > 0
         yield self._roll_up(host, client, count, clients, unrecorded, len(addresses), high, bool(cmd), cited, named,
-                            refused, kinds)
+                            refused, kinds, refused_high)
 
     # What linked each script requested once, by the `strength` held for it, strongest first.
     _KINDS = ((3, "followed a 2xx write to its own path"), (2, "followed an upload-style request from the same client"),
-              (1, "followed an upload-style request from another client"),
+              (1, "followed an upload-style request not shown to be the same client's"),
               (0, "rest on a command in a query parameter alone"))
 
     def _roll_up(self, host, client, count, clients, unrecorded, addresses, high, cmd, cited, named, refused,
-                 kinds) -> Match:
+                 kinds, refused_high=0) -> Match:
         least = "at least " if refused else ""
         evidence = "; ".join(f"{kinds[k]} {text}" for k, text in self._KINDS if kinds.get(k))
         evidence = f" By evidence, of the {count} counted: {evidence}."
@@ -696,7 +729,9 @@ class AccessLogWebShell(Playbook):
                   "number more than five; requests that record no client are of those other clients")]
         if refused:
             notes.append(f"{refused} further script(s) requested once on this host were not held for grouping (the "
-                         "stage volume refused them), so they are not counted or named here")
+                         "stage volume refused them), so they are not counted or named here"
+                         + (f"; {refused_high} of them were at the high lane by their own evidence, and the group's "
+                            "lane counts them" if refused_high else ""))
         attack = ("T1505.003", "T1190") + (("T1059",) if cmd else ())
         return Match(self.id, claim, self.claim_type, evs, [p for m in cited for p in m.predicate],
                      evs[0].ts if evs else None, self.severity, "high" if high else "lead", "medium",
@@ -731,10 +766,11 @@ class AccessLogWebShell(Playbook):
         first = self._event(earliest[1])
         client = str(first.get("source.ip") or first.get("source.host") or "")
         upload = self._upload_before(host, path, client, earliest[0]) if state.directory else None
-        if upload is not None and not upload[1] and not self._history_read(host, first):
+        if upload is not None and upload[1] == self.OTHER and not self._history_read(host, first):
             # With less than a day of the host's log behind it, a script's first answer is often just the first
-            # request the hunt read (a resizer at the window's start); another client's upload before it is then
-            # no link. The same client's is kept.
+            # request the hunt read (a resizer at the window's start); another recorded client's upload before it is
+            # then no link. The same client's is kept, and so is one where either request records no client: it may
+            # be the same client's.
             upload = None
             if note:
                 self.note_limit("short_history", "an upload-style request from another client preceded a script's "
@@ -793,12 +829,20 @@ class AccessLogWebShell(Playbook):
                       f"targeted the script itself.")
             cited.append(write)
         if upload is not None and (write is None or upload[0].id != write.id):
-            event, same = upload
+            event, relation = upload
             gap = (first.ts - event.ts).total_seconds() / 60
-            who = "the same client" if same else (f"another client ({event.get('source.ip') or 'unrecorded'})")
-            claim += (f" {gap:.0f} minute(s) before the first answer, {who} sent an upload-style request, "
-                      f"{event.get('http.request.method')} {show(request_path(event.get('url.original')))} (status "
-                      f"{event.get('http.response.status_code')}).")
+            sent = (f"an upload-style request, {event.get('http.request.method')} "
+                    f"{show(request_path(event.get('url.original')))} (status {event.get('http.response.status_code')})")
+            sender = show(event.get("source.ip") or event.get("source.host") or "")
+            if relation == self.SAME:
+                claim += f" {gap:.0f} minute(s) before the first answer, the same client sent {sent}."
+            elif relation == self.OTHER:
+                claim += f" {gap:.0f} minute(s) before the first answer, another client ({sender}) sent {sent}."
+            else:
+                why = ("the upload records no client" if not sender else
+                       f"the upload came from {sender} and the first answer records no client")
+                claim += (f" {gap:.0f} minute(s) before the first answer, the server answered {sent}; {why}, so "
+                          "whether it came from the same client is unknown.")
             cited.append(event)
         if commands:
             shown = commands[0]
