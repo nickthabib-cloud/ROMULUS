@@ -296,7 +296,9 @@ class _Singles:
                 self.refused_high[row[0]] = self.refused_high.get(row[0], 0) + 1
             kept = self.kept.setdefault(row[0], [])
             kept.append(row)
-            kept.sort(key=_strongest)
+            # a row linked by a write to its own path or its own client's upload is kept before any other, so a
+            # scan's refused high rows never push it out of what is reported on its own
+            kept.sort(key=lambda kept_row: (kept_row[4] < 2, *_strongest(kept_row)))
             del kept[self.rule.ROLLUP:]
         self.rule.refuse("singles", "the stage volume refused to hold scripts requested once for grouping at "
                                     "finalize; their hosts' groups are lower bounds; of each host's strongest five "
@@ -636,15 +638,31 @@ class AccessLogWebShell(Playbook):
         # A refused row's evidence is known: one linked by a write to its own path or its own client's upload is
         # reported on its own, as a held one would be (a scan never pulls those into its group).
         yield from alone([row for row in kept if row[4] >= 2])
-        # the other refused rows are of unknown clients: counted into the pool a scan fills, so the group stands
-        # for them
-        weak_pooled, strong_pooled = weak + refused > self.POOL, strong > self.POOL
-        if refused and not (weak_pooled and weak):
-            # The refused rows join no group: the pool stays at POOL or under (every refused row is then kept), or it
-            # holds refused rows alone, with no held member to cite. The strongest kept are reported on their own, so
-            # a refused upload link or command is never lost to the stage volume.
-            yield from alone(list(kept))
-            refused = refused_high = 0       # none of them is in this host's group
+        heavy = ("client IN (SELECT client FROM web_shell_singles WHERE host=:host AND client<>'' GROUP BY client "
+                 "HAVING count(*)>:n)")
+        while True:
+            # the other refused rows are of unknown clients: counted into the pool a scan fills, so the group stands
+            # for them
+            weak_pooled, strong_pooled = weak + refused > self.POOL, strong > self.POOL
+            if refused and not (weak_pooled and weak):
+                # The refused rows join no group: the pool stays at POOL or under (every refused row is then kept), or
+                # it holds refused rows alone, with no held member to cite. The strongest kept are reported on their
+                # own, so a refused upload link or command is never lost to the stage volume.
+                yield from alone(list(kept))
+                refused = refused_high = 0   # none of them is in this host's group
+                continue
+            pools = [clause for clause, pooled in (("strength<2", weak_pooled), ("strength>=2", strong_pooled))
+                     if pooled]
+            if refused_high and any(row[3] for row in kept):
+                (held_high,) = query(f"SELECT max(high) FROM web_shell_singles WHERE host=:host AND "
+                                     f"({' OR '.join([heavy, *pools])})", p).fetchone()
+                if not held_high:
+                    # A refused high row would make a group high that no cited record supports: the refused high
+                    # rows kept are reported on their own instead, and the pools are decided again without them.
+                    # Refused high rows beyond them still count for the group, which its notes then say.
+                    yield from alone([row for row in kept if row[3]])
+                    continue
+            break
         own = [clause for clause, pooled in (("strength<2", weak_pooled), ("strength>=2", strong_pooled))
                if not pooled]
         if own:
@@ -653,10 +671,6 @@ class AccessLogWebShell(Playbook):
                 match = self._rebuild(host, path)
                 if match is not None:
                     yield match
-        heavy = ("client IN (SELECT client FROM web_shell_singles WHERE host=:host AND client<>'' GROUP BY client "
-                 "HAVING count(*)>:n)")
-        pools = [clause for clause, pooled in (("strength<2", weak_pooled), ("strength>=2", strong_pooled))
-                 if pooled]
         rolled = f"host=:host AND ({' OR '.join([heavy, *pools])})"
         count, clients, unrecorded, high, cmd = query(
             f"SELECT count(*), count(DISTINCT nullif(client, '')), coalesce(sum(client=''), 0), max(high), max(cmd) "
@@ -676,11 +690,6 @@ class AccessLogWebShell(Playbook):
         named = [path for path, _ in members[:self.ROLLUP_NAMED]]
         client = (query(f"SELECT client FROM web_shell_singles WHERE {rolled} AND client<>'' LIMIT 1",
                         p).fetchone()[0] if clients == 1 and not unrecorded and not refused else None)
-        if refused_high and not high:
-            # A refused high row would make a group high that no cited record supports: the strongest refused high
-            # rows are reported on their own instead, and only refused high rows beyond them still count for the
-            # group, which its notes then say.
-            yield from alone([row for row in kept if row[3]])
         # a refused row's own lane counts too: the group stands for it
         high = bool(high) or refused_high > 0
         yield self._roll_up(host, client, count, clients, unrecorded, len(addresses), high, bool(cmd), cited, named,
@@ -839,10 +848,10 @@ class AccessLogWebShell(Playbook):
             elif relation == self.OTHER:
                 claim += f" {gap:.0f} minute(s) before the first answer, another client ({sender}) sent {sent}."
             else:
-                why = ("the upload records no client" if not sender else
-                       f"the upload came from {sender} and the first answer records no client")
-                claim += (f" {gap:.0f} minute(s) before the first answer, the server answered {sent}; {why}, so "
-                          "whether it came from the same client is unknown.")
+                why = ("the upload records no client, so which client sent it is unknown" if not sender else
+                       f"it came from {sender} and the first answer records no client, so whether one client sent "
+                       "both is unknown")
+                claim += f" {gap:.0f} minute(s) before the first answer, the server answered {sent}; {why}."
             cited.append(event)
         if commands:
             shown = commands[0]

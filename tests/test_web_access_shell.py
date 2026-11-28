@@ -660,9 +660,8 @@ def test_an_upload_and_a_script_that_record_no_client_are_never_called_the_same_
                           req(3, "/uploads/s.php?cmd=whoami", src=None)]
     _rule, [m] = run(events)
     clean([m])
-    assert m.proposed_lane == "high" and ("the upload records no client, so whether it came from the same client is "
-                                          "unknown") in m.claim
-    assert "the same client sent" not in m.claim and "another client" not in m.claim
+    assert m.proposed_lane == "high" and "the upload records no client, so which client sent it is unknown" in m.claim
+    assert "the same client" not in m.claim and "another client" not in m.claim
 
 
 def test_a_refused_high_member_keeps_the_roll_up_high(monkeypatch):
@@ -761,8 +760,8 @@ def test_short_history_keeps_an_upload_link_where_a_request_records_no_client(co
     clean(out)
     [m] = out
     assert m.proposed_lane == lane and "records no client" in m.claim
-    assert "the same client sent" not in m.claim and "another client" not in m.claim
-    assert "whether it came from the same client is unknown" in m.claim
+    assert "the same client" not in m.claim and "another client" not in m.claim
+    assert "the upload records no client, so which client sent it is unknown" in m.claim
     assert not any("short_history" in r or "were not linked" in r for r in rule.limit_reasons())
     _rule, backward = run(list(reversed(events)))
     assert [(b.group_key, b.proposed_lane) for b in backward] == [(m.group_key, m.proposed_lane)]
@@ -775,7 +774,10 @@ def test_short_history_keeps_an_upload_link_when_either_side_records_no_client(u
     _rule, out = run(events)
     clean(out)
     [m] = out
-    assert m.proposed_lane == "high" and "whether it came from the same client is unknown" in m.claim
+    assert m.proposed_lane == "high" and "the same client" not in m.claim and "another client" not in m.claim
+    assert ("the upload records no client, so which client sent it is unknown" if upload_src is None else
+            "it came from 198.51.100.9 and the first answer records no client, so whether one client sent both is "
+            "unknown") in m.claim
 
 
 def test_a_refused_write_is_reported_on_its_own_even_when_the_refused_rows_join_a_group(monkeypatch):
@@ -807,3 +809,51 @@ def test_a_refused_write_is_reported_on_its_own_even_when_the_refused_rows_join_
     assert any(note.startswith("2 further script(s) requested once on this host were not held") for note in roll.notes)
     z = next(m for m in out if m.group_key == '["web01", "/uploads/z.jsp"]')
     assert "the write targeted the script itself" in z.claim and "PUT" in {e.get("http.request.method") for e in z.events}
+
+
+def test_a_scans_refused_high_rows_never_push_out_a_refused_own_upload_link(monkeypatch):
+    """Of a host's refused rows only the strongest five are kept in memory: one linked by its own client's upload is
+    kept before a scan's refused high rows (another client's upload and a command), so it keeps its own finding."""
+    from romulus.detect import bounded
+    original = bounded.Spill.write
+
+    def write(self, sql, rows, **kwargs):
+        if sql.startswith("INSERT INTO web_shell_singles"):
+            raise bounded.StateExhausted("the stage volume is at its reserve")
+        return original(self, sql, rows, **kwargs)
+    monkeypatch.setattr(bounded.Spill, "write", write)
+    scan = [req(10 + i * 0.1, f"/uploads/p{i:02d}.php?cmd=id", src=f"198.51.100.{i + 1}") for i in range(10)]
+    own = [req(30, "/upload.php", method="POST", src="203.0.113.77"), req(31, "/uploads/z_own.php", src="203.0.113.77")]
+    rule = _TinyHot()
+    out, held = run_on(rule, history() + live_upload() + scan + own)
+    clean(out)
+    assert held == 0 and rule.capped == 7
+    lanes = {m.group_key: m.proposed_lane for m in out}
+    assert lanes == {'["web01", "/uploads/z_own.php"]': "lead", '["web01", "clients"]': "high"}
+    mine = next(m for m in out if m.group_key == '["web01", "/uploads/z_own.php"]')
+    assert "the same client sent an upload-style request, POST /upload.php (status 200)" in mine.claim
+    roll = next(m for m in out if m.group_key == '["web01", "clients"]')
+    assert any(note.startswith("6 further script(s) requested once on this host were not held") for note in roll.notes)
+    assert "/uploads/z_own.php" not in named_in(roll)
+
+
+def test_refused_high_rows_reported_on_their_own_leave_a_small_pool_ungrouped(monkeypatch):
+    """Four held leads and two refused high rows: the high rows are reported on their own, and the pool is decided
+    again without them, so four leads keep their own findings rather than forming a group of five or fewer."""
+    from romulus.detect import bounded
+    original = bounded.Spill.write
+
+    def write(self, sql, rows, **kwargs):
+        if sql.startswith("INSERT INTO web_shell_singles"):
+            raise bounded.StateExhausted("the stage volume is at its reserve")
+        return original(self, sql, rows, **kwargs)
+    monkeypatch.setattr(bounded.Spill, "write", write)
+    leads = [req(10 + i, f"/uploads/a{i}.php?cmd=id", src=f"198.51.100.{i + 1}") for i in range(4)]
+    linked = [req(31 + i, f"/uploads/b{i}.php?cmd=id", src=f"198.51.100.{i + 20}") for i in range(2)]
+    rule = _TinyHot()
+    out, held = run_on(rule, history() + leads + [req(30, "/upload.php", method="POST", src=EDITOR)] + linked)
+    clean(out)
+    assert held == 0 and rule.capped == 2
+    assert sorted((m.group_key, m.proposed_lane) for m in out) == sorted(
+        [(f'["web01", "/uploads/a{i}.php"]', "lead") for i in range(4)]
+        + [(f'["web01", "/uploads/b{i}.php"]', "high") for i in range(2)])
