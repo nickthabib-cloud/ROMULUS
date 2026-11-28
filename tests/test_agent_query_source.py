@@ -702,3 +702,25 @@ def test_a_query_that_would_widen_or_script_the_search_is_refused_and_never_sent
     result = _query(_box(client), **arguments)
     assert result["status"] == "refused", result
     assert client.calls == []
+
+
+@pytest.mark.parametrize("query", [
+    {"query_string": {"query": "a:x", "rewrite": ["constant_score"]}},
+    {"query_string": {"query": "a:x", "rewrite": {"x": 1}}},
+    {"match": {"a": {"query": "x", "fuzzy_rewrite": {"x": 1}}}},
+    {"prefix": {"a": {"value": "x", "rewrite": ["constant_score"]}}},
+])
+def test_a_rewrite_that_is_not_one_value_is_refused_never_a_validator_failure(query):
+    with pytest.raises(aq.QueryRefused) as refused:
+        aq.validate_es_query(query, None, None, 1, None, window_seconds=3600)
+    assert refused.value.code in ("rewrite_not_allowed", "bad_shape")
+
+
+@pytest.mark.parametrize("order", ["_script", "script", "ASC", 1])
+def test_a_composite_source_orders_asc_or_desc_only(order):
+    aggs = {"c": {"composite": {"sources": [{"s": {"terms": {"field": "a", "order": order}}}]}}}
+    with pytest.raises(aq.QueryRefused) as refused:
+        aq.validate_es_query(None, aggs, None, 0, None, window_seconds=3600)
+    assert refused.value.code == "bad_shape" and refused.value.path.endswith(".order")
+    aq.validate_es_query(None, {"c": {"composite": {"sources": [{"s": {"terms": {"field": "a", "order": "desc"}}}]}}},
+                         None, 0, None, window_seconds=3600)

@@ -257,7 +257,8 @@ def _option_limits(body: dict, path: str) -> None:
         if key in body:
             _int(body[key], f"{path}.{key}", 1, MAX_EXPANSIONS)
     for key in ("rewrite", "fuzzy_rewrite"):
-        if key in body and body[key] not in CONSTANT_REWRITES:
+        # checked as a string first: a list or object here is refused, never looked up in the set
+        if key in body and (not isinstance(body[key], str) or body[key] not in CONSTANT_REWRITES):
             _refuse(f"{path}.{key}", "rewrite_not_allowed",
                     f"{key} takes a constant-score form only: {', '.join(sorted(CONSTANT_REWRITES))}")
 
@@ -554,6 +555,9 @@ def _agg_body(kind: str, body: dict, at: str, window_seconds: float) -> int:
                             kind_name)
             _field(options, f"{at}.sources[{index}].{name}.{kind_name}")
             _scalars(options, options.keys(), f"{at}.sources[{index}].{name}.{kind_name}")
+            if options.get("order", "asc") not in ("asc", "desc"):
+                _refuse(f"{at}.sources[{index}].{name}.{kind_name}.order", "bad_shape",
+                        "a composite source's order is asc or desc")
             if kind_name == "date_histogram":
                 _interval_seconds(options, f"{at}.sources[{index}].{name}.{kind_name}")
         if "after" in body:
