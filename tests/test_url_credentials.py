@@ -153,3 +153,16 @@ def test_credentials_the_http_client_finds_but_the_mask_cannot_locate_hide_the_w
     url = f"http://{USER}:{PASSWORD}@192.0.2.10:9200"
     assert url_has_credentials(url) and mask_url_credentials(url) == "***"
     assert mask_url_credentials("http://192.0.2.10:9200") == "http://192.0.2.10:9200"
+
+
+def test_a_url_the_http_client_cannot_parse_is_refused_when_it_holds_an_at_sign(monkeypatch):
+    from romulus import config
+
+    def unparseable(_url):
+        raise ValueError("cannot parse")
+
+    monkeypatch.setattr(config, "_userinfo_span", lambda _url: None)
+    monkeypatch.setattr(config.httpx, "URL", unparseable)
+    url = f"http://{USER}:{PASSWORD}@192.0.2.10:9200"
+    assert url_has_credentials(url) and mask_url_credentials(url) == "***"
+    assert not url_has_credentials("http://192.0.2.10:9200")
