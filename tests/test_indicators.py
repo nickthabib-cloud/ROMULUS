@@ -90,7 +90,7 @@ def test_windows_executable_basename_matches_and_claim_does_not_call_it_auditd(r
     event.fields["host.os.family"] = fv("windows", "fixture:os")
     # Reuse the loaded rule shape while making the assertion independent of the repository's indicator files.
     indicator = next(item for item in rule.set.indicators if item.id == "t.linpeas")
-    rule.names = {"linpeas.exe": indicator}
+    rule.names = {"linpeas.exe": [indicator]}
 
     [match] = run(rule, event)
 
@@ -100,7 +100,7 @@ def test_windows_executable_basename_matches_and_claim_does_not_call_it_auditd(r
 
 def test_linux_backslash_is_a_legal_filename_character_not_a_path_separator(rule):
     indicator = next(item for item in rule.set.indicators if item.id == "t.linpeas")
-    rule.names = {"linpeas.exe": indicator}
+    rule.names = {"linpeas.exe": [indicator]}
 
     assert run(rule, exec_event([], r"/tmp/prefix\linpeas.exe")) == []
 

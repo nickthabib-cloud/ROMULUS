@@ -76,9 +76,7 @@ def decide(m: Match, hunt_id: str) -> Decision:
     # only when none succeeded and one failed (an attempt), and from urgent when none succeeded and the outcome is
     # unknown. A rule that has already judged the outcome over every record it counted (`Match.outcome_judged`) keeps
     # its lane: its cited records may be a sample of what it counted.
-    if m.claim_type == "observed_action" and m.outcome_judged:
-        gates["outcome"] = "pass:outcome judged by the rule over every record it counted"
-    elif m.claim_type == "observed_action":
+    if m.claim_type == "observed_action":
         subject = [e for e in m.events if e.id not in m.context_ids] or m.events
         outcomes = {e.outcome for e in subject}
         cited_failure = any(e.outcome == Outcome.failure for e in m.events)
@@ -87,6 +85,8 @@ def decide(m: Match, hunt_id: str) -> Decision:
             if cited_failure:
                 notes.append("Some cited records record a failed operation (an earlier attempt, refusal or "
                              "supporting record); the operation this finding is about succeeded.")
+        elif m.outcome_judged:
+            gates["outcome"] = "pass:outcome judged by the rule over every record it counted"
         elif Outcome.failure in outcomes:
             gates["outcome"] = "pass:failed operation (worded as attempt)"
             if lane in ("urgent", "high"):

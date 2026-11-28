@@ -14,9 +14,11 @@ from tests import throughput_fixture as tf
 # digest with the prior versions restored is unchanged).
 # pack@65 adds the access-log web shell rule's lead on the planted shell request (41 candidates); with that
 # candidate left out and the prior versions restored the digest is the earlier one.
-CANDIDATE_GOLDENS = {4: (41, '05c55f96f3109b84e55b15dd4549715d38fc1decf2073099c078559e9a33fe9c'),
- 8: (41, '05c55f96f3109b84e55b15dd4549715d38fc1decf2073099c078559e9a33fe9c'),
- 16: (41, '05c55f96f3109b84e55b15dd4549715d38fc1decf2073099c078559e9a33fe9c')}
+# host.interpreter_external_connection 8->9 (its lane is marked as judged over every connect() call) moves only
+# that rule's version here: with the prior versions restored the digest is unchanged.
+CANDIDATE_GOLDENS = {4: (41, 'd8199e3d4b7ce0693d308c8d96b1ab1ed2f37ea1c6216b7c68efe4adac3b78bf'),
+ 8: (41, 'd8199e3d4b7ce0693d308c8d96b1ab1ed2f37ea1c6216b7c68efe4adac3b78bf'),
+ 16: (41, 'd8199e3d4b7ce0693d308c8d96b1ab1ed2f37ea1c6216b7c68efe4adac3b78bf')}
 
 
 @pytest.mark.parametrize("mib", CANDIDATE_GOLDENS)

@@ -48,6 +48,8 @@ UNKNOWN_REASON = "text line in no recognized format: custom.unknown"
 # The manifest gains its partner sections (`recommendations` from the findings' ATT&CK mitigations, `indicators`
 # summarising the indicator export): only the manifest digest moved, and with those two keys removed it is the
 # earlier one (MANIFEST_BEFORE_PARTNER_SECTIONS).
+# The rule cells record the versions of host.interpreter_external_connection (9), host.privilege_broker_credential_args (2)
+# and ioc.indicator_match (10); no candidate in this stack changed.
 GOLDEN_TEXT_STACK = {'anchors': 'e23919dbbe190daf61b3494b7b21e344022b803a564803a6dadaa59988bdf81e',
  # Fleet member hosts staged as memberships add two ranking statements: only the audit's rank query count moved.
  # The ranking version rank@1 -> rank@2 (fleet member hosts keep the rule's evidence, timed by their own record) moves
@@ -77,7 +79,7 @@ GOLDEN_TEXT_STACK = {'anchors': 'e23919dbbe190daf61b3494b7b21e344022b803a564803a
  'manifest': '360b957ab8c75bcfa8284d3537c5e23298c7d2576613002bd758c376203e7bcd',
  'raw': '64be31e697a32f93b1a71657560af514b2d430469cb3be19f44b8827985a7775',
  # host.account_or_group_change 7->8 moves only the rule cells (its version); every other digest is unchanged.
- 'rule_cells': '094f3986c5b0f48114a2b7fd7812b1c8dc1fd2cb4347c1743e1c927d22ede220',
+ 'rule_cells': 'ea17134087293de54649e7b5e3e0efdaf33404a9ca95053bc1a98237c21aa451',
  'stats': '64faa1b65d116f9fcc177c6defc3028cdf13a8db34724ccdc2db10f58214eabc',
  'tasks': '31db5bad23dca3ba0a6c4114135053177ece1b46af44576b3198b8967c6762bb'}
 

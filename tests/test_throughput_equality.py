@@ -444,18 +444,22 @@ GOLDEN_STACK = {'anchors': '3214bd0b324534f0828d1ed45fd25dc113e8da587e5690e1fe55
  'baseline_window_counts': '7cc0f5555260b0533927f47cfe29e6a543e2d921b0cc79e4b6b89f418d6052f8',
  'baseline_window_event_hours': 'e2b7f260fd489fbd23e538c741b30181a7e2a98b89a1bac3b1f8a6cbecebe945',
  'baseline_window_scope_hours': '4b73b3426ea6cf0570205ba4319a7481466e43cdcb5d210679f4e69a813bad3d',
- 'candidates': '05c55f96f3109b84e55b15dd4549715d38fc1decf2073099c078559e9a33fe9c',
+ 'candidates': 'd8199e3d4b7ce0693d308c8d96b1ab1ed2f37ea1c6216b7c68efe4adac3b78bf',
  'entities': 'f26a3ccda6f16d94a0b0822914a0827ecd57ab81791dec1e39227f76a3529f17',
  'event_citations': '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
  'event_entities': 'eff8a025e1e2912008cbc1ab1ab03ae386f747e78043e93e8586f464003a963d',
  'events': '9b9544ad6f24d002f3f71d874518df5ecee3d968e12ec1fd5c9dce2345d7a87f',
  'expansion': 'e7a94c167f9a42d9adb20a9ee7660abd45c407ecf30baf023f31b465f0b845fa',
  'links': '5fa22b4162492394955b6b1873f566f427a58dfd7529c0df73e87a6da8daa76f',
- 'manifest': 'e525b37f72a8253e25f331af3ca7a46c3e1b384bd0a6bfda117fe96f07de6da0',
+ 'manifest': 'c5d84f5bcfbadb803fc20d022f1f16482e2fa5245c5bce6a1e6584bdc081b3e7',
  'raw': '086888c80ae778b509acd5d6cdb73c185d54969d3820885e04de8b5d9c2d45cc',
- 'rule_cells': '8ab351c31d22ad804ebc0ed29fa8e59bd6d6042bbc2faae26a76ecc96af2702e',
+ 'rule_cells': 'b4e48197e4520fa22565bc5336d374731bb35a089c872cbf0aed8b83d1810073',
  'stats': '7a85376b388becf5bb871ff20305b06feb6e9b059594f20e89c2aab7c9911faa',
  'tasks': '1e1eeb69d05da151bec8f6dff43c1863a4eb43a288f84c1ba35168311b303360'}
+# host.interpreter_external_connection 8->9 and the decision policy decide@2 -> decide@3 (an observed action is
+# judged on its own records) move the candidates (that rule's version only: with the prior versions restored the
+# digest is unchanged), the rule cells (the version) and both manifests (the versions they record); no lane,
+# claim, gate or citation in either stack changed.
 # The rule-estimate stack's digests (expansion seeded by the urgent and high lanes, as before evidence ranking;
 # the manifest's moved only with the incident tactics above).
 GOLDEN_STACK_BY_RULE_ESTIMATE = {'anchors': '3214bd0b324534f0828d1ed45fd25dc113e8da587e5690e1fe554935eb6f87cf',
@@ -469,24 +473,25 @@ GOLDEN_STACK_BY_RULE_ESTIMATE = {'anchors': '3214bd0b324534f0828d1ed45fd25dc113e
  'baseline_window_counts': '7cc0f5555260b0533927f47cfe29e6a543e2d921b0cc79e4b6b89f418d6052f8',
  'baseline_window_event_hours': 'e2b7f260fd489fbd23e538c741b30181a7e2a98b89a1bac3b1f8a6cbecebe945',
  'baseline_window_scope_hours': '4b73b3426ea6cf0570205ba4319a7481466e43cdcb5d210679f4e69a813bad3d',
- 'candidates': '05c55f96f3109b84e55b15dd4549715d38fc1decf2073099c078559e9a33fe9c',
+ 'candidates': 'd8199e3d4b7ce0693d308c8d96b1ab1ed2f37ea1c6216b7c68efe4adac3b78bf',
  'entities': 'f26a3ccda6f16d94a0b0822914a0827ecd57ab81791dec1e39227f76a3529f17',
  'event_citations': '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
  'event_entities': 'eff8a025e1e2912008cbc1ab1ab03ae386f747e78043e93e8586f464003a963d',
  'events': '9b9544ad6f24d002f3f71d874518df5ecee3d968e12ec1fd5c9dce2345d7a87f',
  'expansion': 'e7a94c167f9a42d9adb20a9ee7660abd45c407ecf30baf023f31b465f0b845fa',
  'links': '5fa22b4162492394955b6b1873f566f427a58dfd7529c0df73e87a6da8daa76f',
- 'manifest': '8c9fa266151c8065dbd447970dbf5d185bf8b6f47c367da2541b27be89365735',
+ 'manifest': 'e55fd1068410d17fc8e0bf222e1e4001221473e8f2453b015d481099c233ba6c',
  'raw': '086888c80ae778b509acd5d6cdb73c185d54969d3820885e04de8b5d9c2d45cc',
- 'rule_cells': '8ab351c31d22ad804ebc0ed29fa8e59bd6d6042bbc2faae26a76ecc96af2702e',
+ 'rule_cells': 'b4e48197e4520fa22565bc5336d374731bb35a089c872cbf0aed8b83d1810073',
  'stats': '7a85376b388becf5bb871ff20305b06feb6e9b059594f20e89c2aab7c9911faa',
  'tasks': '1e1eeb69d05da151bec8f6dff43c1863a4eb43a288f84c1ba35168311b303360'}
 GOLDEN_CANDIDATES_BY_RULE_ESTIMATE = GOLDEN_STACK_BY_RULE_ESTIMATE['candidates']
 # the two stacks' manifest digests without the partner sections, as captured before they existed
 # The ranking version rank@3 moves this digest exactly as it moves the manifest digest above (the version
-# string, and in the throughput stack its repeated leads' ranks).
-MANIFEST_BEFORE_PARTNER_SECTIONS = ('7e7ef46957c2ae33cc5bb03dfac12d218c3991143724f34dd321f4420ec742a3',
-                                    'bbf2001bcedd084b5767d47d8103792d14d6e7570367171d1b2cc23346c3f063')
+# string, and in the throughput stack its repeated leads' ranks). decide@3 and the rule versions above move it as
+# they move the manifest digests.
+MANIFEST_BEFORE_PARTNER_SECTIONS = ('3622bbd15b5e011aaaabece1dafc3c7dfb053d1d5170ec864ab606bed7477a1d',
+                                    'c0affe60a225b54874b73c8ac5c85aa5240760aebdcceb1aa6fe1e3bc4c7ce2e')
 
 
 def _manifest_digest_before_partner_sections(snapshot: dict) -> str:
@@ -494,7 +499,7 @@ def _manifest_digest_before_partner_sections(snapshot: dict) -> str:
     for key in ("recommendations", "indicators"):
         stripped["manifest"].pop(key)
     return tf.deterministic_golden_digests(stripped)["manifest"]
-GOLDEN_NON_BASELINE_SEMANTICS_BY_RULE_ESTIMATE = {'candidates': {'all_fields': '5b84ac8c6be0a797f8864afb99e022ce93e5b88bb4b6cd9db731d16a0e94e104',
+GOLDEN_NON_BASELINE_SEMANTICS_BY_RULE_ESTIMATE = {'candidates': {'all_fields': 'dd032b91b31a95723d5e04811c1f6dfcd454466a7eb4c7cc29cab40f01bd5a74',
                 'benign_alternatives': 'ea8a2106980f400393b245f55fe75d67ab388ba13ec020b279efc781a2aefbf5',
                 'claim': 'fc16402955373a19e9604bd61d1b99d1a5cb2432261b0263724675f3623eafca',
                 'claim_type': '76ce5a2c0fb09a95d080d011e6372ea605be62df16c0936015f905096b9b3049',
@@ -511,24 +516,25 @@ GOLDEN_NON_BASELINE_SEMANTICS_BY_RULE_ESTIMATE = {'candidates': {'all_fields': '
                 'priority': 'd64c827ba0a39a97d5816807c6c9b4e9d034e521cd4c7d7c20da32e125f994b1',
                 'priority_reasons': 'abdcac2875184d76165383c29e3418d64dd7d4a22baf24c204401e10f5ff413d',
                 'rule_id': '6b9eeb86f3d42e942cc490c904786e0f8823ac7a3cc460110d4149a7dfed747c',
-                'rule_version': 'a1906666153fba39bc95ae4704caf6fbfd883edad055fe3c49d7f94c74987961',
+                'rule_version': '4b08f3e84d80f9768bacd42f8276cec4a10511da31274031bf6fe971d8636f67',
                 'severity': '6771d61ec5d6d86ed88ae10e22023a8c18630ab030fa1f055c8935992265a5ef',
                 'source_presence': '013309f36e0d08df90c94694ca0e5431da29374ea84f8152dcaa95f2f3ff7515',
                 'ts': '2646eed314cdd0ead0f09161455a0c4b69a66c49389eaba652baac65bb830eb6'},
- 'rule_cells': {'all_fields': 'f0079cd63c5527e8882f6af058b7d57fbe4c6c0a070bd8951efaa31cac6f93a6',
+ 'rule_cells': {'all_fields': '67862e00294052dfcd97526bf63d7cb89c729861d82649040a06d160dfbfc702',
                 'count': 19384,
                 'detail': '177149070c91c20b6444b127286006ae033c6acb73df71fad25a1d28b9f90e49',
                 'evaluated': '61ae12c20939ef32c6b5257bf31de621f297f5b6f24e8aa255db00f77d27bee8',
                 'matched': '9a2634b5fdfd7741a2d2132d764749d6e47eba64a7856160aadde88e00bb82c6',
                 'partition': '9f938982f547eecf0e41e6d766385cd04fda02b2019416ec33e2fb0e6cd6272b',
                 'rule_id': 'd3c80bf730645d87625498628071feae8a19f81b3ba6a8f61463dc38672554b8',
-                'rule_version': 'be2ff47017cbacd91e833571d7d6b497bcc4d21cde1ed219b9d4f2b59a0abacc',
+                'rule_version': 'b9851b904e20150adcf86ede108342e578c571b40e37b12e97bc5abe37ff4816',
                 'state': '4fdc4e42a0f9c4c47031c4de9aced13b02ba5fa520e405485840fd44663c2c04',
                 'target': '7a196d036fb099f9ba2b7cc561972d7c51e1b0d72a747827c2c9a483f35cb3bc'}}
+# host.interpreter_external_connection 8->9 moves only the rule_version and all_fields digests of both tables.
 # Captured directly from the S7 fixture through _non_baseline_semantic_digests. Typed-event-derived hashes and
 # interchangeable predicate origins are normalized, while every decision, claim, lane, raw citation and gate is
 # checked field by field.
-GOLDEN_NON_BASELINE_SEMANTICS = {'candidates': {'all_fields': '5b84ac8c6be0a797f8864afb99e022ce93e5b88bb4b6cd9db731d16a0e94e104',
+GOLDEN_NON_BASELINE_SEMANTICS = {'candidates': {'all_fields': 'dd032b91b31a95723d5e04811c1f6dfcd454466a7eb4c7cc29cab40f01bd5a74',
                 'benign_alternatives': 'ea8a2106980f400393b245f55fe75d67ab388ba13ec020b279efc781a2aefbf5',
                 'claim': 'fc16402955373a19e9604bd61d1b99d1a5cb2432261b0263724675f3623eafca',
                 'claim_type': '76ce5a2c0fb09a95d080d011e6372ea605be62df16c0936015f905096b9b3049',
@@ -545,18 +551,18 @@ GOLDEN_NON_BASELINE_SEMANTICS = {'candidates': {'all_fields': '5b84ac8c6be0a797f
                 'priority': 'd64c827ba0a39a97d5816807c6c9b4e9d034e521cd4c7d7c20da32e125f994b1',
                 'priority_reasons': 'abdcac2875184d76165383c29e3418d64dd7d4a22baf24c204401e10f5ff413d',
                 'rule_id': '6b9eeb86f3d42e942cc490c904786e0f8823ac7a3cc460110d4149a7dfed747c',
-                'rule_version': 'a1906666153fba39bc95ae4704caf6fbfd883edad055fe3c49d7f94c74987961',
+                'rule_version': '4b08f3e84d80f9768bacd42f8276cec4a10511da31274031bf6fe971d8636f67',
                 'severity': '6771d61ec5d6d86ed88ae10e22023a8c18630ab030fa1f055c8935992265a5ef',
                 'source_presence': '013309f36e0d08df90c94694ca0e5431da29374ea84f8152dcaa95f2f3ff7515',
                 'ts': '2646eed314cdd0ead0f09161455a0c4b69a66c49389eaba652baac65bb830eb6'},
- 'rule_cells': {'all_fields': 'f0079cd63c5527e8882f6af058b7d57fbe4c6c0a070bd8951efaa31cac6f93a6',
+ 'rule_cells': {'all_fields': '67862e00294052dfcd97526bf63d7cb89c729861d82649040a06d160dfbfc702',
                 'count': 19384,
                 'detail': '177149070c91c20b6444b127286006ae033c6acb73df71fad25a1d28b9f90e49',
                 'evaluated': '61ae12c20939ef32c6b5257bf31de621f297f5b6f24e8aa255db00f77d27bee8',
                 'matched': '9a2634b5fdfd7741a2d2132d764749d6e47eba64a7856160aadde88e00bb82c6',
                 'partition': '9f938982f547eecf0e41e6d766385cd04fda02b2019416ec33e2fb0e6cd6272b',
                 'rule_id': 'd3c80bf730645d87625498628071feae8a19f81b3ba6a8f61463dc38672554b8',
-                'rule_version': 'be2ff47017cbacd91e833571d7d6b497bcc4d21cde1ed219b9d4f2b59a0abacc',
+                'rule_version': 'b9851b904e20150adcf86ede108342e578c571b40e37b12e97bc5abe37ff4816',
                 'state': '4fdc4e42a0f9c4c47031c4de9aced13b02ba5fa520e405485840fd44663c2c04',
                 'target': '7a196d036fb099f9ba2b7cc561972d7c51e1b0d72a747827c2c9a483f35cb3bc'}}
 GOLDEN_NORMALIZED = {'arkime_sessions3-x': 'b4464dbf8fe8d697a71ef62d8c965b6ad2034f24e0fb055db657a71564d0061c',
