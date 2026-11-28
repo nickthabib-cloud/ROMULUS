@@ -23,7 +23,9 @@ from romulus.evidence.syslog_relay import (
     MALFORMED_ALERT,
     RELAY_ALERT_CAVEAT,
     RELAY_ALERT_NORMALIZER,
-    alert_identity,
+    UNATTESTED_ALERT_CAVEAT,
+    UNREAD_ALERT_FORM,
+    alert_content_key,
     parse_relay_alert,
 )
 from romulus.hunt import stage as stage_mod
@@ -31,7 +33,7 @@ from romulus.hunt import sweep as sw
 from romulus.sources.profile import contract_from_types
 from tests import relay_syslog_fixtures as rf
 
-DUPLICATE_SKIP = "duplicate typed event across source partitions"
+COPY_SKIP = RELAY_ALERT_DUPLICATE
 
 
 def _values(event) -> dict:
@@ -212,13 +214,62 @@ def test_an_alert_line_that_cannot_be_typed_is_counted_and_leaves_alert_rules_pa
     "This is Suricata version 7.0.0 RELEASE running in SYSTEM mode",
     "all 4 packet processing threads, 4 management threads initialized, engine started.",
     "Signal Received.  Stopping engine.",
-    "rule reload complete [1:2000001:3] mentioned inside a notice",
 ])
 def test_a_sensors_own_notices_are_not_alerts_and_poison_nothing(line):
     events, skips, errors = normalize_hits([rf.alert_doc(line)])
     assert not events and not errors
     assert skips == {"relayed syslog program 'suricata' (not an alert line) is not normalized": 1}
     assert sw.Sweep._unsupported_skips(skips) == {}
+
+
+@pytest.mark.parametrize("line", [
+    "rule reload complete [1:2000001:3] mentioned inside a notice",
+    "Alert: [1:2000001:3] TEST made-up signature from 203.0.113.9 to 192.0.2.20",
+    "  [**] [1:2000001:3] TEST made-up signature [**] {TCP} 203.0.113.9:1 -> 192.0.2.20:2",
+    "TEST made-up signature [Classification: Made Up] [Priority: 1] {TCP} 203.0.113.9:1 -> 192.0.2.20:2",
+    '{"event_type":"alert","alert":{"signature":"TEST"}} [Priority: 1]',
+    "11/18/2024-14:00:03.123456  [**] [1:2000001:3] TEST made-up [**] [Classification: x] [Priority: 1] {TCP} bad",
+])
+def test_an_alert_shaped_line_in_a_form_no_reader_types_is_never_read_as_a_notice(line):
+    """A line under the IDS's program that names a signature or carries an alert trailer, in a form the readers
+    decline, hides an alert: it is counted under its own reason and leaves every rule reading alerts partial; it
+    is never an engine notice that changes nothing."""
+    fed: dict = {}
+    unread: list = []
+    events, skips, errors = normalize_hits([rf.alert_doc(line)], skip_families=fed, unread=unread)
+    assert not events and not errors and skips == {UNREAD_ALERT_FORM: 1}
+    assert fed == {UNREAD_ALERT_FORM: frozenset({"net_alert"})} and len(unread) == 1
+    assert sw.Sweep._unsupported_skips(skips) == skips
+
+
+def test_the_alert_files_line_form_relayed_through_syslog_is_typed_by_its_existing_reader():
+    """A site that relays the alert file's lines (a time and `[**]` markers) instead of the syslog output's: the
+    existing reader of that file types them, with the envelope's sensor and time."""
+    line = ("11/18/2024-14:00:03.123456  [**] [1:2000001:3] TEST made-up signature [**] [Classification: Made Up] "
+            "[Priority: 2] {TCP} 203.0.113.9:4444 -> 192.0.2.20:80")
+    [event], skips = _alerts([rf.alert_doc(line)])
+    assert not skips and event.host == rf.SENSOR and event.ts == rf.T0
+    assert (event.get("alert.signature"), event.get("alert.signature_id"), event.get("source.port")) == (
+        "TEST made-up signature", 2000001, 4444)
+
+
+def test_alert_cells_are_partial_never_no_events_when_an_alert_line_was_not_typed(tmp_path):
+    """A target whose only alert lines are in a form no reader types has no alert event; the alert rule's cell for
+    that partition is partial with the reason, on a host source and on a sensor's alert feed alike."""
+    docs = [rf.alert_doc("Alert: [1:2000001:3] TEST made-up signature from 203.0.113.9 to 192.0.2.20",
+                         native_id=f"n{n}", when=rf.T0 + timedelta(seconds=n)) for n in range(3)]
+    for index, contract in ((rf.ALERT_INDEX, _contracts()[rf.ALERT_INDEX]),
+                            (rf.SYSLOG_INDEX, _contracts()[rf.SYSLOG_INDEX])):
+        placed = [{**doc, "_index": index} for doc in docs]
+        result = rf.run_sweep(tmp_path / index, {index: placed}, {index: contract})
+        cells = [row for row in result["cells"] if row["rule_id"] == "net.suricata_alert_stack"
+                 and row["target"] == index and row["partition"] != "window"]
+        assert cells and {row["state"] for row in cells} == {"evaluated_partial"}, index
+        assert UNREAD_ALERT_FORM in " ".join(str(row["detail"]["reasons"]) for row in cells)
+        window = next(row for row in result["cells"] if row["rule_id"] == "net.suricata_alert_stack"
+                      and row["partition"] == "window" and row["target"] == "*")
+        assert window["state"] == "evaluated_partial"
+        assert result["stats"]["skips"] == {UNREAD_ALERT_FORM: 3}
 
 
 @pytest.mark.parametrize("program", ["bash", "logger", "sshd", "snort", "suricata-update"])
@@ -236,24 +287,30 @@ def _copies(line=None, when=rf.T0, n=0):
             rf.alert_doc(line, when=when, native_id=f"a{n}", index=rf.ALERT_INDEX, variant="numeric"))
 
 
-def test_alert_identity_is_the_alerts_own_never_the_documents():
+def test_an_alerts_identity_is_its_line_and_its_document_and_its_copy_is_known_by_the_line():
     in_syslog, in_alerts = _copies()
     [first], _ = _alerts([in_syslog])
     [second], _ = _alerts([in_alerts])
-    assert first.id == second.id and first.raw != second.raw
-    assert _values(first) == _values(second)
-    # and each part of the identity tells alerts apart
-    base = (rf.SENSOR, rf.T0, parse_relay_alert(rf.alert_line()).fields)
-    assert alert_identity(*base) == alert_identity(rf.SENSOR, rf.T0 + timedelta(microseconds=999), base[2])
+    # two documents are two events; what tells that they hold one alert is the line's own key
+    assert first.id != second.id
+    assert first.get("alert.line_identity") == second.get("alert.line_identity")
+    assert {k: v for k, v in _values(first).items() if k != "alert.sender_attested"} == {
+        k: v for k, v in _values(second).items() if k != "alert.sender_attested"}
+    fields = parse_relay_alert(rf.alert_line()).fields
+    base = alert_content_key(rf.SENSOR, rf.T0, fields)
+    assert base == first.get("alert.line_identity") and len(base) == 32
+    assert base == alert_content_key(rf.SENSOR, rf.T0 + timedelta(microseconds=999), fields)
     different = [
-        alert_identity("sensor2", rf.T0, base[2]),
-        alert_identity(rf.SENSOR, rf.T0 + timedelta(milliseconds=1), base[2]),
-        alert_identity(*base, 1),
-        *[alert_identity(rf.SENSOR, rf.T0, parse_relay_alert(rf.alert_line(**change)).fields) for change in (
+        alert_content_key("sensor2", rf.T0, fields),
+        alert_content_key(rf.SENSOR, rf.T0 + timedelta(milliseconds=1), fields),
+        *[alert_content_key(rf.SENSOR, rf.T0, parse_relay_alert(rf.alert_line(**change)).fields) for change in (
             {"sid": 2000002}, {"rev": 4}, {"gid": 3}, {"proto": "UDP"}, {"src": "203.0.113.9:4445"},
             {"src": "203.0.113.10:4444"}, {"dst": "192.0.2.20:81"}, {"dst": "192.0.2.21:80"}, {"action": "[Drop] "})],
     ]
-    assert len({alert_identity(*base), *different}) == len(different) + 1
+    assert len({base, *different}) == len(different) + 1
+    # a record read again (a resumed partition, a later query) is the same event
+    [again], _ = _alerts([_copies()[0]])
+    assert again.id == first.id
 
 
 @pytest.mark.parametrize("order", ["syslog_first", "alerts_first"])
@@ -266,68 +323,125 @@ def test_the_two_copies_in_one_batch_are_one_alert_citing_both_records(order):
                                                                         (rf.SYSLOG_INDEX, "s0")]
 
 
-def test_identical_lines_of_one_index_are_separate_alerts_and_pair_with_their_copies():
+def test_identical_lines_of_one_index_are_separate_alerts_however_they_are_read(tmp_path):
     """A signature that fires twice on one flow in one millisecond writes two identical lines: two alerts, never
-    one. Each index holds both, so the first of one pairs with the first of the other (by document id order)."""
+    one, whether the two documents are read in one batch, in two, or one at a time by a later query. Each index
+    that holds the line holds both; the other index's lines are their copies."""
     line = rf.alert_line()
 
     def docs(index, variant, ids):
         return [rf.alert_doc(line, native_id=native_id, index=index, variant=variant) for native_id in ids]
 
-    twice, skips = _alerts(docs(rf.ALERT_INDEX, "numeric", ["a1", "a2"]))
-    assert len(twice) == 2 and not skips and len({event.id for event in twice}) == 2
+    together, skips = _alerts(docs(rf.ALERT_INDEX, "numeric", ["a1", "a2"]))
+    assert len(together) == 2 and not skips and len({event.id for event in together}) == 2
+    apart = [_alerts(docs(rf.ALERT_INDEX, "numeric", [native_id]))[0][0] for native_id in ("a2", "a1")]
+    assert {event.id for event in apart} == {event.id for event in together}          # never merged across batches
+    assert len({event.get("alert.line_identity") for event in together}) == 1
+    # both indices in one batch: two alerts, each citing its own copy
     both, skips = _alerts(docs(rf.ALERT_INDEX, "numeric", ["a2", "a1"]) + docs(rf.SYSLOG_INDEX, "text", ["s1", "s2"]))
     assert len(both) == 2 and skips == {RELAY_ALERT_DUPLICATE: 2}
-    assert {event.id for event in both} == {event.id for event in twice}
     assert sorted(sorted(ref.native_id for ref in event.raw) for event in both) == [["a1", "s1"], ["a2", "s2"]]
-    # read in another order, or one index at a time, the same two identities come out
-    again, _ = _alerts(docs(rf.SYSLOG_INDEX, "text", ["s2", "s1"]))
-    assert {event.id for event in again} == {event.id for event in twice}
+    # read as a sweep reads them, a document at a time: the first index's two lines are two alerts, the other
+    # index's two lines are their copies
+    stage = stage_mod.EventStage(tmp_path)
+    try:
+        fresh_total, copies_total = 0, 0
+        for index, variant, ids in ((rf.ALERT_INDEX, "numeric", ["a1", "a2"]), (rf.SYSLOG_INDEX, "text", ["s1", "s2"])):
+            for native_id in ids:
+                events, _ = _alerts(docs(index, variant, [native_id]))
+                fresh, again = stage.unique_windows(events, producers=(RELAY_ALERT_NORMALIZER,))
+                assert not again
+                found, refused, _why = stage.relay_alert_copies(
+                    [(event.get("alert.line_identity"), index, event.id) for event in fresh])
+                assert not refused
+                fresh_total += len(fresh) - len(found)
+                copies_total += len(found)
+        assert (fresh_total, copies_total) == (2, 2)
+    finally:
+        stage.close()
 
 
-def test_copies_read_in_different_partitions_and_targets_are_one_alert_in_the_disk_backed_store(tmp_path):
-    """The copies are read minutes apart, from other targets and partitions: the stage's id store (SQLite on the
-    stage volume, charged to the hunt's state budget) recognizes the second, in either read order, and holds one
-    short id per alert and no event or record body."""
+def test_copies_read_in_different_partitions_and_targets_are_found_in_the_disk_backed_store(tmp_path):
+    """The copies are read minutes apart, from other targets and partitions: the stage's store (SQLite on the stage
+    volume, charged to the hunt's state budget) recognizes each by its line, in either read order, names the event
+    the line was first read as, and holds one short row per line and no event or record body. A record read again
+    from the same target is the same event, never a copy."""
     lines = [rf.alert_line(2000001 + n, src=f"203.0.113.9:{4000 + n}") for n in range(50)]
     pairs = [_copies(line, when=rf.T0 + timedelta(seconds=n), n=n) for n, line in enumerate(lines)]
     for first, second in ((0, 1), (1, 0)):
         stage = stage_mod.EventStage(tmp_path)
+        targets = (rf.SYSLOG_INDEX, rf.ALERT_INDEX)
         try:
-            seen_ids = set()
+            originals = {}
             for batch in ([pair[first] for pair in pairs[:25]], [pair[first] for pair in pairs[25:]]):
                 events, _ = _alerts(batch)
-                fresh, duplicates = stage.unique_windows(events, producers=(RELAY_ALERT_NORMALIZER,))
-                assert len(fresh) == 25 and not duplicates
-                seen_ids |= {event.id for event in fresh}
+                fresh, again = stage.unique_windows(events, producers=(RELAY_ALERT_NORMALIZER,))
+                found, refused, _why = stage.relay_alert_copies(
+                    [(event.get("alert.line_identity"), targets[first], event.id) for event in fresh])
+                assert len(fresh) == 25 and not again and not found and not refused
+                originals.update({event.get("alert.line_identity"): event.id for event in fresh})
+            reread, again = stage.unique_windows(_alerts([pairs[0][first]])[0], producers=(RELAY_ALERT_NORMALIZER,))
+            assert not reread and len(again) == 1                       # the same document, read again
             later, _ = _alerts([pair[second] for pair in reversed(pairs)])
-            fresh, duplicates = stage.unique_windows(later, producers=(RELAY_ALERT_NORMALIZER,))
-            assert fresh == [] and {event.id for event in duplicates} == seen_ids and len(duplicates) == 50
-            assert stage.windows_db.execute("SELECT count(*) FROM windows_seen").fetchone()[0] == 50
+            fresh, again = stage.unique_windows(later, producers=(RELAY_ALERT_NORMALIZER,))
+            assert len(fresh) == 50 and not again
+            found, refused, _why = stage.relay_alert_copies(
+                [(event.get("alert.line_identity"), targets[second], event.id) for event in fresh])
+            assert not refused and len(found) == 50
+            assert all(found[position] == originals[event.get("alert.line_identity")]
+                       for position, event in enumerate(fresh))
+            assert stage.windows_db.execute("SELECT count(*) FROM relay_alert").fetchone()[0] == 50
             assert stage.db.execute("SELECT count(*) FROM event").fetchone()[0] == 0
         finally:
             stage.close()
 
 
-def test_identical_lines_of_one_index_split_across_batches_are_one_alert_citing_both_records(tmp_path):
-    """Identical lines are numbered within one batch. When two identical lines of one index (the same signature on
-    the same endpoints and ports in the same millisecond) fall in two batches, each is the first of its batch, so the
-    two share one identity: they are one alert that cites both records. The alert is reported and neither record is
-    lost; only the count of such identical repeats can be one lower than the lines written."""
-    line = rf.alert_line()
-    stage = stage_mod.EventStage(tmp_path)
+def test_the_copy_store_refuses_honestly_under_its_budget(tmp_path):
+    from romulus.detect.bounded import StateBudget
+
+    budget = StateBudget(tmp_path, disk_total=64 * 1024, reserve=0)
+    budget.plan(2)
+    account = budget.account("windows_seen")
+    stage = stage_mod.EventStage(tmp_path, budget=budget, windows_account=account)
     try:
-        reported, cited = [], []
-        for native_id in ("a1", "a2"):
-            events, skips = _alerts([rf.alert_doc(line, native_id=native_id, index=rf.ALERT_INDEX,
-                                                  variant="numeric")])
-            assert len(events) == 1 and not skips
-            fresh, duplicates = stage.unique_windows(events, producers=(RELAY_ALERT_NORMALIZER,))
-            reported.extend(fresh)
-            cited.extend(ref.native_id for event in (*fresh, *duplicates) for ref in event.raw)
-        assert len(reported) == 1 and sorted(cited) == ["a1", "a2"]
+        assert stage.relay_alert_copies([("k1", "a", "e1")]) == ({}, 0, "")
+        budget.force_full("dedup floor spent (test)", lambda candidate: candidate is account)
+        found, refused, why = stage.relay_alert_copies([("k1", "b", "e9"), ("k2", "a", "e2")])
+        assert found == {0: "e1"} and refused == 1 and "dedup floor spent" in why   # a known line is still found
+        assert stage.relay_alert_copies([("k2", "b", "e3")])[0] == {}               # the refused one is not known
     finally:
         stage.close()
+
+
+# ---- who sent the line -------------------------------------------------------------------------------------------
+def test_an_alert_line_from_a_general_syslog_sender_is_typed_with_a_caveat_and_never_above_a_lead(tmp_path):
+    """Any host that reaches the relay can write a line under the IDS's program (`logger -t suricata`). Such a line
+    is typed (it may be the sensor's), says that the record does not show the IDS engine wrote it, and the alert
+    rule keeps it a lead whatever priority the line claims. The same line from a sender the inventory shows to be an
+    alert feed is the sensor's, at the lane its priority gives."""
+    forged = rf.relay_doc("suricata", rf.alert_line(prio=1), logsource="host7", address="192.0.2.77", native_id="f1")
+    general = contract_from_types(rf.SYSLOG_INDEX, rf.relay_types("text"), relay_alert_senders=("sensor1",))
+    [event], _ = _alerts([forged], contract=general)
+    assert event.get("alert.sender_attested") is False and UNATTESTED_ALERT_CAVEAT in event.caveats
+    for contract in (None, contract_from_types(rf.SYSLOG_INDEX, rf.relay_types("text"))):
+        [event], _ = _alerts([rf.alert_doc(index=rf.SYSLOG_INDEX)], contract=contract)
+        assert event.get("alert.sender_attested") is False            # no inventory says who the sensors are
+    [event], _ = _alerts([rf.alert_doc(index=rf.SYSLOG_INDEX)], contract=general)
+    assert event.get("alert.sender_attested") is True and UNATTESTED_ALERT_CAVEAT not in event.caveats
+    [event], _ = _alerts([rf.alert_doc()], contract=_contracts()[rf.ALERT_INDEX])
+    assert event.get("alert.sender_attested") is True                 # a target that holds only alert lines
+
+    docs = [rf.relay_doc("suricata", rf.alert_line(2000001 + n, prio=1, src=f"203.0.113.9:{4000 + n}"),
+                         logsource="host7", address="192.0.2.77", native_id=f"f{n}",
+                         when=rf.T0 + timedelta(seconds=n)) for n in range(3)]
+    result = rf.run_sweep(tmp_path / "forged", {rf.SYSLOG_INDEX: docs}, {rf.SYSLOG_INDEX: general})
+    [finding] = _stack(result)
+    assert finding["lane"] == "lead" and "Suricata raised 3 " in finding["claim"]
+    docs = [rf.alert_doc(rf.alert_line(2000001 + n, prio=1, src=f"203.0.113.9:{4000 + n}"), index=rf.SYSLOG_INDEX,
+                         variant="text", native_id=f"g{n}", when=rf.T0 + timedelta(seconds=n)) for n in range(3)]
+    result = rf.run_sweep(tmp_path / "sensor", {rf.SYSLOG_INDEX: docs}, {rf.SYSLOG_INDEX: general})
+    [finding] = _stack(result)
+    assert finding["lane"] == "high"
 
 
 # ------------------------------------------------------------------------------------------------ through the sweep
@@ -353,7 +467,9 @@ def _site_docs(alerts: int = 6, *, repeated: bool = True):
 
 
 def _contracts():
-    return {rf.SYSLOG_INDEX: contract_from_types(rf.SYSLOG_INDEX, rf.relay_types("text")),
+    # the general index's inventory names no alert-only sender (its sensors also send other programs); the alert
+    # index holds only alert lines
+    return {rf.SYSLOG_INDEX: contract_from_types(rf.SYSLOG_INDEX, rf.relay_types("text"), relay_alert_senders=()),
             rf.ALERT_INDEX: contract_from_types(rf.ALERT_INDEX, rf.relay_types("numeric"), role="network",
                                                 os_family="unknown")}
 
@@ -376,11 +492,14 @@ def test_the_alert_rules_fire_once_on_relayed_alerts_indexed_twice(tmp_path, mon
     assert stats["partitions"] > 4                                      # the copies were read partitions apart
     assert stats["linux_shapes"] == {rf.SYSLOG_INDEX: {"linux.text:syslog relay": len(syslog)},
                                      rf.ALERT_INDEX: {"linux.text:syslog relay": len(alert_index)}}
-    # seven alerts (six signatures, one line written twice), each read from two indices: seven events, seven copies
-    assert stats["skips"][DUPLICATE_SKIP] == 7
+    # seven alerts (six signatures, one line written twice), each read from two indices: seven events, and the
+    # other index's seven lines counted as their copies under their own reason
+    assert stats["skips"][COPY_SKIP] == 7 and "duplicate typed event across source partitions" not in stats["skips"]
     assert stats["skips"]["relayed syslog program 'auditbeat' is not normalized"] == 1
     [finding] = _stack(result)
-    assert finding["lane"] == "high"                                    # priority 1, as the same alerts from EVE
+    # priority 1, as the same alerts from EVE: the alert index is the sensors' own feed, so its copy shows each
+    # alert is the sensor's, whichever index was read first
+    assert finding["lane"] == "high"
     assert "Suricata raised 7 'Made Up Classification' alert(s)" in finding["claim"]
     assert "across 6 distinct signature(s) for traffic from 203.0.113.9 to 192.0.2.20" in finding["claim"]
     cells = {(row["rule_id"], row["target"]): row for row in result["cells"] if row["partition"] == "window"}
@@ -403,9 +522,12 @@ def test_the_alert_rules_fire_once_on_relayed_alerts_indexed_twice(tmp_path, mon
         if row["rule_id"] == "net.suricata_alert_stack" and row["target"] in states:
             states[row["target"]].add(row["state"])
     # the alert rule evaluated the alerts where they were read first; in the other index every alert line was a
-    # copy, so its partitions held no alert event of their own
+    # copy: its partitions that held alert lines are evaluated (their lines accounted for), never "no events"
     assert "evaluated_complete" in states[first]
-    assert states[second] - {"split"} == {"not_applicable_no_events"}
+    copied = [row for row in result["cells"] if row["rule_id"] == "net.suricata_alert_stack"
+              and row["target"] == second and (row["detail"] or {}).get("relayed_alert_copies")]
+    assert sum(row["detail"]["relayed_alert_copies"] for row in copied) == 7
+    assert {row["state"] for row in copied} == {"evaluated_complete"}
 
 
 @pytest.mark.parametrize("order", ["syslog_first", "alerts_first"])
@@ -440,20 +562,19 @@ def test_an_alert_index_holding_weeks_outside_the_window_changes_nothing_inside_
     docs = ({rf.SYSLOG_INDEX: syslog, rf.ALERT_INDEX: alert_index} if order == "syslog_first"
             else {rf.ALERT_INDEX: alert_index, rf.SYSLOG_INDEX: syslog})
     offered: list[tuple[int, int]] = []
-    unique = stage_mod.EventStage.unique_windows
+    remember = stage_mod.EventStage.relay_alert_copies
 
-    def counting(self, events, producers=("windows-",), **kwargs):
-        fresh, duplicates = unique(self, events, producers, **kwargs)
-        if producers == (RELAY_ALERT_NORMALIZER,):
-            offered.append((sum(1 for event in fresh if event.normalizer == RELAY_ALERT_NORMALIZER), len(duplicates)))
-        return fresh, duplicates
+    def counting(self, observed):
+        found, refused, why = remember(self, observed)
+        offered.append((len(observed) - len(found), len(found)))
+        return found, refused, why
 
-    monkeypatch.setattr(stage_mod.EventStage, "unique_windows", counting)
+    monkeypatch.setattr(stage_mod.EventStage, "relay_alert_copies", counting)
     result = rf.run_sweep(tmp_path, docs, _contracts(), start=low, end=high)
     stats = result["stats"]
     assert stats["records"] == len(syslog) + 5 and stats["errors"] == 0 and not result["partial"]
     assert stats["linux_shapes"][rf.ALERT_INDEX] == {"linux.text:syslog relay": 5}
-    assert stats["skips"][DUPLICATE_SKIP] == 5
+    assert stats["skips"][COPY_SKIP] == 5
     [finding] = _stack(result)
     assert "Suricata raised 5 'Made Up Classification' alert(s)" in finding["claim"]
     assert "across 5 distinct signature(s)" in finding["claim"] and "another day" not in finding["claim"]
@@ -491,7 +612,7 @@ def test_a_refused_dedup_store_leaves_alert_rules_partial_and_says_what_may_be_c
              and row["partition"] != "window" and row["target"] in (rf.SYSLOG_INDEX, rf.ALERT_INDEX)]
     assert cells and {row["state"] for row in cells} == {"evaluated_partial"}
     reasons = " ".join(str(row["detail"].get("reasons")) for row in cells)
-    assert "relayed alert dedup state refused 3 event id(s)" in reasons and "dedup floor spent (test)" in reasons
+    assert "relayed alert dedup state refused" in reasons and "dedup floor spent (test)" in reasons
     assert "may include duplicates" in reasons
     # a rule that reads no alerts is not made partial by it
     others = [row for row in result["cells"] if row["rule_id"] == "host.ssh_password_spraying"

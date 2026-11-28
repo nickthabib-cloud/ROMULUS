@@ -819,6 +819,58 @@ class EventStage:
         return fresh, duplicates
 
     @reclaiming_write
+    def relay_alert_copies(self, observed: list[tuple[str, str, str]]) -> tuple[dict[int, str], int, str]:
+        """Remember relayed alert lines by what they say, across partitions and targets, and find the copies.
+
+        `observed`: (line key, target, event id) of the relayed alerts a partition is about to evaluate. A line whose
+        key was first seen under another target is a copy of that alert: returns {position in `observed`: the event
+        id the line was first read as}. A line of the target that first held its key is an alert of its own (one
+        index can hold the same line twice). Also returns how many new keys could not be remembered (the store's
+        disk budget) and why: a copy of one of those, read later, is evaluated again. One short row per distinct
+        line, on the stage volume; no event or record body."""
+        db = self.windows_db
+        if not getattr(self, "_relay_alert_table", False):
+            db.execute("CREATE TABLE IF NOT EXISTS relay_alert (key TEXT PRIMARY KEY, target INTEGER NOT NULL, "
+                       "event TEXT NOT NULL) WITHOUT ROWID")
+            self._relay_alert_table = True
+            self._relay_alert_targets: dict[str, int] = {}
+        numbers = self._relay_alert_targets
+        keys = sorted({key for key, _target, _event in observed})
+        prior: dict[str, tuple[int, str]] = {}
+        for start in range(0, len(keys), 500):
+            chunk = keys[start:start + 500]
+            prior.update((key, (number, event)) for key, number, event in db.execute(
+                f"SELECT key, target, event FROM relay_alert WHERE key IN ({','.join('?' * len(chunk))})", chunk))
+        copies: dict[int, str] = {}
+        new: dict[str, tuple[int, str]] = {}
+        for position, (key, target, event) in enumerate(observed):
+            number = numbers.setdefault(target, len(numbers) + 1)
+            first = prior.get(key) or new.get(key)
+            if first is None:
+                new[key] = (number, event)
+            elif first[0] != number:
+                copies[position] = first[1]
+        rows = [(key, number, event) for key, (number, event) in sorted(new.items())]
+        refused, reason = 0, ""
+        if rows and self.budget is not None and self.windows_account is not None:
+            budget_reason = self.budget.new_key_reason(self.windows_account)
+            if budget_reason:
+                refused, reason, rows = len(rows), budget_reason, []
+        try:
+            self._cap_windows()
+            db.executemany("INSERT OR IGNORE INTO relay_alert VALUES (?, ?, ?)", rows)
+            db.commit()
+        except sqlite3.OperationalError as exc:
+            db.rollback()
+            refused, reason = refused + len(rows), f"writing the relayed alert store failed ({exc})"
+            if self.budget is not None:
+                if "full" in str(exc).lower():
+                    self.budget.refuse_capacity(self.windows_account, reason)
+                else:
+                    self.budget.fail(reason)
+        self._charge_windows_growth()
+        return copies, refused, reason
+
     def zeek_interim(self, observed: list[tuple[str, bool]], limit: int) -> tuple[dict[str, int], int, str]:
         """Remember Zeek connections (sensor and uid) whose interim record was evaluated, across partitions and targets.
 

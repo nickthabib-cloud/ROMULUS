@@ -423,6 +423,8 @@ from tests import throughput_fixture as tf
 # The manifest gains its partner sections (`recommendations` from the findings' ATT&CK mitigations, `indicators`
 # summarising the indicator export): only the manifest digest moved, and with those two keys removed it is the
 # earlier one (MANIFEST_BEFORE_PARTNER_SECTIONS).
+# net.suricata_alert_stack 5->6 (a group of unattested relayed alert lines stays a lead) moves only the digests
+# holding the rule's version field; with the version set back to 5 they are the earlier ones.
 GOLDEN_STACK = {'anchors': '3214bd0b324534f0828d1ed45fd25dc113e8da587e5690e1fe554935eb6f87cf',
  # Fleet member hosts staged as memberships add two ranking statements: only the audit's rank query count moved.
  # The ranking version rank@1 -> rank@2 (fleet member hosts keep the rule's evidence, timed by their own record) moves
@@ -444,16 +446,16 @@ GOLDEN_STACK = {'anchors': '3214bd0b324534f0828d1ed45fd25dc113e8da587e5690e1fe55
  'baseline_window_counts': '7cc0f5555260b0533927f47cfe29e6a543e2d921b0cc79e4b6b89f418d6052f8',
  'baseline_window_event_hours': 'e2b7f260fd489fbd23e538c741b30181a7e2a98b89a1bac3b1f8a6cbecebe945',
  'baseline_window_scope_hours': '4b73b3426ea6cf0570205ba4319a7481466e43cdcb5d210679f4e69a813bad3d',
- 'candidates': '05c55f96f3109b84e55b15dd4549715d38fc1decf2073099c078559e9a33fe9c',
+ 'candidates': '52ed6662a0130e527f2ccad41f1c4bcc55d40b55b2877bb579235afe2f425850',
  'entities': 'f26a3ccda6f16d94a0b0822914a0827ecd57ab81791dec1e39227f76a3529f17',
  'event_citations': '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
  'event_entities': 'eff8a025e1e2912008cbc1ab1ab03ae386f747e78043e93e8586f464003a963d',
  'events': '9b9544ad6f24d002f3f71d874518df5ecee3d968e12ec1fd5c9dce2345d7a87f',
  'expansion': 'e7a94c167f9a42d9adb20a9ee7660abd45c407ecf30baf023f31b465f0b845fa',
  'links': '5fa22b4162492394955b6b1873f566f427a58dfd7529c0df73e87a6da8daa76f',
- 'manifest': 'e525b37f72a8253e25f331af3ca7a46c3e1b384bd0a6bfda117fe96f07de6da0',
+ 'manifest': 'de7105f834840ff6736458b0cfc90542881af72a202f3e1cebee3e367789c72c',
  'raw': '086888c80ae778b509acd5d6cdb73c185d54969d3820885e04de8b5d9c2d45cc',
- 'rule_cells': '8ab351c31d22ad804ebc0ed29fa8e59bd6d6042bbc2faae26a76ecc96af2702e',
+ 'rule_cells': '024e83979fe2b760c79f94aaf50a2a4f8bb877e80986631a2eee1bf5971ef82e',
  'stats': '7a85376b388becf5bb871ff20305b06feb6e9b059594f20e89c2aab7c9911faa',
  'tasks': '1e1eeb69d05da151bec8f6dff43c1863a4eb43a288f84c1ba35168311b303360'}
 # The rule-estimate stack's digests (expansion seeded by the urgent and high lanes, as before evidence ranking;
@@ -469,16 +471,16 @@ GOLDEN_STACK_BY_RULE_ESTIMATE = {'anchors': '3214bd0b324534f0828d1ed45fd25dc113e
  'baseline_window_counts': '7cc0f5555260b0533927f47cfe29e6a543e2d921b0cc79e4b6b89f418d6052f8',
  'baseline_window_event_hours': 'e2b7f260fd489fbd23e538c741b30181a7e2a98b89a1bac3b1f8a6cbecebe945',
  'baseline_window_scope_hours': '4b73b3426ea6cf0570205ba4319a7481466e43cdcb5d210679f4e69a813bad3d',
- 'candidates': '05c55f96f3109b84e55b15dd4549715d38fc1decf2073099c078559e9a33fe9c',
+ 'candidates': '52ed6662a0130e527f2ccad41f1c4bcc55d40b55b2877bb579235afe2f425850',
  'entities': 'f26a3ccda6f16d94a0b0822914a0827ecd57ab81791dec1e39227f76a3529f17',
  'event_citations': '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
  'event_entities': 'eff8a025e1e2912008cbc1ab1ab03ae386f747e78043e93e8586f464003a963d',
  'events': '9b9544ad6f24d002f3f71d874518df5ecee3d968e12ec1fd5c9dce2345d7a87f',
  'expansion': 'e7a94c167f9a42d9adb20a9ee7660abd45c407ecf30baf023f31b465f0b845fa',
  'links': '5fa22b4162492394955b6b1873f566f427a58dfd7529c0df73e87a6da8daa76f',
- 'manifest': '8c9fa266151c8065dbd447970dbf5d185bf8b6f47c367da2541b27be89365735',
+ 'manifest': 'ef2a7fa575cf4725027673f9fef958ff9ad489ed8167a7cb5e30e739217730d0',
  'raw': '086888c80ae778b509acd5d6cdb73c185d54969d3820885e04de8b5d9c2d45cc',
- 'rule_cells': '8ab351c31d22ad804ebc0ed29fa8e59bd6d6042bbc2faae26a76ecc96af2702e',
+ 'rule_cells': '024e83979fe2b760c79f94aaf50a2a4f8bb877e80986631a2eee1bf5971ef82e',
  'stats': '7a85376b388becf5bb871ff20305b06feb6e9b059594f20e89c2aab7c9911faa',
  'tasks': '1e1eeb69d05da151bec8f6dff43c1863a4eb43a288f84c1ba35168311b303360'}
 GOLDEN_CANDIDATES_BY_RULE_ESTIMATE = GOLDEN_STACK_BY_RULE_ESTIMATE['candidates']

@@ -19,6 +19,9 @@ from romulus.evidence.linux_text_types import SYSLOG_WRITER_CAVEAT
 from romulus.evidence.normalize import SYSLOG_TIME_CAVEAT, normalize_hits, raw_digest
 from romulus.evidence.syslog_relay import (
     MAX_BODY_CHARS,
+    NO_HOST_CAVEAT,
+    PEER_HOST_CAVEAT,
+    RELAY_NORMALIZER,
     RELAY_SHAPE,
     TAB_CAVEAT,
     is_relay_syslog,
@@ -94,7 +97,7 @@ LOOKALIKES = {
     "empty_program": lambda s: {**s, "program": ""},
     "program_list": lambda s: {**s, "program": ["sshd"]},
     "no_logsource": lambda s: {k: v for k, v in s.items() if k != "logsource"},
-    "blank_logsource": lambda s: {**s, "logsource": "   "},
+    "arkime_session": lambda s: {**s, "firstPacket": 1731938400000, "lastPacket": 1731938401000},
     "no_message": lambda s: {k: v for k, v in s.items() if k != "message"},
     "message_list": lambda s: {**s, "message": ["<38>Jan  1 00:00:00 host1 sshd[1]: x", "x"]},
     "message_object": lambda s: {**s, "message": {"text": "x"}},
@@ -283,6 +286,84 @@ def test_a_tag_with_a_slash_reaches_its_reader_under_its_whole_name():
     assert not skips and event.family == "mail_message" and event.get("mail.message_id") == "ABCD1234EF"
     assert event.get("log.syslog.facility.name") == "mail"
     assert event.fields["mail.message_id"].origin == "r1:message~postfix/smtpd"
+
+
+# ------------------------------------------------------------------------------------------------ host identity
+LOGIN = "Accepted password for user1 from 203.0.113.9 port 40001 ssh2"
+
+
+@pytest.mark.parametrize("logsource,expected", [
+    ("host1", "host1"), ("HOST1", "host1"), ("Host1.Example.TEST.", "host1"), ("  host1  ", "host1"),
+    ("192.0.2.44", "192.0.2.44"), ("2001:DB8::44", "2001:db8::44"),
+])
+def test_a_header_host_name_is_read_as_the_other_text_headers_are(logsource, expected):
+    [event], _ = _one(rf.relay_doc("sshd", LOGIN, logsource=logsource, address="192.0.2.10"))
+    assert event.host == expected and PEER_HOST_CAVEAT not in event.caveats
+    assert event.get("log.syslog.hostname") == logsource.strip()            # the name as written stays typed
+    assert record_host(rf.relay_doc("made-up", "x", logsource=logsource)["_source"]) == expected
+
+
+@pytest.mark.parametrize("logsource", ["localhost", "LOCALHOST", "localhost.localdomain", "localhost.", "-", "(none)",
+                                       "", "   ", "127.0.0.1", "::1", "ip6-localhost"])
+def test_a_header_name_that_names_no_one_machine_is_never_a_host_identity(logsource):
+    """Every machine may call itself localhost: such a line's host is the address the relay received it from, the
+    event says so, and with no usable address the event has no host at all, never the shared name."""
+    events = []
+    for address in ("192.0.2.31", "192.0.2.32"):
+        hit = rf.relay_doc("sshd", LOGIN, logsource=logsource, address=address, native_id=f"h-{address}")
+        assert is_relay_syslog(hit["_source"])
+        [event], skips = _one(hit)
+        assert not skips and event.host == address and PEER_HOST_CAVEAT in event.caveats
+        assert event.fields["host.name"].origin == f"h-{address}:host#relay-peer"
+        assert record_host(hit["_source"]) == address
+        events.append(event)
+    assert events[0].host != events[1].host
+    for address in (None, "relay.example.test", "127.0.0.1", "::"):
+        hit = rf.relay_doc("sshd", LOGIN, logsource=logsource, address=address)
+        [event], _ = _one(hit)
+        assert event.host is None and NO_HOST_CAVEAT in event.caveats and event.family == "auth"
+        assert record_host(hit["_source"]) == ""
+        assert ("host", logsource.strip(), "host") not in event.entities()
+
+
+def test_a_sequence_across_two_machines_that_both_say_localhost_is_never_one_hosts(tmp_path):
+    """Failed logins on one machine and an accepted login on another are no "success after failures" when both
+    headers say localhost: the two machines stay two hosts. The same lines from one machine are that finding."""
+    from romulus.sources.profile import contract_from_types
+
+    def lines(first, second):
+        docs = [rf.relay_doc("sshd", f"Failed password for user1 from 203.0.113.9 port {5000 + n} ssh2",
+                             logsource="localhost", address=first, native_id=f"f{n}",
+                             when=rf.T0 + timedelta(seconds=n)) for n in range(8)]
+        docs.append(rf.relay_doc("sshd", "Accepted password for user1 from 203.0.113.9 port 6000 ssh2",
+                                 logsource="localhost", address=second, native_id="ok",
+                                 when=rf.T0 + timedelta(seconds=30)))
+        return docs
+
+    contract = contract_from_types(rf.SYSLOG_INDEX, rf.relay_types())
+    apart = rf.run_sweep(tmp_path / "apart", {rf.SYSLOG_INDEX: lines("192.0.2.31", "192.0.2.32")},
+                         {rf.SYSLOG_INDEX: contract})
+    assert "host.ssh_success_after_failures" not in {row["rule_id"] for row in apart["candidates"]}
+    hosts = {row["host"] for row in apart["events"] if row["family"] == "auth"}
+    assert hosts <= {"192.0.2.31", "192.0.2.32"} and "localhost" not in hosts
+    same = rf.run_sweep(tmp_path / "same", {rf.SYSLOG_INDEX: lines("192.0.2.31", "192.0.2.31")},
+                        {rf.SYSLOG_INDEX: contract})
+    [finding] = [row for row in same["candidates"] if row["rule_id"] == "host.ssh_success_after_failures"]
+    assert "192.0.2.31" in finding["claim"] and "localhost" not in finding["claim"]
+
+
+def test_relayed_host_events_are_identified_under_the_envelope_readers_own_version():
+    """The shared readers type the line (their normalizer names them); the event id carries the envelope reader's
+    version, so an event typed under an earlier reading of the envelope is never reused for this one."""
+    from romulus.evidence.typed import event_id
+
+    [event], _ = _one(rf.relay_doc("sshd", LOGIN, native_id="v1"))
+    assert event.normalizer == normalize.NORMALIZER_VERSION
+    assert event.id == event_id("auth", event.raw, RELAY_NORMALIZER) != event_id("auth", event.raw)
+    head = rf.relay_doc("sudo", "user1 : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/a", native_id="s1", pid=5)
+    rest = rf.relay_doc("sudo", "user1 : (command continued) b", native_id="s2", pid=5)
+    [joined], _skips, _errors = normalize_hits([head, rest])
+    assert joined.id == event_id("privilege_use", joined.raw, RELAY_NORMALIZER) and len(joined.raw) == 2
 
 
 # ------------------------------------------------------------------------------------------------ routing by program
@@ -508,6 +589,66 @@ def test_an_alert_whose_signature_nests_brackets_and_trailers_is_typed_with_work
     assert event.get("alert.signature") == message(8_000)
     assert (event.get("alert.category"), event.get("alert.severity")) == ("Made Up Classification", 2)
     assert _calls(_normalize, [doc(16_000)]) == _calls(_normalize, [doc(2_000)])
+
+
+SUDO_ADVERSARIAL = {
+    "runas_repeats": lambda n: "u : PWD=" + " ; USER=a ; ENV=b" * (n // 17),
+    "pwd_separators": lambda n: "u : TTY=pts/0 ; PWD=" + " ; " * (n // 3),
+    "chroot_then_pwd": lambda n: "u : CHROOT=" + " ; PWD=x" * (n // 8),
+    "env_separators": lambda n: "u : PWD=/ ; USER=a ; ENV=" + "x ;" * (n // 3),
+    "denial_text": lambda n: "u : unknown user " + "x" * n + " ; PWD=/ ; USER=a ; COMMAND=/bin/id",
+}
+
+
+@pytest.mark.parametrize("name", sorted(SUDO_ADVERSARIAL))
+def test_the_sudo_reader_is_linear_on_a_64_kib_body(name):
+    """A sudo record's working directory and command are the caller's text and may repeat the record's own
+    separators. Reading a 64 KiB body does work in proportion to its length (calls counted, not time), whichever
+    shipper carried it, and gives what the reference expression gives."""
+    build = SUDO_ADVERSARIAL[name]
+    quarter, full = build(16 * 1024), build(64 * 1024)
+    assert len(full) >= 60_000
+    small, large = _calls(normalize.sudo_record, quarter), _calls(normalize.sudo_record, full)
+    assert large <= 4.5 * small + 50, (small, large)
+    for body in (build(2_000), build(400)):                 # sizes the reference expression still answers quickly
+        reference = normalize._SUDO.match(body)
+        assert normalize.sudo_record(body) == (reference.groupdict() if reference else None)
+    # through the relay path, at the line bound: one typed event or one counted skip, in linear work
+    small = _calls(_normalize, [rf.relay_doc("sudo", quarter)])
+    large = _calls(_normalize, [rf.relay_doc("sudo", full[:MAX_BODY_CHARS])])
+    assert large <= 4.5 * small + 200, (small, large)
+
+
+def test_the_sudo_reader_gives_exactly_what_the_reference_expression_gives():
+    import random
+
+    pieces = ["user1", " : ", " ; ", "HOST=h1", "TTY=pts/0", "CHROOT=/srv", "PWD=/home/u", "PWD=", "USER=root",
+              "USER=", "GROUP=adm", "TSID=000A", "ENV=A=1 B=2", "ENV=", "COMMAND=/bin/id -a", "COMMAND=", " ;", " ",
+              ";", "\n", "x", "3 incorrect password attempts", "command not allowed", "unknown user bob",
+              "a password is required", "  ", "USER=a b", "=", "PWD"]
+    fields = ("3 incorrect password attempts ; ", "HOST=h1 ; ", "TTY=pts/0 ; ", "CHROOT=/a ; b ; ", "PWD=/x ; y ; ",
+              "USER=root ;", " GROUP=adm ;", " TSID=1 ;", " ENV=A=1 ; USER=q ; B ;",
+              " COMMAND=/bin/sh -c 'a ; USER=x ; b'")
+    rng = random.Random(7)
+    matched = 0
+    for n in range(40_000):
+        if n % 3 == 0:
+            parts = ["user1", " : "]
+            for field in fields:
+                if rng.random() < 0.7:
+                    parts.append(field)
+                if rng.random() < 0.12:
+                    parts.append(rng.choice(pieces))
+            if rng.random() < 0.1:
+                parts.append("\n")
+            body = "".join(parts)
+        else:
+            body = "".join(rng.choice(pieces) for _ in range(rng.choice((3, 6, 10, 16, 24))))
+        reference = normalize._SUDO.match(body)
+        expected = reference.groupdict() if reference else None
+        assert normalize.sudo_record(body) == expected, body
+        matched += expected is not None
+    assert matched > 1_000
 
 
 def test_surrogates_in_a_relayed_record_are_replaced_and_named_never_a_crash():

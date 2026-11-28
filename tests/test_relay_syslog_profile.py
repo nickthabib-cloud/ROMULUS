@@ -219,6 +219,61 @@ def test_a_relay_index_of_host_lines_is_a_linux_host_source_with_hosts_from_logs
     assert {"auth", "net_alert", "privilege_use", "mail_message"} <= families
 
 
+def test_the_inventory_names_hosts_as_the_normalizer_does_and_the_senders_that_are_alert_feeds():
+    """Hosts are the header names as events carry them (lower case, first label); records whose header names no one
+    machine are counted apart, never as a host called localhost. A sender that sends alert lines and no other
+    program is an alert feed; one that also sends other programs is not, and without complete counts none is."""
+    docs = _syslog_docs()
+    profile, contract = build_profile(TinyIndex({rf.SYSLOG_INDEX: (rf.relay_mapping_body(), docs)}), rf.SYSLOG_INDEX)
+    assert contract.relay_alert_senders == ("sensor1",)
+    assert profile.model_dump()["linux_text"]["relay"]["alert_senders"] == ["sensor1"]
+    mixed = docs + [rf.relay_doc("kernel", "made-up notice", logsource="sensor1", native_id="k1"),
+                    rf.relay_doc("sshd", "x", logsource="Host2.Example.TEST.", native_id="c1")]
+    profile, contract = build_profile(TinyIndex({rf.SYSLOG_INDEX: (rf.relay_mapping_body(), mixed)}),
+                                      rf.SYSLOG_INDEX)
+    assert contract.relay_alert_senders == ()
+    assert profile.hosts == {"host1": 13, "host2": 7, "host3": 5, "sensor1": 7}
+    unnamed = docs + [rf.relay_doc("sshd", "x", logsource="localhost", address=f"192.0.2.{30 + n}", native_id=f"l{n}")
+                      for n in range(3)]
+    profile, contract = build_profile(TinyIndex({rf.SYSLOG_INDEX: (rf.relay_mapping_body(), unnamed)}),
+                                      rf.SYSLOG_INDEX)
+    relay = profile.model_dump()["linux_text"]["relay"]
+    assert "localhost" not in profile.hosts and relay["unnamed_host_records"] == 3
+    assert any("names no one machine" in note for note in relay["notes"])
+    assert contract.relay_alert_senders is None            # a sender without a name: no sender is taken for a sensor
+    assert "relay_alert_senders" not in contract_from_types("t", tf.HOST_TYPES).model_dump()
+
+
+def test_a_windows_target_is_no_relay_target_in_its_contract_or_its_profile(monkeypatch):
+    """One gate decides both: a Windows host source whose mapping also holds the envelope's field names gets no
+    relay contract, and the preflight neither asks for nor merges relay hosts into its inventory."""
+    from romulus.sources import profile as profiles
+
+    types = {**rf.relay_types(), "winlog.channel": "keyword", "winlog.computer_name": "keyword",
+             "winlog.event_id": "keyword", "winlog.provider_name": "keyword", "winlog.record_id": "long",
+             "event.dataset": "keyword"}
+    assert profiles.relay_mapping(types)
+    assert not profiles.relay_target(types, ecar=False, windows=True)
+    assert profiles.relay_target(types, ecar=False, windows=False)
+    assert not profiles.relay_target(types, ecar=True, windows=False)
+    contract = contract_from_types("win", types, role="host", os_family="windows")
+    assert not contract.relay_syslog and contract.spec("host.name").native == "winlog.computer_name"
+    assert contract.spec("host.ip") is None
+    calls = []
+    monkeypatch.setattr(profiles, "_relay_profile", lambda *args: calls.append(args) or None)
+    monkeypatch.setattr(profiles, "source_role", lambda *_args: "host")
+    monkeypatch.setattr(profiles, "source_os_family", lambda *_args: "windows")
+    monkeypatch.setattr(profiles, "_windows_record_count", lambda *_args: 5)
+    monkeypatch.setattr(profiles, "_extra_host_inventory", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(profiles, "_temporal_inventory", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(profiles, "_mixed_text_profile", lambda *_args: (False, None))
+    monkeypatch.setattr(profiles, "_text_missing_host_count", lambda *_args: None)
+    docs = [rf.relay_doc("sshd", "x", native_id="w1")]
+    built, built_contract = build_profile(TinyIndex({"win": (rf.relay_mapping_body(), docs)}), "win")
+    assert not calls and built.hosts == {} and not built_contract.relay_syslog
+    assert "linux_text" not in built.model_dump() or "relay" not in built.model_dump()["linux_text"]
+
+
 def test_an_index_of_only_relayed_alert_lines_is_network_alert_telemetry():
     client = _source()
     profile, contract = build_profile(client, rf.ALERT_INDEX)

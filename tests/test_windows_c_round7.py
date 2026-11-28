@@ -264,8 +264,9 @@ def test_native_scale4_releases_use_global_room_without_poisoning_later_findings
     assert fixture.deterministic_golden_digests(previous)["candidates"] == (
         "5f85db10b783860b1c48e42b201b30bef210a011da866beda0dbf4d465ae7095")
     # host.account_or_group_change 7->8 moves only the current digest; the prior-version digest above is unchanged.
+    # So does net.suricata_alert_stack 5->6 (the same check: with the version set back to 5 it is the earlier one).
     assert fixture.deterministic_golden_digests(snapshot)["candidates"] == (
-        "de02dc55d1252fac144f2e6c2842c0d0e6bf577905233d9c0f13a9671d0af67f")
+        "0858deeade2d6d729e3845821962dd011367b656f4ffd51fc580c6dda1951a69")
     assert any(row["rule_id"] == "host.shell_spawned_by_connected_process" and row["event_ids"]
                for row in snapshot["candidates"])
 

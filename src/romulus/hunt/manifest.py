@@ -17,7 +17,7 @@ from romulus.evidence.arkime_protocols import ARKIME_NORMALIZER
 from romulus.evidence.ecar import ECAR_NORMALIZER
 from romulus.evidence.normalize import NORMALIZER_VERSION
 from romulus.evidence.suricata_protocols import SURICATA_NORMALIZER
-from romulus.evidence.syslog_relay import RELAY_ALERT_NORMALIZER
+from romulus.evidence.syslog_relay import RELAY_ALERT_NORMALIZER, RELAY_NORMALIZER
 from romulus.evidence.windows import WINDOWS_NORMALIZER
 from romulus.evidence.zeek import ZEEK_NORMALIZER
 from romulus.hunt.packets import PACKET_NORMALIZER
@@ -35,7 +35,8 @@ def normalizer_versions() -> dict[str, str]:
     return {"lab-ecs": NORMALIZER_VERSION, "windows-ecs": WINDOWS_NORMALIZER,
             "zeek-ecs": ZEEK_NORMALIZER, "ecar": ECAR_NORMALIZER,
             "suricata-eve": SURICATA_NORMALIZER, "arkime": ARKIME_NORMALIZER,
-            "suricata-syslog": RELAY_ALERT_NORMALIZER}
+            "suricata-syslog": RELAY_ALERT_NORMALIZER,
+            "syslog-relay": RELAY_NORMALIZER}
 
 
 def baseline_site(s: Settings, targets: list[str]) -> str:

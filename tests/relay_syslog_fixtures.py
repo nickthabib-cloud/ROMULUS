@@ -175,6 +175,10 @@ def run_sweep(stage_dir, docs: dict[str, list[dict]], contracts: dict, *, profil
         repo.save_profile("h1", profile)
     repo.set_hunt_state("h1", "running")
     sweep = Sweep(repo, client, "h1", span, contracts, stage_dir=stage_dir)
+    # these sweeps hold a few kilobytes of state: the share of the test machine's volume the budget keeps free by
+    # default says nothing about them, and a nearly full disk must not turn them partial
+    sweep.budget.reserve = 0
+    sweep.budget.low_space = ""
     if before is not None:
         before(sweep)
     for target in targets:

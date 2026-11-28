@@ -18,7 +18,19 @@ and `grok-patterns`.
 
 A document is this envelope by its shape alone (`is_relay_syslog`); a field named `type` or `tags` is site-chosen and
 never read. A document that carries any ECS object another shipper writes (`event`, `host` as an object, `log`,
-`process`, `agent`, `input`, `data_stream`, `ecs`, `winlog`) or a Windows event marker is not this envelope.
+`process`, `agent`, `input`, `data_stream`, `ecs`, `winlog`), a Windows event marker or an Arkime session's packet
+times is not this envelope.
+
+The host. A syslog header's host name is whatever the sending machine calls itself. It is read as the other text
+headers are (lower case, without a trailing dot, its first label), and a name that names no one machine (`localhost`,
+`-`, `(none)`, an empty name, a loopback address) is never a host identity: every machine that says `localhost` would
+become one host. Such a line's host is the address the relay received it from (the string `host`), and the event
+says so; with neither, the event has no host.
+
+Who sent an alert line. Any host that can reach the relay can write a line under the IDS's program name (`logger -t
+suricata`). The envelope cannot show that a line came from the IDS engine, so an alert line counts as the sensor's
+only when its sender is one the target's inventory shows sending nothing but alert lines (`alert_sender_attested`);
+every other relayed alert is typed with a caveat and a typed marker, and no rule lifts it above a lead.
 
 The body. rsyslog replaces a control character it receives with its escape prefix and the character's three-digit
 octal code (`$EscapeControlCharactersOnReceive`, `$ControlCharacterEscapePrefix`), so a tab arrives as the four
@@ -44,6 +56,8 @@ that is cut to `MAX_TRAILER` characters first.
 """
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import math
 import re
 from dataclasses import dataclass
@@ -55,7 +69,11 @@ from romulus.evidence.typed import Outcome
 
 # The producer of typed alerts read from relayed syslog lines. Their event id is the alert's own identity (sensor,
 # time, signature, protocol and endpoints), never the document's, so a line indexed twice is one event.
-RELAY_ALERT_NORMALIZER = "suricata-syslog@1"
+RELAY_ALERT_NORMALIZER = "suricata-syslog@2"
+# The producer in the event ids of typed host events read from relayed lines. The readers are the shared text
+# readers, so the events carry their normalizer; the id carries this version, so events typed under an earlier
+# reading of the envelope (its host identity among them) are never reused.
+RELAY_NORMALIZER = "syslog-relay@2"
 # The name relayed lines are counted under among a target's record shapes.
 RELAY_SHAPE = "linux.text:syslog relay"
 MAX_PROGRAM_CHARS = 256
@@ -71,7 +89,15 @@ _FOREIGN_OBJECTS = ("event", "data_stream", "log", "process", "agent", "input", 
 # Top-level names of other flat shapes (dotted ECS names a pipeline wrote as literal keys, Windows event exports,
 # Suricata EVE and Zeek records).
 _FOREIGN_KEYS = ("event.dataset", "data_stream.dataset", "event.module", "host.name", "event.original", "input.type",
-                 "log.file.path", "Channel", "EventID", "SourceName", "event_type", "_path")
+                 "log.file.path", "Channel", "EventID", "SourceName", "event_type", "_path", "firstPacket",
+                 "lastPacket")
+# Header host names that name no one machine: a host identity is never taken from them.
+NONUNIQUE_HOSTS = frozenset({"localhost", "localhost4", "localhost6", "ip6-localhost", "ip6-loopback", "-",
+                             "(none)", "none", "unknown"})
+PEER_HOST_CAVEAT = ("Host is the address the relay received the line from: the syslog header names no unique host "
+                    "(a name such as localhost that many machines give themselves)")
+NO_HOST_CAVEAT = ("The syslog header names no unique host and the relay recorded no sender address: the event is "
+                  "attributed to no host")
 _PRIORITY_NAMES = ("priority", "syslog_pri")
 _FACILITY_NAMES = ("facility", "syslog_facility_code")
 _SEVERITY_NAMES = ("severity", "syslog_severity_code")
@@ -112,7 +138,7 @@ def is_relay_syslog(source) -> bool:
     if not isinstance(source, dict):
         return False
     program, logsource = source.get("program"), source.get("logsource")
-    if not (isinstance(program, str) and program and isinstance(logsource, str) and logsource.strip()
+    if not (isinstance(program, str) and program and isinstance(logsource, str)
             and isinstance(source.get("message"), str)):
         return False
     host = source.get("host")
@@ -163,19 +189,52 @@ def relay_body(source: dict) -> str:
     return body.replace(TAB_ESCAPE, "\t") if TAB_ESCAPE in body else body
 
 
-def relay_host(source: dict) -> str | None:
-    """The host that wrote the line: the envelope's `logsource`, trimmed; None when it holds none."""
-    value = source.get("logsource")
-    if not isinstance(value, str):
+def _address(value) -> str | None:
+    """A string as one host's address, canonical; None for anything else, a loopback or an unspecified address."""
+    if not isinstance(value, str) or not 0 < len(value) <= 64:
         return None
-    value = value.strip()
-    return value[:MAX_HOST_CHARS] or None
+    try:
+        address = ipaddress.ip_address(value.strip().strip("[]"))
+    except ValueError:
+        return None
+    mapped = getattr(address, "ipv4_mapped", None)
+    address = mapped or address
+    return None if address.is_loopback or address.is_unspecified else str(address)
+
+
+def header_host(name) -> str | None:
+    """A syslog header's host name as a host identity: lower case, without a trailing dot, its first label (an
+    address whole); None for a name that names no one machine."""
+    if not isinstance(name, str) or len(name) > 1024:
+        return None
+    header = name.strip().lower().rstrip(".")
+    if not header:
+        return None
+    if ":" in header or header.replace(".", "").isdigit():
+        return _address(header)
+    short = header.split(".", 1)[0]
+    return short[:MAX_HOST_CHARS] if short and short not in NONUNIQUE_HOSTS else None
+
+
+def relay_identity(source: dict) -> tuple[str | None, str]:
+    """(host identity, the envelope field it was read from) of a relayed line: the header's host name (`logsource`)
+    when it names one machine, else the address the relay received the line from (`host`), else (None, "")."""
+    named = header_host(source.get("logsource"))
+    if named is not None:
+        return named, "logsource"
+    peer = _address(source.get("host"))
+    return (peer, "host") if peer is not None else (None, "")
+
+
+def relay_host(source: dict) -> str | None:
+    """The host a relayed line is attributed to (`relay_identity`); None when the envelope identifies none."""
+    return relay_identity(source)[0]
 
 
 @dataclass(frozen=True)
 class RelayLine:
     """One relayed line, with the document field each value was read from."""
-    host: str
+    host: str | None                       # the host identity (relay_identity), None when the envelope gives none
     program: str
     body: str
     when: datetime
@@ -187,6 +246,8 @@ class RelayLine:
     facility_label: tuple[str, str] | None = None
     severity_label: tuple[str, str] | None = None
     tabs: bool = False                     # the body held the sender's tab escape
+    host_field: str = "logsource"          # the envelope field the host identity was read from ("" for none)
+    logsource: str = ""                    # the header's host name as written
 
 
 def _label(source: dict, names: tuple[str, ...]) -> tuple[str, str] | None:
@@ -213,8 +274,11 @@ def relay_line(source: dict) -> RelayLine:
         facility = facility or (priority[0] >> 3, priority[1])
         severity = severity or (priority[0] & 7, priority[1])
     message = source.get("message")
+    host, host_field = relay_identity(source)
+    logsource = source.get("logsource")
     return RelayLine(
-        host=relay_host(source) or "", program=source["program"], body=relay_body(source), when=when, pid=pid or None,
+        host=host, host_field=host_field, logsource=logsource.strip() if isinstance(logsource, str) else "",
+        program=source["program"], body=relay_body(source), when=when, pid=pid or None,
         address=address.strip() if isinstance(address, str) and address.strip() else None,
         priority=priority, facility=facility, severity=severity,
         facility_label=_label(source, _FACILITY_LABELS), severity_label=_label(source, _SEVERITY_LABELS),
@@ -307,20 +371,64 @@ def parse_relay_alert(body: str) -> ParsedLine | None:
     return ParsedLine("net_alert", fields, Outcome.unknown, tuple(caveats))
 
 
+_SIGNATURE_ID = re.compile(r"\[\d{1,10}:\d{1,10}:\d{1,10}\]")
+_ALERT_WORDS = ("[Classification:", "[Priority:", "[**]")
+ALERT_SHAPE_WINDOW = 512
+UNREAD_ALERT_FORM = ALERT_HEAD_UNTYPED + "it names a signature or an alert trailer in a form no reader types"
+
+
+def alert_shaped(body: str) -> bool:
+    """Whether a body under the IDS's program looks like an alert in any form: a signature id (`[gid:sid:rev]`) near
+    its start, or one of the alert trailer's words anywhere. Fixed-string searches and one search of a bounded
+    prefix."""
+    if not isinstance(body, str):
+        return False
+    return (_SIGNATURE_ID.search(body, 0, ALERT_SHAPE_WINDOW) is not None
+            or any(word in body for word in _ALERT_WORDS))
+
+
 def alert_skip_reason(body: str) -> str | None:
-    """Why a body that begins as an alert line was not typed; None for any other body (an engine notice)."""
-    if not isinstance(body, str) or not is_alert_head(body[:64]):
+    """Why a body that looks like an alert was not typed; None for any other body (an engine notice). An alert the
+    readers decline is never counted as a notice: it hides an alert."""
+    if not alert_shaped(body):
         return None
-    return DECODER_EVENT if " [**] [Raw pkt: " in body else MALFORMED_ALERT
+    if " [**] [Raw pkt: " in body:
+        return DECODER_EVENT
+    return MALFORMED_ALERT if is_alert_head(body[:64]) else UNREAD_ALERT_FORM
 
 
-def alert_identity(sensor: str, when: datetime, fields: dict[str, object], ordinal: int = 0) -> str:
-    """The identity of one relayed alert: its sensor, its time to the millisecond, its signature (gid:sid:rev) and
-    action, its protocol and its endpoints, and which of the identical lines of one index it is. Two documents that
-    hold the same line (the same alert indexed twice, in two indices) have one identity."""
+def alert_content_key(sensor: str | None, when: datetime, fields: dict[str, object]) -> str:
+    """What two documents holding the same alert line share: the sensor, the time to the millisecond, the signature
+    (gid:sid:rev) and action, the protocol and the endpoints, as one short digest. The same alert indexed in two
+    targets has one key; it is never an event's identity by itself, because one index can hold the same line twice
+    (one signature firing twice on one flow in a millisecond)."""
     millis = (when - _EPOCH) // timedelta(milliseconds=1)
     parts = [sensor, millis, fields.get("alert.gid"), fields.get("alert.signature_id"), fields.get("alert.rev"),
              fields.get("alert.action"), fields.get("network.transport") or fields.get("network.iana_number"),
              fields.get("source.ip"), fields.get("source.port"), fields.get("destination.ip"),
-             fields.get("destination.port"), ordinal]
-    return "|".join("" if part is None else str(part) for part in parts)
+             fields.get("destination.port")]
+    text = "|".join("" if part is None else str(part) for part in parts)
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def alert_identity(content_key: str, index: str, native_id: str) -> str:
+    """The identity of one relayed alert: what its line says (`alert_content_key`) and the document that holds it.
+    Identical lines of one index are separate alerts however they are read (in one batch, in several, or by a
+    later query); a copy of a line in another target is recognized by the content key, never by this identity."""
+    return f"{content_key}|{index}/{native_id}"
+
+
+UNATTESTED_ALERT_CAVEAT = ("Alert line relayed from a general syslog sender: the record does not show it came from "
+                           "the IDS engine (any host that reaches the relay can write a line under this program)")
+
+
+def alert_sender_attested(contract, sender: str | None) -> bool:
+    """Whether a relayed alert line's sender is one the target's own inventory shows to be an alert feed: the target
+    holds only alert lines (it was profiled as network alert telemetry), or the preflight counted this sender
+    sending alert lines and no other program. Without a contract, or without a complete inventory, no sender is."""
+    if contract is None or not getattr(contract, "relay_syslog", False):
+        return False
+    if getattr(contract, "role", None) == "network":
+        return True
+    senders = getattr(contract, "relay_alert_senders", None)
+    return sender is not None and senders is not None and sender in senders

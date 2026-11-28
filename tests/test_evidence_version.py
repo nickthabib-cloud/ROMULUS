@@ -323,7 +323,11 @@ def test_arkime_normalization_matches_the_pinned_producer_version():
 # to how it is read or identified needs a new producer version.
 RELAY_ALERT_EVIDENCE_FILES = ("syslog_relay.py", "normalize.py", "linux_service_text.py", "linux_text_types.py",
                               "community.py", "typed.py")
-PINNED_RELAY_ALERT = {"suricata-syslog@1": "4752e7474bd9ef8920748911e8806a1af73ba84f138828895381b030717983d9"}
+# Version 2: an alert's identity is its line and the document that holds it (identical lines of one index are never
+# merged), the sensor is the envelope's host identity (never a header name such as localhost), a line in the alert
+# file's form or an unread alert form is no longer a notice, and each alert says whether its sender is an alert feed.
+PINNED_RELAY_ALERT = {"suricata-syslog@2": "8af7b9f21d10b0ed99a6b69ebbf092cc9da1d785b42a02339df17c6c8903134b",
+                      "suricata-syslog@1": "4752e7474bd9ef8920748911e8806a1af73ba84f138828895381b030717983d9"}
 
 
 def test_relayed_alert_normalization_matches_the_pinned_producer_version():

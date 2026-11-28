@@ -1980,7 +1980,7 @@ All declared ATT&CK ids are active in the vendored Enterprise bundle.
 <a id="rule-net-suricata-alert-stack"></a>
 ### `net.suricata_alert_stack` — IDS alert signature observed between a source and destination
 
-- Version: `5`; status: `active`
+- Version: `6`; status: `active`
 - Kind: `aggregate`; lane: `lead`; severity: `medium`
 - Coverage strength: **full-search**
 - ATT&CK: —

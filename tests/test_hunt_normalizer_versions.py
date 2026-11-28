@@ -19,7 +19,8 @@ from romulus.sources.models import Window
 
 VERSIONS = {"lab-ecs": NORMALIZER_VERSION, "windows-ecs": WINDOWS_NORMALIZER,
             "zeek-ecs": ZEEK_NORMALIZER, "ecar": ECAR_NORMALIZER,
-            "suricata-eve": "suricata-eve@2", "arkime": "arkime@1", "suricata-syslog": "suricata-syslog@1"}
+            "suricata-eve": "suricata-eve@2", "arkime": "arkime@1", "suricata-syslog": "suricata-syslog@2",
+            "syslog-relay": "syslog-relay@2"}
 
 
 class VersionsAccepted(Exception):

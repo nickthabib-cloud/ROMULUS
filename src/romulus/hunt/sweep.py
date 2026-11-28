@@ -52,6 +52,7 @@ from romulus.evidence.linux_catalog import (
 from romulus.evidence.normalize import (
     BOOT_FILL_FAMILIES,
     BOOT_INTERVAL_ORIGIN,
+    RELAY_ALERT_DUPLICATE,
     RPC_REMOTE_SCOPE_SKIP,
     BootIntervals,
     normalize_hits,
@@ -2493,16 +2494,38 @@ class Sweep:
             duplicate_events.extend(zeek_duplicates)
             if zeek_superseded:
                 skips[ZEEK_INTERIM_SUPERSEDED] = skips.get(ZEEK_INTERIM_SUPERSEDED, 0) + zeek_superseded
+        relay_copies: list[TypedEvent] = []
         if any(event.normalizer == RELAY_ALERT_NORMALIZER for event in events):
-            # a relayed alert line's event id is the alert's own identity: the same line read from a second target
-            # (a site that indexes its sensors' lines twice), or read again, is the event an earlier partition made
+            # A relayed alert's event id names its document, so a record read again is the event an earlier
+            # partition made. The same line read from another target (a site that indexes its sensors' lines
+            # twice) is a copy of the alert first read: recognized by what the line says, counted under its own
+            # reason, and never evaluated a second time.
             stage = self._event_stage()
             events, relay_duplicates = stage.unique_windows(events, producers=(RELAY_ALERT_NORMALIZER,))
             duplicate_events.extend(relay_duplicates)
-            if stage.windows_refused:
-                reason = (f"relayed alert dedup state refused {stage.windows_refused} event id(s): "
-                          f"{stage.windows_refusal_reason}; those alerts were evaluated, but a copy of one in a "
-                          f"later partition or target is evaluated again, so counts over them may include duplicates")
+            refused, why = stage.windows_refused, stage.windows_refusal_reason
+            relayed = [event for event in events if event.normalizer == RELAY_ALERT_NORMALIZER
+                       and isinstance(event.get("alert.line_identity"), str)]
+            found, unkept, unkept_why = stage.relay_alert_copies(
+                [(event.get("alert.line_identity"), target, event.id) for event in relayed])
+            if found:
+                copied = {id(relayed[position]): first for position, first in found.items()}
+                # the copy as the alert first read, so its document joins that alert's citation when it is stored
+                relay_copies = [event.model_copy(update={"id": copied[id(event)]}) for event in relayed
+                                if id(event) in copied]
+                events = [event for event in events if id(event) not in copied]
+                skips[RELAY_ALERT_DUPLICATE] = skips.get(RELAY_ALERT_DUPLICATE, 0) + len(relay_copies)
+                self.repo.merge_evidence_raw(self.hunt_id, relay_copies, raw_sources)
+                for pb in self.pack:
+                    # a copy read from a sender known as an alert feed shows the alert already counted is the
+                    # sensor's own, whichever index was read first
+                    attest = getattr(pb, "attest_copies", None)
+                    if attest is not None and pb.id not in self.failed_rules:
+                        attest(relay_copies)
+            if refused or unkept:
+                reason = (f"relayed alert dedup state refused {refused + unkept} id(s): {why or unkept_why}; those "
+                          f"alerts were evaluated, but a copy of one in a later partition or target is evaluated "
+                          f"again, so counts over them may include duplicates")
                 zeek_state_reasons.append((reason, frozenset({"net_alert"})))
         if duplicate_events:
             skips["duplicate typed event across source partitions"] = len(duplicate_events)
@@ -2867,7 +2890,12 @@ class Sweep:
                 # records skipped or judged for a direction the default internal-network definition only assumes
                 assumed = pb.direction_assumed - before_assumed
                 incomplete = rule_partial or bool(missing) or bool(capped) or bool(assumed) or bool(consume_failure)
-                if not target_applicable:
+                copies_only = bool(relay_copies) and "net_alert" in evaluated_families and evaluated == 0
+                if copies_only:
+                    # the partition's alert lines were copies of alerts evaluated where they were first read: the
+                    # rule's records were here and were accounted for, which is not "no events"
+                    state = "evaluated_partial" if incomplete else "evaluated_complete"
+                elif not target_applicable:
                     state = "not_applicable_no_events"
                 elif not (evaluated_families & families) and evaluated == 0:
                     state = "not_applicable_no_events" if not rule_partial else "evaluated_partial"
@@ -2896,6 +2924,8 @@ class Sweep:
                 if missing:
                     reasons.append(f"missing_required={missing}: records lacked a field this rule needs")
                 detail = {"missing_required": missing, "reasons": reasons, "timing": timing}
+                if copies_only:
+                    detail["relayed_alert_copies"] = len(relay_copies)
                 if 'ics_tx' in pb.families and (selection := getattr(self, '_ics_selection', {}).get(target)):
                     reasons.extend(selection.reasons)
                     detail['ics_retrieval_filtered'] = selection.selected

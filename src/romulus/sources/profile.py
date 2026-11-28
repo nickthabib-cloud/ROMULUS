@@ -147,6 +147,9 @@ class FieldContract(BaseModel):
     # The mapping holds the flat envelope of relayed syslog lines (relay_mapping): such documents name no dataset
     # and are selected and read by their shape.
     relay_syslog: bool = False
+    # The relay senders (host identities) the preflight counted sending IDS alert lines and no other program: an
+    # alert line from one of them is the sensor's. None: no complete inventory says, so no sender is taken for one.
+    relay_alert_senders: tuple[str, ...] | None = None
     # Whole-target preflight count; None includes old contracts and failed/incomplete counts.
     text_missing_host_records: int | None = None
     ecar: bool = False
@@ -187,6 +190,8 @@ class FieldContract(BaseModel):
             data.pop("linux_text_mixed", None)
         if not self.relay_syslog:
             data.pop("relay_syslog", None)
+        if self.relay_alert_senders is None:
+            data.pop("relay_alert_senders", None)
         if self.text_missing_host_records is None:
             data.pop("text_missing_host_records", None)
         if not self.ecar:
@@ -601,6 +606,14 @@ def relay_mapping(field_types: dict[str, str]) -> bool:
                for group in _RELAY_PRIORITY_FIELDS)
 
 
+def relay_target(field_types: dict[str, str], *, ecar: bool, windows: bool) -> bool:
+    """Whether a target is read as a relay target: its mapping holds the envelope and it is not a Windows or eCAR
+    host source (whose text lines are selected and inventoried by that source's own rules). The one gate the
+    contract and the source profile share: a target's relay hosts are inventoried only where its contract reads
+    relayed lines by their envelope."""
+    return not ecar and not windows and relay_mapping(field_types)
+
+
 def relay_exact_field(field_types: dict[str, str], name: str) -> str | None:
     """The field an envelope value is counted and matched exactly on: the field itself when it holds each value
     whole, else its keyword subfield; None when the mapping has neither (or does not map the field)."""
@@ -705,6 +718,7 @@ def contract_from_types(
     linux_text_mixed: bool | None | Literal["mapping"] = "mapping",
     temporal_gaps: tuple[str, ...] = (),
     index_limits: dict[str, int | None] | None = None,
+    relay_alert_senders: tuple[str, ...] | None = None,
 ) -> FieldContract:
     """Build a typed contract, adding explicit aliases for native schemas such as Windows event data. `datasets` is
     the target's dataset inventory, when known: a Linux dataset in it makes a mapping that also holds NXLog's flat
@@ -735,7 +749,8 @@ def contract_from_types(
                     **mappings}
     if ecar:
         mappings = {**ECAR_FIELD_MAPPINGS, **mappings}
-    relay = not ecar and not windows and relay_mapping(field_types)
+    relay = relay_target(field_types, ecar=ecar, windows=resolved_role == "host" and (
+        os_family or source_os_family(field_types, resolved_role, datasets)) == "windows")
     relay_aliases: set[str] = set()
     if relay:
         # the envelope's host name and address under the names host queries and the site-network check read; never
@@ -852,7 +867,7 @@ def contract_from_types(
         windows_shapes=evtx_json_shapes(field_types) if evtx else (),
         ecar=ecar, temporal_gaps=temporal_gaps,
         keyword_limits=dict(index_limits or {}), keyword_limits_known=index_limits is not None,
-        relay_syslog=relay,
+        relay_syslog=relay, relay_alert_senders=relay_alert_senders if relay else None,
         linux_text_mixed=(not ecar and resolved_role == "host" and resolved_os == "windows"
                           and any(name in field_types for name in ("message", "event.original"))
                           and any(name in field_types for name in ("event.dataset", "data_stream.dataset",
@@ -1117,7 +1132,7 @@ def _relay_profile(client, target: str, field_types: dict, notes: list[str]) -> 
     the normalizer, which programs' lines became typed events and which no reader types. None when the mapping
     cannot select them. A failed or partial answer leaves the counts unknown, never zero."""
     from romulus.evidence.normalize import normalize_hits
-    from romulus.evidence.syslog_relay import ALERT_PROGRAMS, is_relay_syslog
+    from romulus.evidence.syslog_relay import ALERT_PROGRAMS, header_host, is_relay_syslog
 
     query = relay_query(field_types)
     if query is None:
@@ -1126,6 +1141,7 @@ def _relay_profile(client, target: str, field_types: dict, notes: list[str]) -> 
     program_field = relay_exact_field(field_types, "program")
     host_field = relay_exact_field(field_types, "logsource")
     detail = {"records": None, "programs": {}, "programs_complete": False, "hosts": {}, "hosts_complete": False,
+              "unnamed_host_records": 0, "alert_senders": None,
               "alert_programs": sorted(ALERT_PROGRAMS), "alert_only": False, "count_scope": RELAY_COUNT_SCOPE,
               "sample": {"sampled": 0, "typed": {}, "not_normalized": {}, "other_documents": 0, "errors": 0,
                          "complete": False}, "notes": []}
@@ -1164,6 +1180,22 @@ def _relay_profile(client, target: str, field_types: dict, notes: list[str]) -> 
                                      and not agg.get("doc_count_error_upper_bound")
                                      and detail["records"] is not None
                                      and sum(counts.values()) == detail["records"])
+    # Hosts are the header names as the normalizer reads them (lower case, first label). A name that names no one
+    # machine (localhost, "-") is no host: its records are identified by the relay's peer address when they are
+    # read, and are counted here apart.
+    named: dict[str, int] = {}
+    for name, count in detail["hosts"].items():
+        identity = header_host(name)
+        if identity is None:
+            detail["unnamed_host_records"] += count
+        else:
+            named[identity] = named.get(identity, 0) + count
+    detail["hosts"] = dict(sorted(named.items()))
+    if detail["unnamed_host_records"]:
+        detail["notes"].append(f"{detail['unnamed_host_records']} record(s) carry a header host name that names no "
+                               "one machine (such as localhost): each is attributed to the address the relay "
+                               "received it from, which this inventory does not list")
+    detail["alert_senders"] = _relay_alert_senders(client, target, query, program_field, host_field, detail)
     if aggs.get("programs") and not detail["programs_complete"] and detail["records"]:
         detail["notes"].append(f"program inventory incomplete (more than {RELAY_PROGRAM_LIMIT} programs, a program "
                                "name the exact field does not hold, or a partial answer)")
@@ -1197,6 +1229,40 @@ def _relay_profile(client, target: str, field_types: dict, notes: list[str]) -> 
     detail["alert_only"] = bool(detail["programs_complete"] and detail["programs"]
                                 and all(name.lower() in ALERT_PROGRAMS for name in detail["programs"]))
     return detail
+
+
+def _relay_alert_senders(client, target: str, query: dict, program_field, host_field, detail: dict):
+    """The senders (host identities) that send IDS alert lines and no other program, from two complete host counts
+    of the whole target: senders of any other program, and senders of the alert programs. None when either count is
+    incomplete, the program inventory is, or a sender names no one machine: no sender is then taken for a sensor."""
+    from romulus.evidence.syslog_relay import ALERT_PROGRAMS, header_host
+
+    if not (detail["programs_complete"] and detail["hosts_complete"]) or program_field is None or host_field is None:
+        return None
+    alert_names = [name for name in detail["programs"] if name.lower() in ALERT_PROGRAMS]
+    if not alert_names:
+        return []
+    if detail["unnamed_host_records"]:
+        return None
+    sets = []
+    for clause in ({"must": [{"terms": {program_field: alert_names}}]},
+                   {"must_not": [{"terms": {program_field: alert_names}}]}):
+        try:
+            response = client.search(target, {"size": 0, "track_total_hits": False,
+                                              "query": {"bool": {"filter": [query], **clause}},
+                                              "aggs": {"hosts": {"terms": {"field": host_field, "size": 500}}}})
+        except SourceError:
+            return None
+        agg = (response.get("aggregations") or {}).get("hosts") or {}
+        if (response.get("timed_out") or response.get("terminated_early")
+                or (response.get("_shards") or {}).get("failed") or "buckets" not in agg
+                or agg.get("sum_other_doc_count") or agg.get("doc_count_error_upper_bound")):
+            return None
+        sets.append({header_host(bucket.get("key")) for bucket in agg["buckets"]})
+    alert_hosts, other_hosts = sets
+    if None in alert_hosts or None in other_hosts:
+        return None
+    return sorted(alert_hosts - other_hosts)
 
 
 def mixed_text_query(fields) -> dict:
@@ -1417,7 +1483,8 @@ def build_profile(client, target: str, *, site_facts=None) -> tuple[SourceProfil
         elif os_family == "windows" and not ecar and windows_records == 0:
             os_family = "linux"
     relay = None
-    if declaration is None and not ecar and schema != "arkime_sessions" and relay_mapping(field_types):
+    if declaration is None and schema != "arkime_sessions" and relay_target(
+            field_types, ecar=ecar, windows=role == "host" and os_family == "windows"):
         relay = _relay_profile(client, target, field_types, notes)
     if relay is not None and relay["records"] != 0:
         for host, count in relay["hosts"].items():
@@ -1502,7 +1569,7 @@ def build_profile(client, target: str, *, site_facts=None) -> tuple[SourceProfil
             prof["linux_text"] = text_detail
             if text_detail["rollup"]["records"] is None:
                 mixed_text = None
-    if relay is not None and relay["records"] != 0 and not (role == "host" and os_family == "windows"):
+    if relay is not None and relay["records"] != 0:
         # relayed lines are content-selected text of their own: counted beside the target's other text sources
         text_detail = prof.get("linux_text") or {
             "logical_dataset": "linux.text", "inventory": {}, "samples": {},
@@ -1530,6 +1597,8 @@ def build_profile(client, target: str, *, site_facts=None) -> tuple[SourceProfil
         index_limits=keyword_index_limits(mapping),
         linux_text_mixed=mixed_text,
         temporal_gaps=tuple(item["reason"] for item in temporal),
+        relay_alert_senders=(tuple(relay["alert_senders"])
+                             if relay is not None and relay.get("alert_senders") is not None else None),
     )
     if declaration is None and role == "host":
         count = _text_missing_host_count(client, target, contract)

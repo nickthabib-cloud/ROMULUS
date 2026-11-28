@@ -14,9 +14,11 @@ from tests import throughput_fixture as tf
 # digest with the prior versions restored is unchanged).
 # pack@65 adds the access-log web shell rule's lead on the planted shell request (41 candidates); with that
 # candidate left out and the prior versions restored the digest is the earlier one.
-CANDIDATE_GOLDENS = {4: (41, '05c55f96f3109b84e55b15dd4549715d38fc1decf2073099c078559e9a33fe9c'),
- 8: (41, '05c55f96f3109b84e55b15dd4549715d38fc1decf2073099c078559e9a33fe9c'),
- 16: (41, '05c55f96f3109b84e55b15dd4549715d38fc1decf2073099c078559e9a33fe9c')}
+# net.suricata_alert_stack 5->6 (a group of unattested relayed alert lines stays a lead) moves only the digests
+# holding the rule's version field; with the version set back to 5 they are the earlier ones.
+CANDIDATE_GOLDENS = {4: (41, '52ed6662a0130e527f2ccad41f1c4bcc55d40b55b2877bb579235afe2f425850'),
+ 8: (41, '52ed6662a0130e527f2ccad41f1c4bcc55d40b55b2877bb579235afe2f425850'),
+ 16: (41, '52ed6662a0130e527f2ccad41f1c4bcc55d40b55b2877bb579235afe2f425850')}
 
 
 @pytest.mark.parametrize("mib", CANDIDATE_GOLDENS)
