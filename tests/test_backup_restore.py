@@ -835,7 +835,8 @@ def test_a_restore_asks_about_the_web_ui_and_leases_again_before_it_replaces(tak
         return verify(directory)
 
     monkeypatch.setattr(backup, "verify_backup", web_ui_started_during_verification)
-    with pytest.raises(backup.BackupRefused, match=f"web UI.*pid {os.getpid()}.*nothing in .* was replaced"):
+    with pytest.raises(backup.BackupRefused,
+                       match=f"web UI.*pid {os.getpid()}.*remove that file.*nothing in .* was replaced"):
         backup.restore_backup(out, target, force=True)
     (target / backup.WEB_PID_FILE).unlink()
 
@@ -910,6 +911,7 @@ def _low_source_volume(monkeypatch, root, free=0):
     monkeypatch.setattr(backup, "_free_bytes",
                         lambda path: free if Path(path) == (root / "db").resolve() else real(path))
     monkeypatch.setattr(backup, "SOURCE_HEADROOM", 0)
+    monkeypatch.setattr(backup, "_same_volume", lambda first, second: False)     # the target is another volume
 
 
 def test_a_backup_stops_itself_when_the_write_ahead_log_grows_on_a_volume_at_its_reserve(home, tmp_path, monkeypatch):
@@ -1118,3 +1120,81 @@ def test_side_files_left_in_a_home_without_a_database_are_not_read_against_the_r
         assert integrity_check(engine) == "ok" and _count(engine, "pair.first") == 150
     finally:
         engine.dispose()
+
+
+def test_a_copy_onto_the_stores_own_volume_stops_when_that_volume_reaches_the_reserve(home, tmp_path, monkeypatch):
+    root, repo, _password = home
+    # no writer at all: the write-ahead log does not grow, the copy itself is what takes the room
+    looked = []
+    real = backup._free_bytes
+    source = (root / "db").resolve()
+
+    def falling(path):
+        if Path(path) != source:
+            return real(path)
+        looked.append(path)
+        return 10 * MIB - 256 * 1024 * len(looked)      # each look finds less: under 8 MiB after eight steps
+
+    monkeypatch.setattr(backup, "_free_bytes", falling)
+    monkeypatch.setattr(backup, "SOURCE_HEADROOM", 0)
+    assert backup._same_volume(tmp_path / "out", source)
+    with pytest.raises(backup.BackupRefused, match="volume has 0.0 GB free.*copy itself had written .* MB") as stopped:
+        backup.create_backup(root, tmp_path / "out", step_pages=2, source_reserve=8 * MIB, wal_allowance=1024)
+    assert "grew from" in str(stopped.value)
+    assert 8 <= len(looked) <= 12                     # free space is read at every step, and the copy stops at once
+    assert not (tmp_path / "out").exists()
+    _pair(repo.engine, 999_998)                       # the store is as usable as before
+    # with room above the reserve the same backup finishes, having looked at every step
+    looked.clear()
+    monkeypatch.setattr(backup, "_free_bytes", lambda path: (looked.append(path), 2**50)[1]
+                        if Path(path) == source else real(path))
+    done = backup.create_backup(root, tmp_path / "out", step_pages=2, source_reserve=8 * MIB, wal_allowance=1024)
+    assert len(looked) >= done["database"]["steps"] >= 50
+
+
+def test_the_integrity_check_says_how_long_it_has_run_and_uses_a_cache_sized_to_the_database(tmp_path, monkeypatch):
+    statements = []
+
+    class Slow:
+        def execute(self, statement):
+            statements.append(statement)
+            if "integrity_check" in statement:
+                threading.Event().wait(0.4)
+                return [("ok",)]
+            return []
+
+        def close(self):
+            statements.append("closed")
+
+    database = tmp_path / "x.db"
+    database.write_bytes(b"\0" * (5 * MIB))
+    monkeypatch.setattr(backup, "_immutable", lambda path: Slow())
+    monkeypatch.setattr(backup, "CHECK_SECONDS", 0.05)
+    said = []
+    assert backup.integrity_verdict(database, said.append) == "ok"
+    assert len(said) >= 2 and all(line.startswith("still checking (") for line in said)
+    assert statements == [f"PRAGMA cache_size=-{5 * 1024}", f"PRAGMA integrity_check({backup.NAMED})", "closed"]
+    count = len(said)
+    threading.Event().wait(0.2)
+    assert len(said) == count                         # the clock stopped with the check
+    monkeypatch.setattr(backup, "CHECK_CACHE_BYTES", 3 * MIB)
+    statements.clear()
+    backup.integrity_verdict(database)
+    assert statements[0] == f"PRAGMA cache_size=-{3 * 1024}"
+    (tmp_path / "small.db").write_bytes(b"\0" * 4096)
+    statements.clear()
+    backup.integrity_verdict(tmp_path / "small.db")
+    assert statements[0] == "PRAGMA cache_size=-2048"
+
+
+def test_a_write_that_makes_no_progress_is_an_error_not_a_loop(tmp_path, monkeypatch):
+    class Stuck(_ShortWrites):
+        def write(self, data):
+            return 0
+
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 100)
+    fdopen = os.fdopen
+    monkeypatch.setattr(backup.os, "fdopen", lambda descriptor, *args, **kw: Stuck(fdopen(descriptor, *args, **kw)))
+    with pytest.raises(backup.TargetWriteError, match="no progress"):
+        backup.copy_file(source, tmp_path / "copy.bin")

@@ -18,11 +18,13 @@ only once its copy is complete and checked and no other process has the home's s
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
 import shutil
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
@@ -41,10 +43,11 @@ CHUNK_BYTES = 1024 * 1024
 STEP_PAGES = 16_384
 # Progress is reported at most this often.
 PROGRESS_SECONDS = 5.0
-# The integrity check says how long it has been running this often, looking at the clock every CHECK_STEPS steps of
-# SQLite's virtual machine.
+# The integrity check says how long it has been running this often.
 CHECK_SECONDS = 30.0
-CHECK_STEPS = 1_000_000
+# The page cache the integrity check may use: as large as the database, within these bounds.
+CHECK_CACHE_FLOOR = 2 * 1024 * 1024
+CHECK_CACHE_BYTES = 2**30
 # How long the source connection waits for another process's lock, per statement.
 BUSY_TIMEOUT_MS = 30_000
 # The most problem lines of a kind a refusal or a note names; the count is always given in full.
@@ -173,7 +176,10 @@ def copy_file(source: Path, target: Path, chunk_bytes: int = CHUNK_BYTES) -> tup
                 try:
                     written = 0
                     while written < count:              # a short write is finished, never left as a shorter file
-                        written += writer.write(buffer[written:count]) or 0
+                        step = writer.write(buffer[written:count])
+                        if not step:
+                            raise OSError(errno.EIO, "the write made no progress")
+                        written += step
                 except OSError as error:
                     raise TargetWriteError(error.errno, _why(error), str(target)) from error
                 digest.update(buffer[:count])
@@ -195,19 +201,28 @@ def integrity_verdict(path: Path, say: Say = _quiet) -> str:
     """SQLite's full `PRAGMA integrity_check` on a database file nothing else has open: "ok", or its first problem
     lines joined by "; ". It reads every table and index, so on a large store it runs for minutes: `say` is told how
     long it has been running every CHECK_SECONDS."""
-    started = last = time.monotonic()
+    started = time.monotonic()
+    finished = threading.Event()
 
-    def tick() -> int:
-        nonlocal last
-        now = time.monotonic()
-        if now - last >= CHECK_SECONDS:
-            last = now
-            say(f"still checking ({now - started:,.0f} s so far)")
-        return 0
+    def tick() -> None:
+        # from a thread of its own: the check spends minutes inside single steps of SQLite, with no point at which
+        # a handler on the connection would be called
+        while not finished.wait(CHECK_SECONDS):
+            say(f"still checking ({time.monotonic() - started:,.0f} s so far)")
 
+    clock = threading.Thread(target=tick, name="backup-check-clock", daemon=True)
     with _closing(_immutable(path)) as connection:
-        connection.set_progress_handler(tick, CHECK_STEPS)
-        lines = [str(row[0]) for row in connection.execute(f"PRAGMA integrity_check({NAMED})")]
+        # The check walks every index against its table, far apart in the file: with SQLite's default cache of a
+        # few megabytes it reads the same pages again and again. A cache as large as the file, up to
+        # CHECK_CACHE_BYTES, lets it read each page once.
+        cache = max(CHECK_CACHE_FLOOR, min(_size(path), CHECK_CACHE_BYTES))
+        connection.execute(f"PRAGMA cache_size=-{cache // 1024}")
+        clock.start()
+        try:
+            lines = [str(row[0]) for row in connection.execute(f"PRAGMA integrity_check({NAMED})")]
+        finally:
+            finished.set()
+            clock.join()
     return "ok" if lines == ["ok"] else "; ".join(lines) or "no result"
 
 
@@ -434,6 +449,14 @@ def _free_bytes(path: Path) -> int:
     return shutil.disk_usage(_existing(path)).free
 
 
+def _same_volume(first: Path, second: Path) -> bool:
+    """Whether two paths (or their nearest existing parents) are on one volume."""
+    try:
+        return _existing(first).stat().st_dev == _existing(second).stat().st_dev
+    except OSError:
+        return False
+
+
 def _size(path: Path) -> int:
     try:
         return path.stat().st_size
@@ -477,30 +500,33 @@ class _Progress:
 
 
 class _SourceGuard:
-    """Watches the source volume while the database is copied. The copy's read transaction keeps SQLite from folding
-    the write-ahead log back, so the log grows by everything written meanwhile. Once the log has grown by more than
-    `allowance` and the volume's free space is under `floor`, the copy is stopped: ending it lets the next
-    checkpoint cut the log back, so the source is left no worse than it was found. A volume that was already under
-    the floor can still be backed up (to another volume) as long as the backup itself adds no more than the
-    allowance to it."""
+    """Watches the volume of the store while the database is copied. Two things the backup does take room there.
+    The copy's read transaction keeps SQLite from folding the write-ahead log back, so the log grows by everything
+    written meanwhile; and a copy written to the same volume takes its own size. After every step the volume's free
+    space is read: once it is under `floor` and the backup has added more than `allowance` to the volume, the copy
+    is stopped. Ending it lets the next checkpoint cut the log back, and the stopped backup's files are removed, so
+    the source is left no worse than it was found. A volume that was already under the floor can still be backed
+    up to another volume as long as the backup itself adds no more than the allowance to it."""
 
-    def __init__(self, wal: Path, floor: int, allowance: int):
-        self.wal, self.floor, self.allowance = wal, floor, allowance
+    def __init__(self, wal: Path, floor: int, allowance: int, same_volume: bool):
+        self.wal, self.floor, self.allowance, self.same_volume = wal, floor, allowance, same_volume
         self.start = self.peak = _size(wal)
 
-    def __call__(self, _done: int, _total: int, _page_size: int) -> None:
+    def __call__(self, done: int, _total: int, page_size: int) -> None:
         size = _size(self.wal)
         self.peak = max(self.peak, size)
-        if not self.floor or size - self.start <= self.allowance:
+        if not self.floor:
             return
         free = _free_bytes(self.wal.parent)
-        if free < self.floor:
+        copied = done * page_size if self.same_volume else 0
+        if free < self.floor and (size - self.start) + copied > self.allowance:
             raise BackupRefused(
-                f"stopped: the store's write-ahead log grew from {self.start / 1e6:,.0f} MB to {size / 1e6:,.0f} MB "
-                f"while the copy held its snapshot, and its volume has {free / 1e9:.1f} GB free, under the "
-                f"{self.floor / 1e9:.1f} GB the backup leaves free. The log is cut back at the store's next "
-                "checkpoint now that the copy has ended. Back up when less is being written, or free space on that "
-                "volume")
+                f"stopped: the store's volume has {free / 1e9:.1f} GB free, under the {self.floor / 1e9:.1f} GB "
+                f"the backup leaves free for hunts. While the copy held its snapshot the store's write-ahead log "
+                f"grew from {self.start / 1e6:,.0f} MB to {size / 1e6:,.0f} MB"
+                + (f", and the copy itself had written {copied / 1e6:,.0f} MB to the same volume" if copied else "")
+                + ". The log is cut back at the store's next checkpoint now that the copy has ended. Back up to "
+                  "another volume, or when less is being written, or free space on that volume")
 
 
 def create_backup(home: Path, target: Path, *, env_file: Path | None = None, with_env: bool = False,
@@ -538,10 +564,7 @@ def create_backup(home: Path, target: Path, *, env_file: Path | None = None, wit
     if free < needed + SPACE_MARGIN:
         raise BackupRefused(f"{target} has {free / 1e9:.1f} GB free and the backup needs about {needed / 1e9:.1f} GB")
     floor = source_reserve + SOURCE_HEADROOM if source_reserve else 0
-    try:
-        same_volume = _existing(target).stat().st_dev == database.parent.stat().st_dev
-    except OSError:
-        same_volume = False
+    same_volume = _same_volume(target, database.parent)
     if floor and same_volume and free - needed < floor:
         raise BackupRefused(f"{target} is on the volume of the store itself, which has {free / 1e9:.1f} GB free: "
                             f"a backup of about {needed / 1e9:.1f} GB would leave less than the "
@@ -561,7 +584,7 @@ def create_backup(home: Path, target: Path, *, env_file: Path | None = None, wit
         running_before = _leases(database, immutable=False)
     except (sa_exc.DBAPIError, sqlite3.Error, OSError):
         running_before = None
-    guard = _SourceGuard(wal, floor, wal_allowance)
+    guard = _SourceGuard(wal, floor, wal_allowance, same_volume)
     if running_before or running_before is None:
         room = (f"its volume has {_free_bytes(database.parent) / 1e9:.1f} GB free"
                 + (f" and the backup stops itself rather than leave less than {floor / 1e9:.1f} GB" if floor else ""))
@@ -864,7 +887,8 @@ def _in_use(home: Path, database: Path, alive: Callable[[int], bool]) -> str | N
     holds a lease in its database, or another process has the database open."""
     web = live_web_pid(home, alive)
     if web is not None:
-        return f"the web UI of {home} is running (pid {web}, from {home / WEB_PID_FILE})"
+        return (f"the web UI of {home} is running (pid {web}, from {home / WEB_PID_FILE}; if no web UI of this home "
+                f"is running, the number now belongs to another process: remove that file)")
     if not database.exists():
         return None
     try:
