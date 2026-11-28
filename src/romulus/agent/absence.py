@@ -2,17 +2,9 @@
 
 A search with zero hits, or records the model did not read, never confirm that nothing exists, so a sentence such
 as "no login was seen" is one the product cannot stand behind. `neutralise` finds those sentences with fixed token
-rules (no model call) and either replaces them with a fixed marker or keeps the text whole behind a fixed label.
-
-A sentence is replaced only when it holds nothing but the absence statement ("No session to that address was
-seen."). A sentence that also says something else (it has a comma, a bracket, a dash, a colon, a word that joins or
-opens a clause such as "but", "so", "after" or a "that" with no preposition before it, a quoted span, a second sentence run into it with no space, or any
-words before the negative other than "there is" or a short finder such as "the analysis found") is never cut:
-cutting it would remove an observed action or the caveat that made it honest. A sentence whose negative is "not"
-or "never" has its subject before it ("the login was not seen"), so it is never cut either. When any absence
-statement in a text is of that mixed kind, when too few of the model's own words would be left, or when the
-markers would not fit the field, nothing is cut: the whole text is kept and prefixed with the label. Either way the
-text carries a trace of the check.
+rules (no model call) and keeps a text that has one whole, every character of it, behind a fixed label. Nothing is
+ever cut: a sentence that states an absence can also carry an observed action, a caveat or a quoted record, and no
+rule can tell those apart reliably enough to remove text from a finding.
 
 What counts as an absence statement is narrow on purpose. A sentence is one only when a negative ("no", "nothing",
 "none", "not", "never") is bound to an existence predicate about the telemetry (seen, found, observed, recorded,
@@ -29,24 +21,17 @@ Every step reads the text once with bounded look-ahead, so the work is linear in
 from __future__ import annotations
 
 import re
-import string
 import unicodedata
 from dataclasses import dataclass
 
-# What replaces a removed sentence. It ends no sentence and is skipped when the text is read again, so text that
-# was neutralised once is unchanged when it is neutralised again.
-MARKER = "[AI absence statement removed: not confirmed by ROMULUS]"
 # What a text is prefixed with when it is kept whole. It says the text contains such a statement, not that all of
 # it is one.
 LABEL = "Contains an AI absence statement unconfirmed by ROMULUS:"
-# What the model is told when its text was changed. It must not invite another call for the same item.
+# What the model is told when its text was labelled. It must not invite another call for the same item.
 WHY = ("a statement that something was absent from the telemetry is not published as the AI's own finding: zero "
-       "hits, or records that were not read, do not confirm an absence. Nothing was refused. The item is recorded "
-       "as shown in stored_text; do not call the tool again for it")
-# The fewest words of the model's own text (words made only of letters: no alias, time, address or numbered host)
-# that must remain after sentences are removed; with fewer, the text is kept whole and labelled instead.
-MIN_WORDS = 4
-
+       "hits, or records that were not read, do not confirm an absence. The text was kept as written and labelled; "
+       "ROMULUS did not confirm the absence. Nothing was refused. The item is recorded as shown in stored_text; do "
+       "not call the tool again for it")
 # A sentence ends at ., ! or ? before whitespace or the end, at a semicolon, or at a line break. A full stop inside
 # an address, a time or a file name is followed by no whitespace, so it ends nothing.
 _BOUNDARY = re.compile(r"(?<![.!?])[.!?]+(?=\s|$)|;|\n")
@@ -63,9 +48,6 @@ _MASK = "\x00"
 # A field's value as records write it ("success=no", "tty none,") is not a quantifier.
 _VALUES = re.compile(r"=\s*(?:no|none|nothing)\b|\bnone\s*[,)\]]")
 _WORDS = re.compile(r"[a-z0-9_]+|\x00+")
-# What makes a sentence more than its absence statement: a comma, a bracket, a colon or a dash between its parts.
-_PARTS = re.compile(r",(?=\s|$)|[()]|:(?=\s)|[\u2014\u2013]|\s-\s")
-
 _AUXILIARIES = frozenset({"is", "are", "was", "were", "be", "been", "being"})
 # "no request has been identified": these start a predicate too, and a new clause otherwise.
 _PERFECT_AUXILIARIES = frozenset({"has", "have", "had"})
@@ -115,19 +97,6 @@ _DO_WORDS = frozenset({"did", "does", "do"})
 # A new clause: what follows is no longer about the quantified thing.
 _CLAUSE_WORDS = frozenset({"and", "but", "so", "because", "although", "though", "while", "which", "when", "since",
                            "whether", "if", "unless", "until"}) | _DO_WORDS
-# A second statement in the sentence: with one of these it is more than its absence statement. A subordinate or
-# relative clause counts ("no connection was seen after the account ran curl" names an action), so the words that
-# open one do too, also where they only open a phrase ("after the change"): such a sentence is kept, never cut.
-_JOINING_WORDS = (_CLAUSE_WORDS - _DO_WORDS) | {"whereas", "however", "therefore", "thus", "hence", "after",
-                                                "before", "once", "as", "then", "where", "who", "whom", "whose"}
-# Two sentences run together with no space between them ("no session was seen.The account ran curl"): one
-# sentence end is followed directly by a capital letter, or a ! or ? by any letter.
-# "the account that ran sudo" opens a relative clause, "to that address" does not: "that" joins a second statement
-# unless one of these stands right before it.
-_THAT_LEADS = frozenset({"of", "for", "from", "to", "in", "on", "by", "with", "about", "behind", "at", "after",
-                         "before", "during", "between", "within", "across", "around", "into", "onto", "upon", "via",
-                         "over", "through", "under", "like", "than", "near", "toward", "towards", "against"})
-_RUN_ON = re.compile(r"[.!?](?=[A-Z])|[!?](?=[a-z])")
 # "no egress flow seen": a participle with no auxiliary counts when it closes the phrase, so when one of these or
 # the sentence's end follows it; before a noun it describes that noun ("no match for the tooling seen earlier").
 _AFTER_PARTICIPLE = frozenset({"in", "on", "at", "after", "before", "for", "from", "to", "during", "between",
@@ -137,6 +106,9 @@ _AFTER_PARTICIPLE = frozenset({"in", "on", "at", "after", "before", "for", "from
 # sentence that is only "No <activity>"; before another noun it names a field ("no process name").
 _AFTER_ACTIVITY = _AFTER_PARTICIPLE | {"appear", "appears", "appeared", "follow", "follows", "followed"}
 BARE_REACH = 6
+# After "and", one of these starts a new clause with its own subject ("no content was kept and the exec ran").
+_CLAUSE_STARTS = frozenset({"the", "a", "an", "this", "that", "these", "those", "it", "its", "they", "their", "he",
+                            "she", "we", "i", "there", "then", "so", "also"})
 _DETERMINERS = frozenset({"the", "a", "an", "this", "that", "these", "those", "its", "their", "any", "each",
                           "every", "of"})
 # "whether no session was seen", "this does not show that no login occurred": the negative is inside a clause that
@@ -161,23 +133,19 @@ _SEARCH_VERBS = frozenset({"find", "see", "observe", "detect"})
 _CAN_WORDS = _DO_WORDS | {"could", "can"}
 # How far past a quantifier its predicate is looked for, in words.
 REACH = 14
-# How many words a finder before the negative of a sentence that is only an absence statement may have ("the
-# stream analysis found no ...").
-LEAD_IN = 5
 
 
 @dataclass(frozen=True)
 class Neutralised:
-    """A text after the check. `text` is what to store. `sentences` holds each absence statement the check found,
-    as written (for the tool result, never for storage). `labelled` is false when those sentences were replaced
-    by MARKER, true when the text was kept whole behind LABEL."""
+    """A text after the check. `text` is what to store: the text as given, or the whole text behind LABEL when
+    the check found an absence statement. `sentences` holds each such statement, as written (for the tool result
+    and the count in a finding's notes)."""
     text: str
     sentences: tuple[str, ...] = ()
-    labelled: bool = False
 
     @property
-    def changed(self) -> bool:
-        """Whether the check found an absence statement (the text then carries the marker or the label)."""
+    def labelled(self) -> bool:
+        """Whether the check found an absence statement, so that the text carries the label."""
         return bool(self.sentences)
 
 
@@ -215,14 +183,14 @@ def quoted_spans(text: str, work: list[int] | None = None) -> list[tuple[int, in
 
 
 def _masked(text: str) -> str:
-    """`text` with every quoted span and every MARKER blanked, character for character: quoted text is record text
-    and a marker is the product's own, so neither is split or read as the model's statement."""
+    """`text` with every quoted span blanked, character for character: quoted text is record text, so it is
+    neither split nor read as the model's statement."""
     pieces, position = [], 0
     for start, end in quoted_spans(text):
         pieces += [text[position:start], _MASK * (end - start)]
         position = end
     pieces.append(text[position:])
-    return "".join(pieces).replace(MARKER, " " * len(MARKER))
+    return "".join(pieces)
 
 
 def _tokens(masked: str) -> list[str]:
@@ -270,6 +238,8 @@ def _quantified(tokens: list[str], index: int) -> bool:
     if word == "no" and not index and _bare(tokens):
         return True
     for offset, token in enumerate(following):
+        if token == "and" and following[offset + 1:offset + 2] and following[offset + 1] not in _CLAUSE_STARTS:
+            continue          # "no command and control traffic", "no login and no session": still the noun phrase
         if token in _CLAUSE_WORDS:
             return False
         if subject and token in _EXISTENCE_VERBS:
@@ -345,22 +315,6 @@ def _absence(tokens: list[str]) -> int | None:
     return None
 
 
-def _mixed(masked: str, tokens: list[str], index: int) -> bool:
-    """Whether a sentence with an absence statement at `index` also says something else, so that removing it would
-    remove more than the absence statement."""
-    body = masked.strip().rstrip(";.!?")
-    if _MASK in masked or _PARTS.search(body) or _RUN_ON.search(body) or _JOINING_WORDS.intersection(tokens):
-        return True
-    if any(token == "that" and position and tokens[position - 1] not in _THAT_LEADS
-           for position, token in enumerate(tokens)):
-        return True
-    # before "not" or "never" stands the subject and its auxiliary ("the login was not seen"): never a finder
-    before = tokens[:index]
-    return bool(before) and not (
-        (len(before) == 2 and before[0] == "there" and before[1] in _AUXILIARIES)
-        or (len(before) <= LEAD_IN and before[-1] in _FINDER_VERBS | _SHOW_VERBS))
-
-
 def states_absence(sentence: str) -> bool:
     """Whether one sentence states that something was absent from the telemetry."""
     return _absence(_tokens(_masked(sentence))) is not None
@@ -382,37 +336,17 @@ def _sentences(masked: str) -> list[tuple[int, int]]:
     return spans
 
 
-def own_words(text: str) -> int:
-    """How many words of `text` are made only of letters (a hyphen or an apostrophe inside is allowed): an alias,
-    a time, an address, a numbered host name and bare punctuation are not the model's own account of anything."""
-    count = 0
-    for item in text.replace(MARKER, " ").split():
-        word = item.strip(string.punctuation)
-        count += bool(word) and all(char.isalpha() or char in "-'\u2019" for char in word)
-    return count
-
-
-def neutralise(text: str, *, limit: int) -> Neutralised:
+def neutralise(text: str) -> Neutralised:
     """`text` after the check; text with no absence statement is returned as it was given.
 
     Text with an absence statement is kept whole, every character of it, and prefixed with LABEL, so the reader
-    sees what the AI wrote and that ROMULUS did not confirm the absence. Nothing is ever cut: a sentence that
-    states an absence can also carry an observed action, a caveat or a quoted record, and no rule can tell those
-    apart reliably enough to remove text from a finding. The labelled text may pass `limit`, the field's own
-    maximum, by the label's length. Text that already starts with LABEL is checked without it and is never
-    labelled twice."""
-    del limit  # kept in the signature for callers; labelling never shortens the text
+    sees what the AI wrote and that ROMULUS did not confirm the absence. The labelled text is longer than the
+    text by the label, so it may pass the field's own maximum. Text that already starts with LABEL is checked
+    without it and is never labelled twice."""
     body = text.strip()
-    had_label = body.startswith(LABEL)
-    if had_label:
+    if body.startswith(LABEL):
         body = body[len(LABEL):].strip()
     masked = _masked(body)
-    spans = _sentences(masked)
-    sentences = []
-    for start, end in spans:
-        tokens = _tokens(masked[start:end])
-        if _absence(tokens) is not None:
-            sentences.append(body[start:end].strip())
-    if not sentences:
-        return Neutralised(text)
-    return Neutralised(f"{LABEL} {body}", tuple(sentences), labelled=True)
+    sentences = tuple(body[start:end].strip() for start, end in _sentences(masked)
+                      if _absence(_tokens(masked[start:end])) is not None)
+    return Neutralised(f"{LABEL} {body}", sentences) if sentences else Neutralised(text)

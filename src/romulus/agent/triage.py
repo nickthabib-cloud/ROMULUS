@@ -342,7 +342,7 @@ def validate(parsed, chunk_ids: dict[str, list[str]]) -> tuple[dict[str, dict], 
             # when such a statement shares its sentence with anything else, or too little would be left, the whole
             # rationale is kept behind a fixed label instead. The verdict is kept either way
             verdicts[group] = {"assessment": assessment, "incident_label": label or None,
-                               "rationale": neutralise(" ".join(rationale.split()), limit=MAX_RATIONALE).text,
+                               "rationale": neutralise(" ".join(rationale.split())).text,
                                "cites": list(dict.fromkeys(cites))}
     return verdicts, drops
 

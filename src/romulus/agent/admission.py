@@ -10,7 +10,6 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from romulus.agent.absence import LABEL as ABSENCE_LABEL
-from romulus.agent.absence import MARKER as ABSENCE_MARKER
 from romulus.agent.absence import WHY as ABSENCE_WHY
 from romulus.agent.absence import neutralise
 from romulus.agent.aliases import AliasBook, AliasError
@@ -172,51 +171,47 @@ def truncated_summary(text: str) -> str:
     return truncated_text(text, SUMMARY_MAX_CHARS, "summary")
 
 
-ABSENCE_REMOVED = "removed"
-ABSENCE_LABELLED = "kept as written and labelled"
+ABSENCE_LABELLED = "labelled"
 ABSENCE_LABELLED_CUT = "labelled, and cut to fit the field with a truncation marker"
 
 
 def checked_text(args: BaseModel, field: str, changes: list[dict], *, fit: bool = False) -> str:
     """A free-text argument as it is stored and shown: stripped, and checked for statements that something was
-    absent from the telemetry (romulus.agent.absence). A sentence that is only such a statement is replaced by a
-    fixed marker; when one is part of a longer sentence, or too little would be left, the whole text is kept
-    behind a fixed label instead. The action itself is never refused for it, and the text as the model wrote it
-    stays what identities and duplicate checks are derived from. Each field changed is added to `changes`, which
-    the tool result returns to the model.
+    absent from the telemetry (romulus.agent.absence). A text with one is kept whole, as written, behind a fixed
+    label; nothing is ever cut out of it. The action itself is never refused for it, and the text as the model
+    wrote it stays what identities and duplicate checks are derived from. Each field labelled is added to
+    `changes`, which the tool result returns to the model.
 
     `fit` is for a field the store holds to the argument's own limit (a hypothesis statement, a session summary):
     a labelled text longer than that is cut to fit at a sentence end and marked as cut, as an over-length summary
     is, so it keeps its label and never fails the write."""
     limit = text_limit(type(args), field)
-    checked = neutralise(getattr(args, field).strip(), limit=limit)
-    text, action = checked.text, ABSENCE_LABELLED if checked.labelled else ABSENCE_REMOVED
+    checked = neutralise(getattr(args, field).strip())
+    text, action = checked.text, ABSENCE_LABELLED
     if fit and len(text) > limit:
         text, action = truncated_text(text, limit, field), ABSENCE_LABELLED_CUT
-    if checked.changed:
+    if checked.labelled:
         changes.append({"field": field, "sentences": list(checked.sentences), "action": action,
                         "stored_text": text})
     return text
 
 
 def _with_changes(data: dict, changes: list[dict]) -> dict:
-    """Tool result data that also tells the model which of its sentences were not stored as written, and why."""
+    """Tool result data that also tells the model which of its texts were labelled, for which sentences, and
+    why."""
     return {**data, "text_changes": {"changed": changes, "why": ABSENCE_WHY}} if changes else data
 
 
 def absence_notes(changes: list[dict]) -> list[str]:
-    """What a finding's notes say about its checked wording, so the analyst sees what was done to the AI's text:
-    sentences removed, or the text kept as written behind the label."""
+    """What a finding's notes say about its labelled wording, so the analyst sees why the AI's text carries the
+    label."""
     notes = []
     for change in changes:
         count = len(change["sentences"])
-        statements = f"{count} absence statement{'s' if count != 1 else ''}"
-        if change["action"] != ABSENCE_REMOVED:
-            notes.append(f"AI wording labelled: the {change['field']} contains {statements} ROMULUS did not "
-                         f"confirm; {change['action']}")
-        else:
-            notes.append(f"AI wording edited: {statements} removed from the {change['field']}; zero hits or "
-                         "unread records do not confirm an absence")
+        cut = "; cut to fit the field with a truncation marker" if change["action"] == ABSENCE_LABELLED_CUT else ""
+        notes.append(f"AI wording labelled: the {change['field']} contains {count} absence statement"
+                     f"{'s' if count != 1 else ''}; kept as written and labelled; ROMULUS did not confirm the "
+                     f"absence{cut}")
     return notes
 
 
@@ -760,8 +755,8 @@ class AgentAdmission:
                 # only a proposal citing raw records names them, so every other finding keeps its id
                 identity["raw_records"] = group["raw_records"] = sorted(raw_ids)
             candidate_id = "agent-" + digest(identity)[:20]
-            if ABSENCE_MARKER in written or written.startswith(ABSENCE_LABEL):
-                # a stored text sent back (it carries the marker or the label): the finding it came from, with
+            if written.startswith(ABSENCE_LABEL):
+                # a stored text sent back (it carries the label): the finding it came from, with
                 # the same cites and kind, is the same finding, whatever the model first wrote
                 resent = next((row for row in self.repo.candidates(self.hunt_id, provenance="agent")
                                if row["group_key"] == digest(group) and row["claim"] == claim), None)
