@@ -273,58 +273,44 @@ def test_unspaced_shell_syntax_and_wrapper_option_values_are_read(command):
     assert m.proposed_lane == "high" and "/etc/shadow" in m.claim
 
 
-# ---- find's actions, file -f, xargs -a: reads through programs otherwise routine -----------------------------------
+# ---- file -f and xargs -a: reads through programs otherwise routine ------------------------------------------------
 @pytest.mark.parametrize("command, path", [
-    ("/usr/bin/find /etc/shadow -exec cat {} +", "/etc/shadow"),                  # GTFOBins find, file read
-    ("/usr/bin/find /etc/shadow -exec /bin/cat {} ;", "/etc/shadow"),
-    ("/usr/bin/find /etc/shadow -exec cat '{}' \\;", "/etc/shadow"),
-    ("/usr/bin/find /etc/gshadow -execdir base64 {} ;", "/etc/gshadow"),
-    # selected by a name test: worded as find's selection, never as a path the command names
-    ("/usr/bin/find /etc -maxdepth 1 -name shadow -exec cat {} +",
-     ("find hands it the files its name or path test selects below /etc, which include the local password-hash file "
-     "/etc/shadow")),
-    ("/usr/bin/find /etc -path /etc/gshadow -exec cat {} +", "which include the local password-hash file /etc/gshadow"),
-    ("/usr/bin/find / -name id_ed25519 -exec cat {} ;", "find hands it every file named 'id_ed25519' below /"),
-    ("/usr/bin/find . -name '*.bak' -exec cat /etc/shadow {} ;", "its arguments name the local password-hash file"),
-    (("/usr/bin/find /tmp/a1 /tmp/a2 /tmp/a3 /tmp/a4 /tmp/a5 /tmp/a6 /tmp/a7 /tmp/a8 /tmp/a9 /tmp/a10 /tmp/a11 "
-     "/tmp/a12 /tmp/a13 /tmp/a14 /tmp/a15 /tmp/a16 /tmp/a17 /tmp/a18 /tmp/a19 /tmp/a20 /tmp/a21 /tmp/a22 /tmp/a23 "
-     "/tmp/a24 /tmp/a25 /tmp/a26 /tmp/a27 /tmp/a28 /tmp/a29 /tmp/a30 /tmp/a31 /tmp/a32 /etc/shadow -exec cat {} +"),
-     "find hands it the local password-hash file /etc/shadow"),                  # the file after many others
-    ("/usr/bin/find /etc/shadow -exec sh -c cat {} ;", "/etc/shadow"),
-    ("/usr/bin/find . -exec /bin/sh -c cat /etc/shadow ;", "/etc/shadow"),
-    ("/bin/sh -c find /etc/shadow -exec cat {} \\;", "/etc/shadow"),
     ("/usr/bin/file -f /etc/shadow", "/etc/shadow"),                                # GTFOBins file, file read
     ("/usr/bin/file --files-from=/etc/gshadow", "/etc/gshadow"),
+    ("/usr/bin/file -bf /etc/shadow", "/etc/shadow"),                               # a grouped short option
     ("/usr/bin/xargs -a /etc/shadow -0", "/etc/shadow"),                            # GTFOBins xargs, file read
     ("/usr/bin/xargs --arg-file=/root/.ssh/id_rsa echo", "/root/.ssh/id_rsa"),
-    ("/usr/bin/xargs -0a /etc/shadow", "/etc/shadow"),                              # a grouped short option
-    ("/usr/bin/file -bf /etc/shadow", "/etc/shadow"),
+    ("/usr/bin/xargs -0a /etc/shadow", "/etc/shadow"),
 ])
-def test_reads_through_find_actions_file_and_xargs_are_high_from_a_terminal(command, path):
+def test_reads_through_file_and_xargs_are_high_from_a_terminal(command, path):
     rule, [m] = judge(sudo(command))
     assert m.proposed_lane == "high" and m.severity == "high" and path in m.claim
     assert "reads the files it is given" in m.claim and rule.missing_required == 0
 
 
 @pytest.mark.parametrize("command", [
-    "/usr/bin/find /etc -type f -exec grep -l PermitRootLogin {} +",   # a tree search with no name test
-    "/usr/bin/find /etc ! -name shadow -exec cat {} ;",                 # the name test excludes the file
-    "/usr/bin/find /etc ! ( -name shadow ) -exec cat {} +",              # ... and so does a negated group
-    "/usr/bin/find /etc -not \\( -name shadow -o -name gshadow \\) -exec cat {} +",
-    "/usr/bin/find /etc/{}shadow -exec cat {} ;",                        # `{}` inside a starting point
-    "/usr/bin/find /srv -regex .*shadow -exec cat {} +",                 # an unevaluated test with no known file below
-    "/usr/bin/find /etc -name '*.conf' -exec cat {} +",
-    "/usr/bin/find /etc/shadow -newer /tmp/stamp",                      # no action at all
-    "/usr/bin/find /etc/shadow -exec ls -l {} ;",                       # metadata only
-    "/usr/bin/find /home -name shadow.txt -exec cat {} ;",
     "/usr/bin/file /etc/shadow",                                        # file's own type check prints no lines
     "/usr/bin/xargs -a /tmp/hosts.txt ping -c1",
     "/usr/bin/grep -rE find.+-exec.+shadow /var/log",                   # an analyst's search for the technique
 ])
-def test_find_file_and_xargs_lookalikes_are_not_reported(command):
-    """(also: a negated group, and `{}` inside a starting point, select nothing)"""
+def test_file_and_xargs_lookalikes_are_not_reported(command):
     rule, matches = judge(sudo(command))
     assert matches == [] and rule.missing_required == 0
+
+
+# ---- find is read as the routine program it is listed as (as before this change): its -exec commands are not
+# expanded here, and a find in one statement never changes how another statement is read
+@pytest.mark.parametrize("command, expected", [
+    ("/usr/bin/find /etc -name shadow -exec cat {} +", None),
+    ("/usr/bin/find /etc/shadow -exec cat {} ;", None),
+    ("/bin/sh -c 'find /etc -name s* -exec echo {} \\; ; cat /etc/shadow'", "high"),   # a decoy find, then a read
+    ("/bin/sh -c find /etc -name s* -exec echo {} ; ; cat /etc/shadow", "high"),
+    ("/bin/sh -c find / -name x -prune -o -print ; cat /root/.ssh/id_rsa", "high"),
+])
+def test_find_lines_read_as_before(command, expected):
+    rule, matches = judge(sudo(command))
+    assert [m.proposed_lane for m in matches] == ([expected] if expected else [])
+    assert rule.missing_required == 0
 
 
 # ---- ownership, ACL and mode changes that open a credential file to another account -----------------------------
@@ -349,9 +335,6 @@ def test_find_file_and_xargs_lookalikes_are_not_reported(command):
     ("/usr/bin/setfacl -m o::r /etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_rsa_key", "every account"),
     ("/usr/bin/setfacl -M /tmp/acl.txt /etc/shadow", "/etc/shadow", "from /tmp/acl.txt, which the record does not"),
     ("/bin/chmod o+w /etc/shadow", "/etc/shadow", "writable by every account"),
-    ("/usr/bin/find /etc/shadow -exec chown alice {} ;", "/etc/shadow", "ownership to 'alice'"),
-    ("/usr/bin/find /etc -name gshadow -exec chown alice {} ;", "/etc/gshadow",
-     "The command does not name the file: find hands it the files its name or path test selects below /etc"),
     ("/usr/bin/setfacl --set-file=/tmp/acl.txt /etc/shadow", "/etc/shadow", "from /tmp/acl.txt"),
     ("/bin/sh -c chown alice /etc/shadow && cat /etc/shadow", "/etc/shadow", "'cat' reads the files"),
 ])
@@ -411,13 +394,6 @@ def test_an_unknown_decision_on_an_access_change_is_a_positive_counted_as_incomp
     assert m.proposed_lane == "lead" and rule.missing_required == 1
 
 
-def test_a_find_over_many_files_is_judged_on_every_one():
-    # a long logged command: every starting point is a file the action may be given, the credential file last
-    starts = " ".join(f"/srv/f{i}" for i in range(5000))
-    _rule, [m] = judge(sudo(f"/usr/bin/find {starts} /etc/shadow -exec cat {{}} +"))
-    assert m.proposed_lane == "high" and "/etc/shadow" in m.claim
-
-
 def test_access_changes_either_side_of_a_partition_boundary_fold_into_one_finding():
     rule = PrivilegeBrokerCredentialArgs()
     try:
@@ -427,24 +403,6 @@ def test_access_changes_either_side_of_a_partition_boundary_fold_into_one_findin
         rule.close_spill()
     assert len(first) == 1 and later[0].group_key == first[0].group_key
     assert later[0].aggregate_summary["count"] == 2 and later[0].proposed_lane == "lead"
-
-
-# ---- find expressions that leave the selection open: named as possibly handed, never read ------------------------
-@pytest.mark.parametrize("command, path", [
-    ("/usr/bin/find /etc -name shadow -prune -o -type f -exec grep -l foo {} +", "/etc/shadow"),   # pruned
-    ("/usr/bin/find /etc ( -name shadow -o -name passwd ) -exec cat {} +", "/etc/shadow"),          # a group
-    ("/usr/bin/find /etc/shadow -prune -o -exec cat {} ;", "/etc/shadow"),
-    ("/usr/bin/find /etc -iname 'SHADOW*' -ok head {} ;", "/etc/shadow"),                           # only a glob
-    ("/usr/bin/find /etc -name 'ssh*' -exec grep -l Port {} +", "/etc/ssh/ssh_host_"),              # routine admin
-    ("/usr/bin/find /etc -name '*' -exec sha256sum {} +", "/etc/"),
-    ("/usr/bin/find /etc -regex .*shadow -exec cat {} +", "/etc/"),                                  # never evaluated
-    ("/usr/bin/find / -samefile /tmp/x -exec cat {} +", "/etc/"),
-])
-def test_an_open_find_selection_is_a_lead_worded_as_possible(command, path):
-    rule, [m] = judge(sudo(command))
-    assert m.proposed_lane == "lead" and path in m.claim and rule.missing_required == 0
-    assert "find may hand it" in m.claim and "does not establish that it does" in m.claim
-    assert "reads the files it is given" not in m.claim
 
 
 @pytest.mark.parametrize("command, path", [
@@ -463,34 +421,52 @@ def test_a_recursive_chmod_that_opens_nothing_is_not_reported(command):
     assert judge(sudo(command))[1] == []
 
 
-def _counted(monkeypatch):
+def _normalized(monkeypatch):
+    """Counts the path normalizations a judgement makes: the parsers' work is linear in the command's words."""
     from romulus.detect import privilege_brokers as pb
     calls = [0]
-    original = pb._statements
+    original = pb.normalize_path
 
     def counting(*args, **kwargs):
         calls[0] += 1
         return original(*args, **kwargs)
-    monkeypatch.setattr(pb, "_statements", counting)
+    monkeypatch.setattr(pb, "normalize_path", counting)
     return calls
 
 
-def test_nested_finds_with_braces_in_a_starting_point_do_bounded_work(monkeypatch):
-    # each level's `{}` stands for the previous one; nothing is substituted, nesting stops at the depth bound
-    calls = _counted(monkeypatch)
-    nested = " ".join(["-exec find {}"] * 6)
-    rule, out = judge(sudo(f"/usr/bin/find {{}}{{}} {nested} -exec cat {{}} ;", reason="command not allowed",
-                           tty=None))
-    assert out == [] and calls[0] <= 50
-    assert "statements" in rule.limits and rule.limits["statements"].records == 1   # honestly partial
+KIB64 = 64 * 1024
 
 
-def test_a_long_find_with_many_credential_starts_and_actions_does_bounded_work(monkeypatch):
-    from romulus.detect import privilege_brokers as pb
-    calls = _counted(monkeypatch)
-    starts = " ".join(f"/home/u{i}/.ssh/id_rsa" for i in range(100))
-    actions = " ".join(["-exec cat {} ;"] * 100)
-    rule, [m] = judge(sudo(f"/usr/bin/find {starts} {actions}"))
-    assert m.proposed_lane == "high" and "/home/u" in m.claim
-    assert calls[0] <= pb._MAX_STATEMENTS + 2
-    assert rule.limits["statements"].records == 1 and "only the part read is judged" in m.claim
+def _long(head: str, word: str, tail: str = "") -> str:
+    count = (KIB64 - len(head) - len(tail)) // (len(word) + 1)
+    return f"{head} {' '.join([word] * count)} {tail}".strip()
+
+
+@pytest.mark.parametrize("command", [
+    # many ACL entries and many credential operands: each operand judged in constant work
+    _long("/usr/bin/setfacl -m " + ",".join(f"u:user{i}:r" for i in range(2000)), "/etc/shadow"),
+    _long("/usr/bin/setfacl -m u:alice:r", "/home/u/.ssh/id_rsa"),
+    _long("/bin/chown -R bob", "/home/alice"),
+    _long("/bin/chmod -R o+r", "/root"),
+    _long("/usr/bin/cat", "/etc/shadow"),
+    _long("/usr/bin/xargs", "-a /etc/shadow", "echo"),
+    _long("/usr/bin/file", "-f /etc/shadow"),
+    _long("/bin/sh -c", "cat /etc/shadow ;"),
+], ids=["setfacl-entries", "setfacl-operands", "chown-recursive", "chmod-recursive", "cat", "xargs", "file",
+        "shell-script"])
+def test_a_64_kib_command_is_judged_with_work_linear_in_its_words(command, monkeypatch):
+    import time
+    calls = _normalized(monkeypatch)
+    started = time.perf_counter()
+    _rule, matches = judge(sudo(command))
+    elapsed = time.perf_counter() - started
+    words = len(command.split())
+    assert len(command) <= KIB64 and len(matches) == 1
+    assert calls[0] <= 4 * words + 10            # each word is placed a bounded number of times
+    assert elapsed < 20                          # generous for a loaded machine; quadratic work took minutes
+
+
+def test_many_acl_grants_are_worded_by_the_first_few_and_counted():
+    entries = ",".join(f"u:user{i}:r" for i in range(50))
+    _rule, [m] = judge(sudo(f"/usr/bin/setfacl -m {entries} /etc/shadow"))
+    assert "read access for the account 'user0'" in m.claim and "and 45 more account(s)" in m.claim
