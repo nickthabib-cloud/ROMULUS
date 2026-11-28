@@ -475,6 +475,10 @@ def _low_space(rule):
     rule.budget.low_space = "test: the stage volume is at its reserve"
 
 
+def _broken(rule):
+    rule.budget.fail("test: a write to the stage volume failed")
+
+
 def _over_total(rule):
     rule.budget.over_total = "test: the hunt's disk total is spent"
 
@@ -487,11 +491,11 @@ def _forced(rule):
     rule.budget.force_full("login runs forced full (test)", lambda account: account.name.endswith(":hijack_login_runs"))
 
 
-@pytest.mark.parametrize("refuse", [_low_space, _over_total, _capacity_refused, _forced],
-                         ids=["low_space", "over_total", "capacity_refused", "forced"])
+@pytest.mark.parametrize("refuse", [_low_space, _broken, _over_total, _capacity_refused, _forced],
+                         ids=["low_space", "broken", "over_total", "capacity_refused", "forced"])
 def test_a_new_login_session_the_store_cannot_take_is_held_with_the_file_and_evaluated(tmp_path, refuse):
-    """When the login-session store takes no new key (the stage volume at its reserve, the hunt's disk total spent,
-    a failed write to that store), a run in a login session new to its file is held with the file's own state, as
+    """When the login-session store takes no new key (the stage volume at its reserve, a failed write to it, the
+    hunt's disk total spent, a failed write to that store), a run in a login session new to its file is held with the file's own state, as
     the file's other runs are, and evaluates: the same published matches, staged records, findings (lane, claim,
     citations) and counts as with no refusal, and no limit says a record went unevaluated. The run in session 22 is
     the only one after the web account's change by another account's login: without it the finding is not urgent."""
@@ -518,8 +522,8 @@ def _same_as_reference(refused: dict, reference: dict, refuse) -> None:
         assert not any("login" in reason for reason in refused["limits"])
 
 
-@pytest.mark.parametrize("refuse", [_low_space, _over_total, _capacity_refused, _forced],
-                         ids=["low_space", "over_total", "capacity_refused", "forced"])
+@pytest.mark.parametrize("refuse", [_low_space, _broken, _over_total, _capacity_refused, _forced],
+                         ids=["low_space", "broken", "over_total", "capacity_refused", "forced"])
 def test_a_new_login_session_is_evaluated_when_the_refusal_finds_the_login_store_on_disk(tmp_path, refuse):
     """The same when the login-session store has moved its series to disk before the refusal: a run in a session
     held on disk is read back (in place below the reserve) and joins that series, a run in a new session is held with
