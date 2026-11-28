@@ -395,40 +395,24 @@ def own_words(text: str) -> int:
 def neutralise(text: str, *, limit: int) -> Neutralised:
     """`text` after the check; text with no absence statement is returned as it was given.
 
-    When every absence statement is a sentence of its own, each is replaced by MARKER (a run of them by one
-    marker) and every other character is kept. The text is instead kept whole and prefixed with LABEL when a
-    sentence with an absence statement also says something else, when fewer than MIN_WORDS of the model's own
-    words would remain, or when the marked text would pass `limit`, the field's own maximum (the labelled text
-    may pass it, by the label's length). Text that already starts with LABEL is checked without it and is never
+    Text with an absence statement is kept whole, every character of it, and prefixed with LABEL, so the reader
+    sees what the AI wrote and that ROMULUS did not confirm the absence. Nothing is ever cut: a sentence that
+    states an absence can also carry an observed action, a caveat or a quoted record, and no rule can tell those
+    apart reliably enough to remove text from a finding. The labelled text may pass `limit`, the field's own
+    maximum, by the label's length. Text that already starts with LABEL is checked without it and is never
     labelled twice."""
+    del limit  # kept in the signature for callers; labelling never shortens the text
     body = text.strip()
     had_label = body.startswith(LABEL)
     if had_label:
         body = body[len(LABEL):].strip()
     masked = _masked(body)
     spans = _sentences(masked)
-    found = []
+    sentences = []
     for start, end in spans:
         tokens = _tokens(masked[start:end])
-        index = _absence(tokens)
-        found.append(None if index is None else _mixed(masked[start:end], tokens, index))
-    if all(item is None for item in found):
+        if _absence(tokens) is not None:
+            sentences.append(body[start:end].strip())
+    if not sentences:
         return Neutralised(text)
-    sentences = tuple(body[start:end].strip() for (start, end), item in zip(spans, found, strict=True)
-                      if item is not None)
-    labelled = f"{LABEL} {body}"
-    if had_label or any(found):
-        return Neutralised(labelled, sentences, labelled=True)
-    kept = "".join(body[start:end] for (start, end), item in zip(spans, found, strict=True) if item is None)
-    parts, previous = [], False
-    for (start, end), item in zip(spans, found, strict=True):
-        piece = body[start:end]
-        if item is None:
-            parts.append(piece)
-        elif not previous:
-            parts.append(piece[:len(piece) - len(piece.lstrip())] + MARKER)
-        previous = item is not None
-    marked = "".join(parts).strip()
-    if own_words(kept) < MIN_WORDS or len(marked) > limit:
-        return Neutralised(labelled, sentences, labelled=True)
-    return Neutralised(marked, sentences)
+    return Neutralised(f"{LABEL} {body}", tuple(sentences), labelled=True)
