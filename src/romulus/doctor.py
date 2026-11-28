@@ -786,19 +786,65 @@ def check_site(s: Settings) -> Check:
     )
 
 
+def check_shipped_content(s: Settings) -> Check:
+    """The content ROMULUS ships with, loaded as a hunt, a report and the web UI load it: every shipped content
+    directory, the ATT&CK bundles, the rule tags, the indicator lists (and ROMULUS_INDICATOR_DIR's, when it is set),
+    the service catalog and the ransom-note catalog. Anything missing or that does not load fails: a hunt would refuse
+    to start, or the catalog or a report would not build."""
+    from romulus.catalog.attack import ICS_ATTACK_BUNDLE, ICS_PINNED_JSON_SHA256, load_attack_bundle
+    from romulus.catalog.browser import load_tags
+    from romulus.content.shipped import missing_shipped, shipped_dir
+    from romulus.detect.indicators import load_indicators
+    from romulus.detect.service_catalog import load_catalog
+    from romulus.detect.smb_impact import note_names
+
+    def attack() -> str:
+        enterprise = load_attack_bundle()
+        ics = load_attack_bundle(ICS_ATTACK_BUNDLE, expected_sha256=ICS_PINNED_JSON_SHA256)
+        return f"ATT&CK {len(enterprise.techniques)} Enterprise and {len(ics.techniques)} ICS techniques"
+
+    def indicators() -> str:
+        shipped = load_indicators(shipped_dir("indicators"))
+        text = f"{len(shipped.indicators)} shipped indicators"
+        if override := os.environ.get("ROMULUS_INDICATOR_DIR"):
+            chosen = load_indicators()
+            text += f"; ROMULUS_INDICATOR_DIR {override}: {len(chosen.indicators)} in {len(chosen.files)} file(s)"
+        return text
+
+    def network() -> str:
+        services = load_catalog()
+        names, patterns = note_names()
+        return f"{len(services.entries)} services, {len(names)} note names and {len(patterns)} note patterns"
+
+    problems = [f"missing shipped content: {item}" for item in missing_shipped()]
+    found: list[str] = []
+    for name, load in (("attack", attack), ("rule_tags", lambda: (load_tags(), "rule tags")[1]),
+                       ("indicators", indicators), ("network", network)):
+        try:
+            found.append(load())
+        except Exception as error:  # noqa: BLE001 - every failure is reported; one never hides the next
+            problems.append(redact_text(f"{name}: {type(error).__name__}: {error}", s)[:500])
+    data = {"root": str(shipped_dir("attack").parent), "problems": problems}
+    if problems:
+        return Check("content.shipped", "fail", "; ".join(problems)[:1500], data)
+    return Check("content.shipped", "ok", f"{'; '.join(found)} in {data['root']}", data)
+
+
 def check_mention_patterns(s: Settings) -> Check:
-    """The mention pattern set a hunt would load: the patterns and files loaded and every refusal. An empty or missing
-    directory, or any refused pattern or file, is a warning (the sweep then reports its mention pool as not scanned or
-    partial); never a failure."""
+    """The mention pattern set a hunt would load: the patterns and files loaded and every refusal. A directory that
+    does not exist fails, as a hunt refuses to start without it. An empty directory, or any refused pattern or file,
+    is a warning (the sweep then reports its mention pool as not scanned or partial)."""
     from romulus.content.mention_patterns import SHIPPED_DIR, load_mention_patterns, mention_dir
 
     directory = mention_dir(s)
     where = ("ROMULUS_MENTION_DIR " if directory != SHIPPED_DIR else "the shipped corpus ") + str(directory)
+    if not directory.is_dir():
+        return Check("mentions.patterns", "fail", f"{where} does not exist: hunts refuse to start without it",
+                     {"directory": str(directory), "shipped": directory == SHIPPED_DIR, "patterns": 0, "files": 0,
+                      "refused": [], "refused_total": 0})
     loaded = load_mention_patterns(directory)
     data = {"directory": str(directory), "shipped": directory == SHIPPED_DIR, "patterns": len(loaded.patterns),
             "files": len(loaded.files), "refused": loaded.refused[:20], "refused_total": len(loaded.refused)}
-    if not directory.is_dir():
-        return Check("mentions.patterns", "warn", f"{where} is missing: hunts will not scan unparsed text", data)
     if not loaded.files and not loaded.refused:
         return Check("mentions.patterns", "warn", f"{where} holds no pattern files: hunts will not scan unparsed text",
                      data)
@@ -943,6 +989,7 @@ def doctor_steps(s: Settings, env_file: Path | None = None, check_seconds: float
         Step("paths", lambda: check_paths(s, env_file), bound(LOCAL_SECONDS), False),
         Step("web.tls", lambda: check_web_tls(s), bound(LOCAL_SECONDS), False),
         Step("web.secret_key", lambda: check_session_secret(s), bound(LOCAL_SECONDS), False),
+        Step("content.shipped", lambda: check_shipped_content(s), bound(LOCAL_SECONDS), False),
         Step("site.collection", lambda: check_site(s), bound(LOCAL_SECONDS), False),
         Step("mentions.patterns", lambda: check_mention_patterns(s), bound(LOCAL_SECONDS), False),
         Step("db.integrity", lambda: check_db(s, integrity), integrity + DB_GRACE_SECONDS, False),

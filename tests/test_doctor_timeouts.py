@@ -20,6 +20,7 @@ def _quiet(monkeypatch, **overrides):
              "check_triage_model": "triage.provider", "check_secret_lengths": "secrets.length",
              "check_secret_strength": "secrets.strength", "check_tshark": "tshark", "check_site": "site.collection",
              "check_db_space": "db.space", "check_mention_patterns": "mentions.patterns",
+             "check_shipped_content": "content.shipped",
              # no targets in its data: whether a hunt would run the packet stage stays unknown, so Arkime and TShark
              # are judged as required
              "check_packet_scope": "packets.scope", "check_session_secret": "web.secret_key",

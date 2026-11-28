@@ -158,6 +158,7 @@ def cmd_hunt(args) -> int:
     if args.action in ("stop", "extend"):
         return _hunt_control(args, s)
     if args.action == "start":
+        from romulus.content.shipped import ContentMissingError
         from romulus.hunt.run import _lease_seconds
         from romulus.store.db import maintenance_lease
         requested = True if args.agent else False if args.no_agent else None
@@ -175,7 +176,8 @@ def cmd_hunt(args) -> int:
                                   original_input={"start": args.start, "end": args.end, "tz": s.mission_timezone},
                                   expand=not args.no_expand, ai_agent=requested, agent_budget=agent_budget)
                 owner = repo.claim_hunt(hid, _lease_seconds(s))["lease_owner"]
-        except (PermissionError, EOFError) as e:
+        except (PermissionError, EOFError, ContentMissingError) as e:
+            # ContentMissingError: a content directory the hunt reads (the mention patterns) is not there
             print(f"hunt not created: {e}", file=sys.stderr)
             return EXIT_FAIL
         except (ValueError, RuntimeError) as e:
