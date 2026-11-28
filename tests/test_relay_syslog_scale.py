@@ -93,13 +93,17 @@ def test_three_million_relayed_lines_stream_with_bounded_memory_and_a_disk_backe
             shapes: dict = {}
             events, skips, errors = normalize_hits(batch, surrogate_free=True, shapes=shapes)
             assert not errors
-            fresh, duplicates = stage.unique_windows(events, producers=(RELAY_ALERT_NORMALIZER,))
-            assert not stage.windows_refused
+            # as the sweep does: a record read again is known by its event id, a copy in another target by its line
+            fresh, again = stage.unique_windows(events, producers=(RELAY_ALERT_NORMALIZER,))
+            relayed = [event for event in fresh if event.family == "net_alert"]
+            found, refused, _why = stage.relay_alert_copies(
+                [(event.get("alert.line_identity"), batch[0]["_index"], event.id) for event in relayed])
+            assert not stage.windows_refused and not refused and not again
             totals["lines"] += len(batch)
             totals["shape"] += shapes.get(RELAY_SHAPE, 0)
-            totals["alerts"] += sum(1 for event in fresh if event.family == "net_alert")
-            totals["typed"] += sum(1 for event in fresh if event.family != "net_alert")
-            totals["copies"] += len(duplicates)
+            totals["alerts"] += len(relayed) - len(found)
+            totals["typed"] += len(fresh) - len(relayed)
+            totals["copies"] += len(found)
             totals["unread"] += sum(skips.values())
 
         # the syslog index, every line once
@@ -111,7 +115,7 @@ def test_three_million_relayed_lines_stream_with_bounded_memory_and_a_disk_backe
         for start in range(0, len(alert_numbers), BATCH):
             read([_alert_doc(n) for n in alert_numbers[start:start + BATCH]])
             marks.append(_blocks())
-        stored = stage.windows_db.execute("SELECT count(*) FROM windows_seen").fetchone()[0]
+        stored = stage.windows_db.execute("SELECT count(*) FROM relay_alert").fetchone()[0]
         store_bytes = (stage.windows_db.execute("PRAGMA page_count").fetchone()[0]
                        * stage.windows_db.execute("PRAGMA page_size").fetchone()[0])
         staged = stage.db.execute("SELECT count(*) FROM event").fetchone()[0]
@@ -126,8 +130,9 @@ def test_three_million_relayed_lines_stream_with_bounded_memory_and_a_disk_backe
     assert after_syslog["typed"] + after_syslog["alerts"] + after_syslog["unread"] == SYSLOG_LINES
     # the second index added no alert: each of its lines is the copy of one already read
     assert totals["alerts"] == alerts and totals["copies"] == alerts and stored == alerts
-    # state: one short id per alert on disk, charged to the budget; no event or record body is held
-    assert staged == 0 and store_bytes <= 160 * alerts
+    # state: one short row per alert line and one short id per alert document on disk, charged to the budget; no
+    # event or record body is held
+    assert staged == 0 and store_bytes <= 400 * alerts
     assert 0 < charged <= store_bytes < budget.disk_total and refusal == ""
     # memory: what is allocated after a batch does not grow with the lines read
     assert max(marks[2:]) <= marks[1] + 20_000, (marks[1], max(marks))
