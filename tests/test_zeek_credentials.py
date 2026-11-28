@@ -2,8 +2,8 @@
 
 Only the credential is redacted and the rest of the text kept, so what a command did stays visible (a backdoor user's
 name, a CONFIG GET of the data directory); a value that can carry a credential but cannot be read is withheld and
-flagged as possibly one. Every scan is linear in its text: an adversarial 256 KB value costs no more than linear
-growth over the same value at a sixteenth of the size.
+flagged as possibly one. Every scan is linear in its text: an adversarial 1 MB text costs each scanner no more than
+linear growth over the same text at a sixty-fourth of the size, and so does a whole record with a 256 KB value.
 """
 import json
 import random
@@ -19,12 +19,13 @@ from romulus.evidence.zeek_credentials import (
     REDIS_UNREAD,
     SQL_TOKEN_BUDGET,
     SQL_UNREAD,
+    scrub_ldap_filter,
     scrub_redis_reply,
     scrub_sql,
     strip_sip_password,
     strip_uri_userinfo,
 )
-from tests.cost_support import LINEAR_16X, ZEEK_256KB_PASSES, growth, relative_cost
+from tests.cost_support import LINEAR_16X, LINEAR_64X, ZEEK_256KB_PASSES, growth, relative_cost
 from tests.fixtures import zeek_logs as zl
 
 R = REDACTED
@@ -448,54 +449,114 @@ def test_every_pattern_reads_adversarial_input_in_linear_time(name, pattern):
         assert ratio <= LINEAR_16X, (name, label, round(ratio, 1))
 
 
+# A scanner's own text: an adversarial text of about `n` characters for each credential scanner, given to it directly.
+# Within a whole record, the record's fixed cost dilutes a quadratic term in one scan; on its own text it cannot.
+_URIS = (lambda n: "/" + "a." * (n // 4) + "://" + "b" * (n // 2), lambda n: "x://" * (n // 4),
+         lambda n: "://a:" * (n // 5), lambda n: "a@" * (n // 2), lambda n: "ftp://" + "a:" * (n // 2),
+         lambda n: "http://" + "@" * n)
+_SIP_URIS = (lambda n: "/sip:a:b" * (n // 8), lambda n: " sip:a:@" * (n // 8), lambda n: "sip:" * (n // 4),
+             lambda n: "sip:a:" + "b" * n)
+_STATEMENTS = (lambda n: "SELECT " + "password, " * (n // 10), lambda n: "password" + "(" * n,
+               lambda n: "password=" + "a=" * (n // 2), lambda n: "password = " + "'a' " * (n // 4),
+               lambda n: "IDENTIFIED BY " * (n // 14), lambda n: "PASSWORD(" * (n // 9),
+               lambda n: "INSERT INTO users (name, password) VALUES " + "('a', 'b'), " * (n // 12),
+               lambda n: "password " + "/*" * (n // 2), lambda n: "password $a$" + "x" * n,
+               lambda n: "password " + "a " * (n // 2), lambda n: "/* password = 'a' */ " * (n // 22),
+               lambda n: "/* password /* /* " * (n // 18), lambda n: "-- password = x\n" * (n // 16),
+               lambda n: "password = " + "'a' || " * (n // 7), lambda n: "pass/**/word = " * (n // 15),
+               # a statement just inside the token budget (at 256 KB): the most work a statement is given
+               lambda n: "password=" + "a=" * ((SQL_TOKEN_BUDGET // 2 - 2) * n // N))
+_POSTGRES = (lambda n: "ALTER ROLE x PASSWORD " + "'a''" * (n // 4),)
+_REPLIES = (("", lambda n: '"auth" ' * (n // 7)), ("", lambda n: '"hello" ' + '"a" ' * (n // 4)),
+            ("", lambda n: '"config" "set" ' + '"requirepass" "x" ' * (n // 18)),
+            ("", lambda n: f'{MONITOR} "set" ' + '"a" ' * (n // 4)),
+            ("CONFIG", lambda n: "[requirepass, " + "a, " * (n // 3) + "]"),
+            ("GET", lambda n: "[" + "a, " * (n // 3) + "]"), ("ACL", lambda n: ("#" + H + " ") * (n // 66)),
+            ("ACL", lambda n: "[" + ">a," * (n // 3) + "]"), ("ACL", lambda n: "a " * (n // 2)),
+            ("GET", lambda n: "[" * n))
+_FILTERS = (lambda n: "(userpassword" * (n // 13), lambda n: "pass" * (n // 4), lambda n: "(userPassword=" + "a" * n,
+            lambda n: "userpassword;" * (n // 13), lambda n: "(" * n, lambda n: "1.2.840.113556.1.4." * (n // 19),
+            lambda n: "unicodepwd" * (n // 10), lambda n: ";" * n, lambda n: "(userPassword=*" * (n // 15))
+
+
+def _scanners():
+    """(id, scanner, text maker) for every credential scanner and adversarial text."""
+    for i, make in enumerate(_URIS):
+        yield f"uri-{i}", strip_uri_userinfo, make
+    for i, make in enumerate(_SIP_URIS):
+        yield f"sip-{i}", strip_sip_password, make
+    for i, make in enumerate(_STATEMENTS + _POSTGRES):
+        yield f"sql-{i}", scrub_sql, make
+    for i, (command, make) in enumerate(_REPLIES):
+        yield f"redis-{i}", lambda text, command=command: scrub_redis_reply(text, command), make
+    for i, make in enumerate(_FILTERS):
+        yield f"ldap-filter-{i}", scrub_ldap_filter, make
+
+
+# Each scanner reads a 1 MB text against the same text at a sixty-fourth of the size: large enough that a scan which
+# copies the text once before each match (each copy a fast memory move) costs far more than its linear work.
+SCAN_N = 1 << 20
+
+
+def _scan_growth(scan, make, *, rounds: int = 5) -> float:
+    small, large = make(SCAN_N // 64), make(SCAN_N)
+    return growth(lambda: scan(small), lambda: scan(large), limit=LINEAR_64X, rounds=rounds)
+
+
+@pytest.mark.parametrize("scan,make", [(scan, make) for _, scan, make in _scanners()],
+                         ids=[name for name, _, _ in _scanners()])
+def test_every_credential_scanner_reads_an_adversarial_text_in_linear_time(scan, make):
+    ratio = _scan_growth(scan, make)
+    assert ratio <= LINEAR_64X, round(ratio, 1)
+
+
+def test_the_scanner_check_fails_a_scan_that_copies_the_text_before_each_match():
+    """The check above against the slip it guards: one copy of the text before each match makes a scan quadratic, but
+    a fast one that a whole 256 KB record's cost hides."""
+    def copying(text: str) -> None:
+        lowered = text.lower()
+        for found in zeek_credentials._LDAP_PASSWORD_ATTRIBUTE.finditer(lowered):
+            _ = found.start() > 0 and lowered[:found.start()][-1] == "("
+
+    assert _scan_growth(copying, _FILTERS[0], rounds=1) > LINEAR_64X
+    assert _scan_growth(scrub_ldap_filter, _FILTERS[0]) <= LINEAR_64X
+
+
+# Each 256 KB record is timed against the same record built at a sixty-fourth of the size.
+RECORD_SMALL = N // 64
+
+
 def _fields(n: int = N):
     """(log, columns) of an adversarial value of about `n` characters (256 KB by default) in every typed column a
     scan reads."""
-    yield "http", {"uri": "/" + "a." * (n // 4) + "://" + "b" * (n // 2)}
-    yield "http", {"referrer": "x://" * (n // 4)}
-    yield "http", {"origin": "://a:" * (n // 5)}
-    yield "http", {"host": "a@" * (n // 2)}
-    yield "ftp", {"command": "RETR", "arg": "ftp://" + "a:" * (n // 2)}
-    yield "intel", {"seen.indicator": "http://" + "@" * n}
-    yield "sip", {"uri": "/sip:a:b" * (n // 8)}
-    yield "sip", {"request_from": " sip:a:@" * (n // 8)}
-    yield "sip", {"request_to": "sip:" * (n // 4)}
-    yield "sip", {"uri": "sip:a:" + "b" * n}
+    for column, make in zip(("uri", "referrer", "origin", "host"), _URIS[:4], strict=True):
+        yield "http", {column: make(n)}
+    yield "ftp", {"command": "RETR", "arg": _URIS[4](n)}
+    yield "intel", {"seen.indicator": _URIS[5](n)}
+    for column, make in zip(("uri", "request_from", "request_to", "uri"), _SIP_URIS, strict=True):
+        yield "sip", {column: make(n)}
     yield "irc", {"command": "PRIVMSG", "value": "NickServ", "addl": "IDENTIFY " + "a " * (n // 2)}
     yield "x509", {"certificate.subject": ",a" * (n // 2), "certificate.issuer": "CN=" + ", " * (n // 2)}
     yield "dns", {"query": "a." * (n // 2), "qtype_name": "query-" + "1" * n, "rcode_name": "A" * n + "-"}
     yield "ssl", {"version": "TLSv" + "1" * n}
-    for statement in ("SELECT " + "password, " * (n // 10), "password" + "(" * n, "password=" + "a=" * (n // 2),
-                      "password = " + "'a' " * (n // 4), "IDENTIFIED BY " * (n // 14), "PASSWORD(" * (n // 9),
-                      "INSERT INTO users (name, password) VALUES " + "('a', 'b'), " * (n // 12),
-                      "password " + "/*" * (n // 2), "password $a$" + "x" * n, "password " + "a " * (n // 2),
-                      "/* password = 'a' */ " * (n // 22), "/* password /* /* " * (n // 18),
-                      "-- password = x\n" * (n // 16), "password = " + "'a' || " * (n // 7),
-                      "pass/**/word = " * (n // 15),
-                      # a statement just inside the token budget (at 256 KB): the most work a statement is given
-                      "password=" + "a=" * ((SQL_TOKEN_BUDGET // 2 - 2) * n // N)):
-        yield "mysql", {"cmd": "query", "arg": statement}
-    yield "postgresql", {"frontend_arg": "ALTER ROLE x PASSWORD " + "'a''" * (n // 4)}
-    for command, reply in (("", '"auth" ' * (n // 7)), ("", '"hello" ' + '"a" ' * (n // 4)),
-                           ("", '"config" "set" ' + '"requirepass" "x" ' * (n // 18)),
-                           ("", f'{MONITOR} "set" ' + '"a" ' * (n // 4)),
-                           ("CONFIG", "[requirepass, " + "a, " * (n // 3) + "]"),
-                           ("GET", "[" + "a, " * (n // 3) + "]"), ("ACL", ("#" + H + " ") * (n // 66)),
-                           ("ACL", "[" + ">a," * (n // 3) + "]"), ("ACL", "a " * (n // 2)), ("GET", "[" * n)):
-        yield "redis", {"cmd.name": command, "reply.value": reply}
+    for make in _STATEMENTS:
+        yield "mysql", {"cmd": "query", "arg": make(n)}
+    yield "postgresql", {"frontend_arg": _POSTGRES[0](n)}
+    for command, make in _REPLIES:
+        yield "redis", {"cmd.name": command, "reply.value": make(n)}
 
 
 @pytest.mark.parametrize("log,columns,small", [(log, columns, small) for (log, columns), (_, small)
-                                                in zip(_fields(), _fields(SMALL), strict=True)],
+                                                in zip(_fields(), _fields(RECORD_SMALL), strict=True)],
                          ids=[f"{log}-{i}" for i, (log, _) in enumerate(_fields())])
 def test_an_adversarial_256_kb_value_is_normalized_in_linear_time(log, columns, small):
     h, little = (zl.plain(zl.ROWS[log].with_(**values), "big") for values in (columns, small))
     event = normalize_plain_zeek(h, sensor=zl.SENSOR)
     assert json.dumps(event.model_dump(mode="json"))
     ratio = growth(lambda: normalize_plain_zeek(little, sensor=zl.SENSOR),
-                   lambda: normalize_plain_zeek(h, sensor=zl.SENSOR), limit=LINEAR_16X)
+                   lambda: normalize_plain_zeek(h, sensor=zl.SENSOR), limit=LINEAR_64X)
     # and the 256 KB record's own cost against a reference pass in this process: linear work too slow for its size
     # fails here, however busy the machine is
     passes = relative_cost(lambda: normalize_plain_zeek(h, sensor=zl.SENSOR), limit=ZEEK_256KB_PASSES)
     assert passes <= ZEEK_256KB_PASSES, (round(passes, 2), round(ratio, 1))
-    assert ratio <= LINEAR_16X, (log, list(columns), round(ratio, 1))
+    assert ratio <= LINEAR_64X, (log, list(columns), round(ratio, 1))

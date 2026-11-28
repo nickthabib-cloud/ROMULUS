@@ -22,7 +22,7 @@ from romulus.evidence.zeek_catalog import (
     lookup_log,
 )
 from romulus.evidence.zeek_credentials import LDAP_FILTER_WITHHELD
-from tests.cost_support import LINEAR_16X, ZEEK_256KB_PASSES, growth, relative_cost
+from tests.cost_support import LINEAR_16X, LINEAR_64X, ZEEK_256KB_PASSES, growth, relative_cost
 from tests.fixtures import zeek_logs as zl
 
 FAMILIES = {"smb_tx", "rpc_tx", "kerberos_tx", "ntlm_tx", "remote_session", "ldap_tx", "address_assignment",
@@ -516,9 +516,10 @@ def test_text_a_sensor_could_not_decode_is_typed_as_written():
 # ---- linear time on adversarial values -------------------------------------------------------------------------------
 
 N = 256 * 1024
-# Each 256 KB value is timed against the same value built at a sixteenth of the size, in the same process: quadratic
-# work grows 256-fold, far above linear growth, however busy the machine is.
-SMALL = N // 16
+# Each 256 KB value is timed against the same value built at a sixty-fourth of the size, in the same process: quadratic
+# work grows 4096-fold, far above linear growth, however busy the machine is. (The LDAP filter scanner is also measured
+# on its own text, where a record's fixed cost cannot hide a quadratic term: test_zeek_credentials.)
+SMALL = N // 64
 
 
 def _fields(n: int = N):
@@ -552,9 +553,9 @@ def test_an_adversarial_256_kb_value_is_normalized_in_linear_time(row, columns, 
     event = normalize_plain_zeek(h, sensor=zl.SENSOR)
     assert json.dumps(event.model_dump(mode="json"))
     ratio = growth(lambda: normalize_plain_zeek(little, sensor=zl.SENSOR),
-                   lambda: normalize_plain_zeek(h, sensor=zl.SENSOR), limit=LINEAR_16X)
+                   lambda: normalize_plain_zeek(h, sensor=zl.SENSOR), limit=LINEAR_64X)
     # and the 256 KB record's own cost against a reference pass in this process: linear work too slow for its size
     # fails here, however busy the machine is
     passes = relative_cost(lambda: normalize_plain_zeek(h, sensor=zl.SENSOR), limit=ZEEK_256KB_PASSES)
     assert passes <= ZEEK_256KB_PASSES, (round(passes, 2), round(ratio, 1))
-    assert ratio <= LINEAR_16X, (row.log, list(columns), round(ratio, 1))
+    assert ratio <= LINEAR_64X, (row.log, list(columns), round(ratio, 1))

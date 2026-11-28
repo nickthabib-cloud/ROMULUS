@@ -32,9 +32,16 @@ LINEAR_16X = 48
 # cost is the same at every size and growth cannot see work inside the cap; this bound can. The slowest adversarial
 # reading costs under 50 passes; a reader that rescans its tokens quadratically up to the token cap costs over 100.
 READ_1MB_PASSES = 75
+# The `growth` limit for two inputs sixty-four times apart in size. Linear work grows at most 64-fold where the work
+# itself dominates; a scan of a 1 MB text can reach about 135-fold over its 16 KB form once the text and its copies
+# outgrow the processor's caches. Quadratic work grows 4096-fold. A whole Zeek record's fixed cost dilutes a quadratic
+# term in one field's scan, which is why a scanner is also measured on its own text (a scan that copies the text
+# before each match costs over 1000-fold on 1 MB against 16 KB, but under 256-fold as a 256 KB record against a 4 KB
+# one).
+LINEAR_64X = 256
 # The most normalizing one Zeek record with a 256 KB adversarial value may cost, in reference passes. The slowest
-# clean value costs about 1.2 passes and most well under one; a scan that copies the text before each match it finds
-# costs about 3.
+# clean value costs about 1.1 passes and most well under one; a scan that copies the text before each match it finds
+# costs about 2 to 2.5, so this bound alone does not reliably catch it (the scanner's own `growth` does).
 ZEEK_256KB_PASSES = 2.0
 
 
