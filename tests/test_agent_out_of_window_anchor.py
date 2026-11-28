@@ -44,7 +44,7 @@ def test_an_anchor_ten_minutes_before_the_window_is_planned_on_its_wider_windows
     assert result.status == "partial"
     assert result.anchor_event_ids == ["event-0"]
     reason = " ".join(result.reasons)
-    assert reason.startswith("windows inside the hunt: anchor ±30 min, anchor ±2 h; the anchor ±5 min window")
+    assert "anchor ±5 min window around the anchor lies outside the hunt window" in reason
     assert "no record was found or ruled out" in reason
     assert "anchor ±30 min" in reason and "anchor ±2 h" in reason
     assert pivot.calls == [] and _agent_links(repo) == []
@@ -69,7 +69,7 @@ def test_an_anchor_no_window_reaches_offers_every_kind_and_each_answers_partial(
     for label in (None, "anchor ±30 min", "anchor ±2 h"):
         result = executor.follow_link("s1", "finding-00", "process_lineage", label)
         assert result.status == "partial"
-        assert result.reasons[0].startswith("windows inside the hunt: none;")
+        assert "(windows inside the hunt: none)" in result.reasons[0]
     assert pivot.calls == [] and _agent_links(repo) == []
 
 

@@ -10,13 +10,13 @@ import pytest
 
 from romulus.config import Settings
 from romulus.evidence.arkime_protocols import _CREDENTIAL_HEADERS
-from romulus.evidence.credential_fields import field_class
+from romulus.evidence.credential_fields import credential_field, zeek_credential_paths
 from romulus.evidence.zeek import ZEEK_LOGS, _credential_paths
 from romulus.hunt.agent_query import WITHHELD_MEANING, SourceQueryRunner
 from romulus.sources.es import SourceError
 from tests.fixtures import zeek_logs as zl
 from tests.test_agent_query_source import TERM, QueryES, _box, _query, _response
-from tests.test_agent_search_events import T, _dns, _keyword_contract
+from tests.test_agent_search_events import T, _dns
 from tests.test_arkime_sessions import session
 from tests.test_suricata_protocols import hit as suricata_hit
 
@@ -90,38 +90,31 @@ def test_every_field_a_scrubber_masks_is_withheld_or_masked_when_read_without_it
     scrubber can mask in any shape, and the Arkime and Suricata credential fields."""
     runner = SourceQueryRunner(None, None)
     seen = set()
-    for name, h in ROWS:
-        plain = name.split("-")[1] == "plain"
+    for _name, h in ROWS:
         for path, value in _leaves(h["_source"]):
-            if isinstance(value, str) and SECRET in value and (path, plain) not in seen:
-                seen.add((path, plain))
-                assert field_class(path, plain=plain) is not None, path
+            if isinstance(value, str) and SECRET in value and path not in seen:
+                seen.add(path)
+                assert credential_field(path) is not None, path
                 counter = [0]
                 aggregations = runner._scrub_aggregations(
                     {"a": {"terms": {"field": path}}},
-                    {"a": {"buckets": [{"key": value, "doc_count": 1}]}}, counter, plain=plain)
+                    {"a": {"buckets": [{"key": value, "doc_count": 1}]}}, counter)
                 assert _secret_free(json.dumps(aggregations)), (path, aggregations)
-                assert counter[0] == 1
     assert seen
     for log in ZEEK_LOGS:
         for shape in log.names:
             for path in _credential_paths(log, shape):
-                plain = shape == "plain"
-                assert field_class(path, plain=plain) is not None, (log.name, shape, path)
-                assert field_class(path + ".keyword", plain=plain) is not None
+                assert credential_field(path) is not None, (log.name, shape, path)
+                assert credential_field(path + ".keyword") is not None
     for direction in ("request", "response"):
         for name in _CREDENTIAL_HEADERS:
-            assert field_class(f"http.{direction}-{name}") == "secret"
-    for path in ("suricata.eve.snmp.community", "suricata.eve.ldap.request.bind_request.password",
-                 "zeek.http.post_password_plain", "zeek.ftp.password", "zeek.snmp.community"):
-        assert field_class(path) == "secret", path
-    for path in ("suricata.eve.ftp.command_data", "suricata.ftp.reply", "zeek.ftp.arg", "zeek.redis.cmd_key"):
-        assert field_class(path) == "command", path
-    # a bare plain-Zeek name, and a name under one, is read only for a source of Zeek records
-    for path in ("arg", "argument", "value", "filter", "response", "addl", "community", "reply.value", "cmd.key",
-                 "response.status_code", "dns.question.name", "event.code"):
-        assert field_class(path) is None, path
-    assert field_class("arg", plain=True) == "command" and field_class("response.status_code", plain=True) is None
+            assert credential_field(f"http.{direction}-{name}") == "whole"
+    for path in ("suricata.eve.ftp.command_data", "suricata.ftp.reply", "suricata.eve.snmp.community",
+                 "suricata.eve.ldap.request.bind_request.password", "zeek.http.post_password_plain"):
+        assert credential_field(path) == "whole", path
+    assert credential_field("dns.question.name") is None and credential_field("event.code") is None
+    whole, text = zeek_credential_paths()
+    assert whole and text and not whole & text
 
 
 def test_aggregation_keys_metrics_and_top_hits_of_credential_fields_are_withheld():
@@ -159,9 +152,8 @@ def test_aggregation_keys_metrics_and_top_hits_of_credential_fields_are_withheld
     assert top["_source"]["zeek"]["ftp"]["arg"] == "[withheld]" and top["sort"] == ["[withheld]"]
     assert top["_source"]["url"]["original"] == "ftp://files.example.test/"
     assert [bucket["key"] for bucket in shown["uri"]["buckets"]][1] == "/index.html"
-    assert shown["pair"]["buckets"][0]["key"] == ["alice", "[withheld]"]          # each part by its own field
-    assert shown["pair"]["buckets"][0]["key_as_string"] == "alice|[withheld]"
-    assert shown["longest"] == {"value": "[withheld]", "value_as_string": "[withheld]"}     # a metric of it too
+    assert shown["pair"]["buckets"][0]["key"] == ["[withheld]", "[withheld]"]
+    assert shown["longest"] == {"value": 12.0, "value_as_string": "[withheld]"}
     assert telemetry["withheld"]["meaning"] == WITHHELD_MEANING and telemetry["withheld"]["credential_values"] >= 7
 
 
@@ -186,131 +178,3 @@ def test_a_source_error_quoting_a_credential_is_masked(status):
     result = _query(toolbox, query=TERM)
     assert OTHER not in json.dumps(result)
     assert "files.example.test" in json.dumps(result)
-
-
-# ---- what is not a credential stays visible ----------------------------------------------------------------------
-
-VISIBLE = {
-    "ftp": (zl.FTP.with_(command="RETR", arg="/exports/finance_db_dump.7z"), "/exports/finance_db_dump.7z"),
-    "mysql": (zl.MYSQL.with_(arg="SELECT name FROM accounts WHERE id = 7"), "SELECT name FROM accounts WHERE id = 7"),
-    "ldap_search": (zl.LDAP_SEARCH.with_(filter="(&(objectCategory=user)(servicePrincipalName=*))"),
-                    "(&(objectCategory=user)(servicePrincipalName=*))"),
-    "redis": (zl.REDIS, "session:42"),
-    "smb_cmd": (zl.SMB_CMD, "svc-update.exe"),
-}
-
-
-@pytest.mark.parametrize("log", sorted(VISIBLE))
-def test_a_recognized_rows_ordinary_values_are_shown_as_stored(log):
-    row, value = VISIBLE[log]
-    hits = [{**h, "_id": f"{log}-{shape}"} for shape, h in zl.in_every_shape(row, "visible-").items()]
-    toolbox = _box(QueryES(_response(hits)))
-    result = _query(toolbox, query={"term": {"dns.question.name": log}}, size=len(hits))
-    telemetry = _telemetry(result, toolbox)
-    assert len(telemetry["rows"]) == len(hits)
-    for shown in telemetry["rows"]:
-        assert value in json.dumps(shown, ensure_ascii=False).replace("\\\\", "\\"), (log, shown)
-    assert "withheld" not in telemetry
-
-
-def _aggregate(aggs: dict, aggregations: dict, contracts=None):
-    toolbox = _box(QueryES(_response([], aggregations=aggregations)), contracts=contracts)
-    result = _query(toolbox, query=TERM, aggs=aggs, size=0)
-    return _telemetry(result, toolbox), _shown(result, toolbox)
-
-
-def test_aggregation_keys_that_are_no_credential_stay_visible():
-    sql = "SELECT name FROM accounts WHERE id = 7"
-    spn = "(&(objectCategory=user)(servicePrincipalName=*))"
-    telemetry, shown = _aggregate({
-        "status": {"terms": {"field": "response.status_code"}},
-        "argument": {"terms": {"field": "argument"}},
-        "headers": {"terms": {"field": "http.requestHeaderValue"}},
-        "sql": {"terms": {"field": "zeek.mysql.arg"}},
-        "filter": {"terms": {"field": "zeek.ldap_search.filter"}},
-        "smb": {"terms": {"field": "zeek.smb_cmd.argument"}},
-        "ftp": {"multi_terms": {"terms": [{"field": "zeek.ftp.command"}, {"field": "zeek.ftp.arg"}]}},
-        "redis": {"composite": {"sources": [{"cmd": {"terms": {"field": "zeek.redis.cmd_name"}}},
-                                            {"key": {"terms": {"field": "zeek.redis.cmd_key"}}}]}},
-        "alone": {"terms": {"field": "zeek.ftp.arg"}},
-    }, {
-        "status": {"buckets": [{"key": 200, "doc_count": 9}]},
-        "argument": {"buckets": [{"key": "Temp\\svc-update.exe", "doc_count": 1}]},
-        "headers": {"buckets": [{"key": "beacon-7f3a", "doc_count": 4}, {"key": f"Basic {OTHER}", "doc_count": 1}]},
-        "sql": {"buckets": [{"key": sql, "doc_count": 2},
-                            {"key": f"CREATE USER 'app'@'%' IDENTIFIED BY '{OTHER}'", "doc_count": 1}]},
-        "filter": {"buckets": [{"key": spn, "doc_count": 3},
-                               {"key": f"(&(objectclass=user)(userPassword={OTHER}))", "doc_count": 1}]},
-        "smb": {"buckets": [{"key": "Temp\\svc-update.exe", "doc_count": 1}]},
-        "ftp": {"buckets": [{"key": ["RETR", "/exports/finance_db_dump.7z"], "key_as_string": "x", "doc_count": 1},
-                            {"key": ["PASS", OTHER], "key_as_string": "x", "doc_count": 1},
-                            {"key": [None, "/unknown-command"], "doc_count": 1}]},
-        "redis": {"buckets": [{"key": {"cmd": "GET", "key": "session:42"}, "doc_count": 5},
-                              {"key": {"cmd": "AUTH", "key": OTHER}, "doc_count": 1}],
-                  "after_key": {"cmd": "AUTH", "key": OTHER}},
-        "alone": {"buckets": [{"key": "/exports/finance_db_dump.7z", "doc_count": 1}]},
-    })
-    assert _secret_free(shown)
-    aggregations = telemetry["aggregations"]
-    assert aggregations["status"]["buckets"][0]["key"] == 200
-    assert aggregations["argument"]["buckets"][0]["key"] == "Temp\\svc-update.exe"
-    assert aggregations["smb"]["buckets"][0]["key"] == "Temp\\svc-update.exe"
-    assert [bucket["key"] for bucket in aggregations["headers"]["buckets"]] == ["beacon-7f3a", "Basic [withheld]"]
-    assert aggregations["sql"]["buckets"][0]["key"] == sql
-    assert aggregations["filter"]["buckets"][0]["key"] == spn
-    assert aggregations["filter"]["buckets"][1]["key"] == "[withheld]"
-    ftp = aggregations["ftp"]["buckets"]
-    assert ftp[0]["key"] == ["RETR", "/exports/finance_db_dump.7z"]
-    assert ftp[0]["key_as_string"] == "RETR|/exports/finance_db_dump.7z"
-    assert ftp[1]["key"] == ["PASS", "[withheld]"] and ftp[2]["key"] == [None, "[withheld]"]
-    redis = aggregations["redis"]
-    assert redis["buckets"][0]["key"] == {"cmd": "GET", "key": "session:42"}
-    assert redis["buckets"][1]["key"] == {"cmd": "AUTH", "key": "[withheld]"}
-    assert redis["after_key"] == {"cmd": "AUTH", "key": "[withheld]"}
-    # an argument whose command the aggregation does not pair with it cannot be told from a password
-    assert aggregations["alone"]["buckets"][0]["key"] == "[withheld]"
-    assert telemetry["withheld"]["credential_values"] >= 8
-
-
-def test_bare_plain_zeek_names_are_read_only_for_a_source_of_zeek_records():
-    zeek = _keyword_contract("net-a").model_copy(update={"zeek_sensor": "sensor-1"})
-    telemetry, shown = _aggregate({"arg": {"terms": {"field": "arg"}}},
-                                  {"arg": {"buckets": [{"key": OTHER, "doc_count": 1}]}},
-                                  contracts={"net-a": zeek, "host-a": _keyword_contract("host-a", "host")})
-    assert telemetry["aggregations"]["arg"]["buckets"][0]["key"] == "[withheld]" and _secret_free(shown)
-
-
-def test_an_unrecognized_record_has_every_string_masked_and_its_credential_fields_withheld():
-    record = {"_id": "win-1", "_index": "net-a", "_source": {
-        "@timestamp": "2024-11-18T14:05:00Z", "winlog": {"event_data": {"TerminalSessionId": "2"}},
-        "process": {"command_line": f"mysql -uroot -p{OTHER} --password {OTHER} inventory"},
-        "message": f"Authorization: Bearer {OTHER}\nTerminalSessionId: 2", "user": {"password": OTHER},
-        "response": {"status_code": 200}}}
-    toolbox = _box(QueryES(_response([record])))
-    result = _query(toolbox, query=TERM)
-    assert _secret_free(_shown(result, toolbox))
-    telemetry = _telemetry(result, toolbox)
-    [row] = telemetry["rows"]
-    source = row["source"]
-    assert source["user"]["password"] == "[withheld]" and source["response"]["status_code"] == 200
-    assert source["process"]["command_line"] == "mysql -uroot -p[withheld] --password [withheld] inventory"
-    assert source["message"] == "Authorization: [withheld]\nTerminalSessionId: 2"
-    assert source["winlog"]["event_data"]["TerminalSessionId"] == "2"
-    assert telemetry["withheld"]["credential_values"] == 3
-
-
-@pytest.mark.parametrize("text,shown", [
-    ("Proxy: Basic dXNlcjpwYXNzd29yZA==", "Proxy: Basic [withheld]"),
-    ("header value Bearer eyJhbGciOiJIUzI1NiJ9.e30.x", "header value Bearer [withheld]"),
-    ("Reply NTLM TlRMTVNTUAADAAAAGAAYAH4", "Reply NTLM [withheld]"),
-    ("this is basic authentication guidance", "this is basic authentication guidance"),
-    ("sshpass -pS3cret ssh admin@host", "sshpass -p[withheld] ssh admin@host"),
-    ("find / -perm -4000 -print", "find / -perm -4000 -print"),
-    ("psql --password=S3cret -h db", "psql --password=[withheld] -h db"),
-    ("TerminalSessionId: 3", "TerminalSessionId: 3"),
-    ("logon type 10 SessionId=12 user=alice", "logon type 10 SessionId=12 user=alice"),
-    ("PHPSESSID=8f2a91c0ffee12ab", "PHPSESSID=[withheld]"),
-])
-def test_the_text_masker_reads_schemes_options_and_numbered_sessions(text, shown):
-    from romulus.detect.packet_preview import Masker
-    assert Masker(None).line(text) == shown

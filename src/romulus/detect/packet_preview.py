@@ -59,44 +59,6 @@ PROMPT_TAIL_BYTES = 512
 _LINE_SPLIT = re.compile(rb"\r\n|\r\x00|\n|\r")
 
 
-# an authorization scheme and the credential after it ("Basic dXNlcjpw...", "Bearer eyJ...", "NTLM TlRMTVNT..."); a
-# Digest's parameters follow it to the end of the line. The token looks like one (a digit, a base64 sign or mixed
-# case), so an English word after "basic" is not taken for one.
-_AUTH_SCHEME = re.compile(r"(?i)\b(Basic|Bearer|NTLM|Negotiate)(\s+)([A-Za-z0-9+/=._~\-]{8,})|\b(Digest)(\s+)(\S.*)$")
-# a password given as a command-line option: --password secret, -password=secret, --pass secret
-_PASSWORD_OPTION = re.compile(r"(?i)(?<![\w-])(--?(?:password|passwd|pass|pwd))(=|\s+)(?!\[withheld\])\S+")
-# a password attached to -p, as the MySQL and MariaDB clients and sshpass take it (-pSecret), read only on a line
-# that runs one of them
-_ATTACHED_PASSWORD_TOOLS = re.compile(r"(?i)\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump|sshpass)\b")
-_ATTACHED_PASSWORD = re.compile(r"(?<![\w-])(-p)(?!\[withheld\])([^\s\-]\S*)")
-# the credential words of a session's identifier, which Windows also uses for a numbered logon or terminal session
-# (TerminalSessionId: 2): beside a small number they name no secret
-_SESSION_PARTS = frozenset({"session", "sessions", "sess", "sessid", "sessionid", "sid"})
-_KEY_WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
-
-
-def _credential_pair(key: str, value: str) -> bool:
-    if not _credential_name(key):
-        return False
-    bare = value.strip("\"'")
-    if bare.isdigit() and len(bare) <= 10:
-        words = [part.casefold() for part in _KEY_WORDS.findall(key)]
-        if not any(_credential_name(word) for word in words if word not in _SESSION_PARTS) and not _credential_name(
-                "".join(word for word in words if word not in _SESSION_PARTS) or "x"):
-            return False
-    return True
-
-
-def _scheme_token(match: re.Match) -> str:
-    if match.group(4):
-        return f"{match.group(4)}{match.group(5)}{WITHHELD}"
-    token = match.group(3)
-    if token == WITHHELD or not (any(ch.isdigit() or ch in "+/=" for ch in token)
-                                 or (token.lower() != token and token.upper() != token)):
-        return match.group(0)
-    return f"{match.group(1)}{match.group(2)}{WITHHELD}"
-
-
 def _element_name(name: str) -> str:
     return name.rsplit(":", 1)[-1]
 
@@ -111,20 +73,15 @@ class Masker:
 
     def _mask(self, text: str) -> str:
         header = _HEADER.match(text)
-        if header and (header.group(2).casefold() in _SECRET_HEADERS
-                       or _credential_pair(header.group(2), header.group(4))):
+        if header and (header.group(2).casefold() in _SECRET_HEADERS or _credential_name(header.group(2))):
             text = f"{header.group(1)}{header.group(2)}{header.group(3)}{WITHHELD}"
         command = _COMMAND.match(text) or _TAGGED.match(text)
         if command:
             text = f"{command.group(1)}{command.group(2)} {WITHHELD}"
         text = _ELEMENT.sub(lambda m: (f"<{m.group(1)}{m.group(2) or ''}>{WITHHELD}</{m.group(1)}>"
                                        if _credential_name(_element_name(m.group(1))) else m.group(0)), text)
-        text = _AUTH_SCHEME.sub(_scheme_token, text)
         text = _PAIR.sub(lambda m: (f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{WITHHELD}"
-                                    if _credential_pair(m.group(2), m.group(4)) else m.group(0)), text)
-        text = _PASSWORD_OPTION.sub(lambda m: f"{m.group(1)}{m.group(2)}{WITHHELD}", text)
-        if _ATTACHED_PASSWORD_TOOLS.search(text):
-            text = _ATTACHED_PASSWORD.sub(lambda m: f"{m.group(1)}{WITHHELD}", text)
+                                    if _credential_name(m.group(2)) else m.group(0)), text)
         if "://" in text:
             text = strip_uri_userinfo(text)[0]
         return text
