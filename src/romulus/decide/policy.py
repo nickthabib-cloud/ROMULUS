@@ -70,31 +70,31 @@ def decide(m: Match, hunt_id: str) -> Decision:
             severity = "medium"
             notes.append("severity capped at medium: a mention is not an action")
     confidence = m.confidence
-    # Outcome semantics: a direct action claim is judged on the operation it is about, never on a record it cites only
-    # in support. Its subject records are its own records (`Match.context_ids` excluded): the claim's operation
-    # succeeded when any of them succeeded, so an earlier refusal or retry it cites never lowers it. It is lowered
-    # only when none succeeded and one failed (an attempt), and from urgent when none succeeded and the outcome is
-    # unknown. A rule that has already judged the outcome over every record it counted (`Match.outcome_judged`) keeps
-    # its lane: its cited records may be a sample of what it counted.
+    # Outcome semantics: a direct action claim's lane is judged on the operation it is about, never on a record it
+    # cites only in support. Its subject records are its own records (`Match.context_ids` excluded): the claim's
+    # operation succeeded when any of them succeeded, so an earlier refusal or retry it cites never lowers its lane.
+    # The lane is lowered only when none succeeded and one failed (an attempt), and from urgent when none succeeded and
+    # the outcome is unknown. A rule that has already judged the outcome over every record it counted
+    # (`Match.outcome_judged`) keeps its lane: its cited records may be a sample of what it counted. Confidence is
+    # lowered whenever any cited record failed, whatever the lane: only the lane follows the claimed operation, so a
+    # finding whose lane does not change keeps the same confidence and priority.
     if m.claim_type == "observed_action":
         subject = [e for e in m.events if e.id not in m.context_ids] or m.events
         outcomes = {e.outcome for e in subject}
-        cited_failure = any(e.outcome == Outcome.failure for e in m.events)
+        if any(e.outcome == Outcome.failure for e in m.events):
+            confidence = "medium" if confidence == "high" else confidence
         if Outcome.success in outcomes:
             gates["outcome"] = "pass"
-            if cited_failure:
+            if Outcome.failure in {e.outcome for e in m.events}:
                 notes.append("Some cited records record a failed operation (an earlier attempt, refusal or "
                              "supporting record); the operation this finding is about succeeded.")
         elif m.outcome_judged:
             gates["outcome"] = "pass:outcome judged by the rule over every record it counted"
-            if Outcome.failure in outcomes:
-                confidence = "medium" if confidence == "high" else confidence   # every cited record failed
         elif Outcome.failure in outcomes:
             gates["outcome"] = "pass:failed operation (worded as attempt)"
             if lane in ("urgent", "high"):
                 lane = "lead"
                 notes.append("lane lowered: the recorded operation failed")
-            confidence = "medium" if confidence == "high" else confidence
         elif Outcome.unknown in outcomes:
             gates["outcome"] = "pass:outcome unknown (stated in claim)"
             if lane == "urgent":

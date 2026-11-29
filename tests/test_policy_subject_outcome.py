@@ -30,7 +30,7 @@ def test_a_web_account_sudo_success_after_a_refusal_is_stored_high():
     _rule, [match] = run(PrivilegeBrokerSuspiciousSuccess, [refusal, success])
     assert match.proposed_lane == "high" and {e.outcome for e in match.events} == {Outcome.failure, Outcome.success}
     decision = decide(match, "h1")
-    assert decision.lane == "high" and decision.confidence == "high"
+    assert decision.lane == "high" and decision.confidence == "medium"     # the cited refusal still counts
     assert "lane lowered: the recorded operation failed" not in decision.notes
     assert any("the operation this finding is about succeeded" in note for note in decision.notes)
 
@@ -99,7 +99,7 @@ def test_an_operation_that_only_failed_is_lowered_to_lead(lane):
 
 def test_a_failed_context_record_never_lowers_a_succeeded_subject():
     decision = decide(match([ev("ctx", Outcome.failure), ev("op", Outcome.success, 5)], context={"ctx"}), "h1")
-    assert (decision.lane, decision.confidence) == ("high", "high")
+    assert (decision.lane, decision.confidence) == ("high", "medium")
 
 
 def test_a_succeeded_context_record_never_raises_a_failed_subject():
@@ -129,3 +129,19 @@ def test_mixed_outcomes_at_volume_follow_the_subject_records():
     events = [ev(f"f{i}", Outcome.failure, i) for i in range(10_000)] + [ev("s", Outcome.success, 10_001)]
     assert decide(match(events), "h1").lane == "high"
     assert decide(match(events[:-1]), "h1").lane == "lead"
+
+
+def test_a_lead_connect_group_with_mixed_outcomes_keeps_the_earlier_priority():
+    # the earlier policy lowered confidence for any failed cited record; a finding whose lane is unchanged keeps the
+    # same confidence and priority (severity high 30 + confidence medium 10 + observed action 10 = 50)
+    m = match([ev("f", Outcome.failure), ev("s", Outcome.success, 5)], lane="lead", judged=True)
+    m.playbook_id = "host.interpreter_external_connection"
+    decision = decide(m, "h1")
+    assert (decision.lane, decision.confidence, decision.priority) == ("lead", "medium", 50.0)
+    assert decide(match([ev("s", Outcome.success)], lane="lead", judged=True), "h1").priority == 60.0
+
+
+def test_confidence_follows_any_failed_cited_record_as_before_whatever_the_lane():
+    unknown_subject = match([ev("ctx", Outcome.failure), ev("op", Outcome.unknown, 5)], context={"ctx"}, judged=True)
+    assert (decide(unknown_subject, "h1").lane, decide(unknown_subject, "h1").confidence) == ("high", "medium")
+    assert decide(match([ev("op", Outcome.success)]), "h1").confidence == "high"
