@@ -881,3 +881,92 @@ def test_refused_high_rows_reported_on_their_own_leave_a_small_pool_ungrouped(mo
     assert sorted((m.group_key, m.proposed_lane) for m in out) == sorted(
         [(f'["web01", "/uploads/a{i}.php"]', "lead") for i in range(4)]
         + [(f'["web01", "/uploads/b{i}.php"]', "high") for i in range(2)])
+
+
+def _refuse_singles(monkeypatch):
+    """The stage volume refuses every row of scripts requested once past the hot set."""
+    from romulus.detect import bounded
+    original = bounded.Spill.write
+
+    def write(self, sql, rows, **kwargs):
+        if sql.startswith("INSERT INTO web_shell_singles"):
+            raise bounded.StateExhausted("the stage volume is at its reserve")
+        return original(self, sql, rows, **kwargs)
+    monkeypatch.setattr(bounded.Spill, "write", write)
+
+
+def test_refused_writes_past_five_are_their_own_cited_group_and_never_lift_held_leads(monkeypatch):
+    """Four held command-only leads and eight refused writes to their own paths: the writes form their own group,
+    which cites the strongest kept and counts the rest by evidence; the leads keep their own findings at lead, as
+    when every row is held."""
+    leads = [req(10 + i, f"/uploads/a{i}.php?cmd=id", src=f"198.51.100.{i + 1}") for i in range(4)]
+    events = history() + leads + put_scan(8)
+    _refuse_singles(monkeypatch)
+    rule = _TinyHot()
+    out, held = run_on(rule, events)
+    clean(out)
+    assert held == 0 and rule.capped == 8
+    monkeypatch.undo()
+    whole, _held = run_on(_LargeHot(), events)
+    lanes = sorted((m.group_key, m.proposed_lane) for m in out)
+    assert lanes == sorted((m.group_key, m.proposed_lane) for m in whole) == sorted(
+        [(f'["web01", "/uploads/a{i}.php"]', "lead") for i in range(4)] + [('["web01", "clients"]', "high")])
+    roll = next(m for m in out if m.group_key == '["web01", "clients"]')
+    assert "5 distinct scripts" in roll.claim and "the requests of 5 of at least 5 scripts are cited" in roll.claim
+    assert sum(e.get("http.request.method") == "PUT" for e in roll.events) == 5
+    assert named_in(roll) == [f"/uploads/w{a:04d}.jsp" for a in range(5)]
+    assert any(note.startswith("5 script(s) counted here were not held for grouping") for note in roll.notes)
+    assert any(note.startswith("3 further script(s) requested once on this host were not held")
+               and "by evidence: 3 followed a 2xx write to its own path" in note for note in roll.notes)
+    assert not any("/uploads/a" in path for path in named_in(roll))
+
+
+def test_a_refused_scan_row_is_never_pushed_out_by_refused_writes(monkeypatch):
+    """Each kind keeps its own strongest refused rows: five refused writes never evict a refused command lead, and
+    with each kind at five or fewer, every script keeps its own finding, as when every row is held."""
+    leads = [req(10 + i, f"/uploads/a{i}.php?cmd=id", src=f"198.51.100.{i + 1}") for i in range(4)]
+    late = [req(20, "/uploads/b0.php?cmd=id", src="198.51.100.30")]
+    events = history() + leads + late + put_scan(5)
+    _refuse_singles(monkeypatch)
+    rule = _TinyHot()
+    out, held = run_on(rule, events)
+    clean(out)
+    assert held == 0 and rule.capped == 6
+    monkeypatch.undo()
+    whole, _held = run_on(_LargeHot(), events)
+    expected = sorted([(f'["web01", "/uploads/a{i}.php"]', "lead") for i in range(4)]
+                      + [('["web01", "/uploads/b0.php"]', "lead")]
+                      + [(f'["web01", "/uploads/w{a:04d}.jsp"]', "high") for a in range(5)])
+    assert sorted((m.group_key, m.proposed_lane) for m in out) == sorted(
+        (m.group_key, m.proposed_lane) for m in whole) == expected
+
+
+def test_mission_scale_refusals_stay_exactly_counted_with_bounded_kept_rows(monkeypatch):
+    """Thousands of refused writes beside a refused scan: every refused row is counted by its evidence, exactly, and
+    no more than five rows of each kind are kept per host."""
+    from romulus.detect import web_access_shell
+    seen = []
+    original = web_access_shell._Singles.close
+
+    def close(self):
+        seen.append(self)
+        return original(self)
+    monkeypatch.setattr(web_access_shell._Singles, "close", close)
+    _refuse_singles(monkeypatch)
+    leads = [req(5 + i * 0.01, f"/uploads/a{i:03d}.php?cmd=id", src=f"203.0.113.{i % 200 + 1}") for i in range(300)]
+    events = history() + leads + put_scan(2000, start=40, fmt="2001:db8::{:x}")
+    rule = _TinyHot()
+    out, held = run_on(rule, events)
+    clean(out)
+    assert held == 0 and rule.capped == 2296
+    [singles] = seen
+    assert sum(singles.refused["web01"]) == 2296 and singles.refused["web01"] == [296, 0, 0, 2000]
+    assert [len(rows) for rows in singles.kept["web01"]] == [5, 5]
+    [roll] = [m for m in out if m.group_key == '["web01", "clients"]']
+    assert roll.proposed_lane == "high"
+    # four held leads and five kept writes are counted, and the other 2291 by evidence in the notes: 2300 in all
+    assert "at least 9 distinct scripts" in roll.claim
+    assert sum(e.get("http.request.method") == "PUT" for e in roll.events) == 5
+    [rest] = [note for note in roll.notes if "further script(s)" in note]
+    assert rest.startswith("2291 further script(s)") and "1995 followed a 2xx write to its own path" in rest
+    assert "296 rest on a command in a query parameter alone" in rest
