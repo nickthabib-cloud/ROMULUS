@@ -345,7 +345,7 @@ def open_elsewhere(database: Path) -> str | None:
 
 def build_commit(home: Path) -> str:
     """The commit the install scripts recorded for the running code, or "unknown"."""
-    for candidate in (Path(__file__).resolve().parents[3] / "DEPLOYED_COMMIT", home / "app" / "DEPLOYED_COMMIT"):
+    for candidate in (home / "app" / "DEPLOYED_COMMIT",):
         try:
             with candidate.open(encoding="utf-8", errors="replace") as handle:
                 line = handle.readline(200).strip()
