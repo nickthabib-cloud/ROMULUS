@@ -444,13 +444,14 @@ class NonRootWriteRootExecutedFile(Playbook):
         out, self._alone = self._alone, []
         return out
 
-    def _login_failed(self, reason) -> None:
+    def _login_failed(self, reason, unread: bool = False) -> None:
         """A read or write of the login-session store failed: from now on the rule uses only the series that store
         holds in memory and holds a new session's series with its file, and the rule's window cell says what was not
-        read. Every record is still evaluated."""
+        read. Every record is still evaluated. `unread`: the failure may have cost states whatever the store held on
+        disk (an error other than the stage volume's refusal), so it is named even with nothing on disk."""
         if not self._login_lost:
             self._login_lost = str(reason) or type(reason).__name__
-        if not self.login_runs.on_disk:
+        if not self.login_runs.on_disk and not unread:
             return                  # every series it holds is in memory: nothing goes unread
         self._login_unread = True
         self.note_limit("login_runs_disk", f"reading or writing the login-session store failed ({self._login_lost}); "
@@ -464,7 +465,7 @@ class NonRootWriteRootExecutedFile(Playbook):
         try:
             self.login_runs.trim()
         except _LOGIN_STORE_ERRORS as exc:
-            self._login_failed(exc)
+            self._login_failed(exc, unread=not isinstance(exc, StateExhausted))
             return
         if self.login_runs.broken:  # a write to it failed: its table can no longer be trusted
             self._login_failed(self.login_runs.broken)
@@ -719,7 +720,7 @@ class NonRootWriteRootExecutedFile(Playbook):
                     try:
                         series = self.login_runs.setdefault(lkey, lambda: _Series(detail=detail), note=False)
                     except _LOGIN_STORE_ERRORS as exc:
-                        self._login_failed(exc)
+                        self._login_failed(exc, unread=not isinstance(exc, StateExhausted))
                 if self._login_lost and lkey in self.login_runs.hot:
                     series = self.login_runs.get(lkey)      # held in memory: no read of the disk
             if series is None:

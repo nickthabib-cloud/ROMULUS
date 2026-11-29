@@ -894,3 +894,94 @@ def test_a_read_failing_part_way_through_many_files_keeps_every_file_read_before
     assert first > 0 and all(noted[first:])
     assert failed[:first] == reference[:first]
     assert {m["group_key"] for m in failed} <= {m["group_key"] for m in reference}
+
+
+class _FailingDb:
+    """The spill's connection, except that a write to one table raises `exc` (a locked or damaged database)."""
+
+    def __init__(self, db, table, exc):
+        self._db, self._table, self._exc = db, table, exc
+
+    def executemany(self, sql, rows):
+        if self._table in sql:
+            raise self._exc
+        return self._db.executemany(sql, rows)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+def _first_spill_probe(tmp_path, exc) -> tuple[list, dict, object]:
+    """A web account edits a job; root runs it in five login sessions of another account, one batch each, and the
+    login-session store (two states in memory) first moves series to disk, where the write raises `exc`."""
+    from romulus.detect.bounded import StateBudget
+    from romulus.hunt.sweep import Sweep
+
+    ev = _Events(96)
+    rule = NonRootWriteRootExecutedFile()
+    rule.spill_dir = tmp_path
+    rule.budget = StateBudget(tmp_path, disk_total=2**40, reserve=0)
+    rule.login_runs.hot_size = 2
+    if exc is not None:
+        spill = rule.spill()
+        spill.db = _FailingDb(spill.db, "hijack_login_runs", exc)
+    staged: dict[str, TypedEvent] = {}
+
+    def feed(batch):
+        rule.consume(batch)
+        staged.update({e.id: e for e in rule.drain_staged()})
+
+    feed([_exec(ev, T0, "app01", "bt-1", ["vi", _JOB], "/usr/bin/vim.basic", "33", ses=4, pid=4000, ppid=3999,
+                cwd="/var/www/html")])
+    for s in range(5):
+        feed([_exec(ev, T0 + timedelta(minutes=1, seconds=s), "app01", "bt-1", [_JOB], _JOB, "0", auid="1001",
+                    ses=30 + s, pid=5100 + s, ppid=4999, cwd="/root")])
+    on_disk = rule.login_runs.on_disk
+    rule.bind_loader(lambda ids: [staged[i] for i in ids if i in staged])
+    final = list(Sweep._finalize_rule(rule))
+    limits = dict(rule.limits)
+    rule.close_spill()
+    return final, limits, on_disk
+
+
+@pytest.mark.parametrize("exc", [lambda: __import__("sqlite3").OperationalError("database is locked"),
+                                 lambda: __import__("sqlite3").DatabaseError("database disk image is malformed")],
+                         ids=["locked", "malformed"])
+def test_a_first_spill_failing_with_another_database_error_keeps_every_session(tmp_path, exc):
+    """A write of the login-session store's first spill that fails with an error that is neither a full volume nor
+    an I/O error (a locked or damaged database) drops no series: every session's runs are still in the finding, the
+    finding never says no run began after the write, and the partial is named on the finding and the window cell."""
+    [reference], calm, _ = _first_spill_probe(tmp_path / "calm", None)
+    assert calm == {} and all(f"(audit session {30 + s}" in reference.claim for s in range(5))
+    [found], limits, on_disk = _first_spill_probe(tmp_path / "failed", exc())
+    assert on_disk == 0
+    for s in range(5):
+        assert f"(audit session {30 + s}" in found.claim, s
+    assert found.proposed_lane == reference.proposed_lane
+    assert not any(note.startswith("no root run of the file began") for note in found.notes)
+    assert any("login-session runs" in note for note in found.notes)
+    assert "login_runs_disk" in limits
+
+
+@pytest.mark.parametrize("exc", [lambda: __import__("sqlite3").OperationalError("database is locked"),
+                                 lambda: __import__("sqlite3").DatabaseError("database disk image is malformed"),
+                                 lambda: OSError("stage volume gone")],
+                         ids=["locked", "malformed", "os"])
+def test_a_store_write_that_raises_any_error_keeps_every_evicted_state_in_memory(tmp_path, exc):
+    """Any error from the write of evicted states reaches the caller, and every evicted state is back in memory in its
+    order: no store drops state on a write error."""
+    from romulus.detect.bounded import KeyedStore, StateBudget
+
+    rule = NonRootWriteRootExecutedFile()
+    rule.spill_dir = tmp_path
+    rule.budget = StateBudget(tmp_path, disk_total=2**40, reserve=0)
+    store = KeyedStore(rule, "probe_states", 2)
+    for n in range(6):
+        store.put(("k", n), {"n": n})
+    spill = rule.spill()
+    spill.db = _FailingDb(spill.db, "probe_states", exc())
+    with pytest.raises(type(exc())):
+        store.trim()
+    assert list(store.hot) == [("k", n) for n in range(6)] and store.on_disk == 0
+    assert [store.peek(("k", n)) for n in range(6)] == [{"n": n} for n in range(6)]
+    rule.close_spill()

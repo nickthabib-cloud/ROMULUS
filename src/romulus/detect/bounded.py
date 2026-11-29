@@ -765,6 +765,9 @@ class Spill:
                             writer_cap=self._cap_global, writer_current=lambda: (self.db, self.path))):
                     continue
                 raise self.failed(exc, account=account) from exc
+            except sqlite3.DatabaseError as exc:
+                self.db.rollback()          # never left for a later commit to keep half a batch
+                raise self.failed(exc, account=account) from exc
             finally:
                 self.grew()
 
@@ -1314,12 +1317,16 @@ class KeyedStore:
         try:
             self._writing_states = evicted
             spill.write(f"INSERT OR REPLACE INTO {self.name} VALUES (?, ?, ?, ?, ?, ?, ?)", rows, account=self.account())
-        except StateExhausted:
-            for key, state, seq in reversed(evicted):      # nothing is dropped: back to memory, oldest first
+        except BaseException as exc:
+            # Whatever failed (the volume, a locked or damaged database), nothing is dropped: the evicted states go
+            # back to memory, oldest first, and an error other than StateExhausted reaches the caller.
+            for key, state, seq in reversed(evicted):
                 self.hot[key] = state
                 self.hot.move_to_end(key, last=False)
                 self._seq[key] = seq
             self._held.update(before)
+            if not isinstance(exc, StateExhausted):
+                raise
             if budget.broken:
                 self.broken = budget.broken                 # a partial write: the table can no longer be trusted
             if keep is None and (not budget.finalizing
