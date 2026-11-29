@@ -765,6 +765,9 @@ class Spill:
                             writer_cap=self._cap_global, writer_current=lambda: (self.db, self.path))):
                     continue
                 raise self.failed(exc, account=account) from exc
+            except sqlite3.DatabaseError as exc:
+                self.db.rollback()          # never left for a later commit to keep half a batch
+                raise self.failed(exc, account=account) from exc
             finally:
                 self.grew()
 
@@ -979,24 +982,24 @@ DISK_BUDGET = 8 * 2**30
 YIELD_SHARE = 0.25
 
 
-def store_refuses(owner, account_of) -> bool:
+def store_refuses(owner, account_of, note: bool = True) -> bool:
     """Whether the hunt's state budget refuses a new key in a store now; when it does, the owner's coverage names
     the store and why (the caller refuses the record through its own path); a yielding store's refusal is left to
-    its caller to name, as no record goes unevaluated. `account_of()` gives the store's Account (called only when the
-    budget is not calm)."""
+    its caller to name, as no record goes unevaluated, and so is one whose caller asks for no `note` (it holds the
+    state elsewhere and evaluates the record). `account_of()` gives the store's Account (called only when the budget
+    is not calm)."""
     budget = None if owner is None else owner.budget
     if budget is None or budget.calm:
         return False
     account = account_of()
     reason = budget.new_key_reason(account)
-    if reason and account is not None and account.yields:
-        return True
-    if reason:
+    if not reason:
+        return False
+    if note and not (account is not None and account.yields):
         owner.note_limit(f"state_budget:{account.name if account is not None else ''}",
                          f"the store {account.name if account is not None else ''} took no new key: {reason}; "
                          f"records of this rule that need one are not evaluated")
-        return True
-    return False
+    return True
 
 
 def _held_in_memory(budget: StateBudget, keep: int | None) -> bool:
@@ -1206,9 +1209,10 @@ class KeyedStore:
     def __len__(self) -> int:
         return len(self.hot) + self.on_disk - len(self._shadow)
 
-    def put(self, key, state) -> bool:
+    def put(self, key, state, note: bool = True) -> bool:
         """Hold the key's state (new, or replacing the held one); False when a new key meets the spent disk budget
-        (the caller refuses the record). Replacing a key held on disk is not a new key."""
+        (the caller refuses the record, or with `note` False holds the state elsewhere and says nothing). Replacing a
+        key held on disk is not a new key."""
         self._protect_references(key, state)
         if key in self.hot:
             self.hot[key] = state
@@ -1216,7 +1220,7 @@ class KeyedStore:
                 self.hot.move_to_end(key)
             return True
         if not self._ordered:                       # nothing has left memory: no disk, and the dict keeps order
-            if store_refuses(self.owner, self.account):
+            if store_refuses(self.owner, self.account, note):
                 return False
             self.hot[key] = state
             return True
@@ -1224,13 +1228,13 @@ class KeyedStore:
             if self._read_in_place(key, None) is not None:
                 self.hot[key] = state               # an existing key of a strong store: replaced in memory
                 return True
-            store_refuses(self.owner, self.account)
+            store_refuses(self.owner, self.account, note)
             return False
         found = self._load(key, remove=True)
         if found is not None:
             seq = found[1]
             self._held[key] = found[2]
-        elif store_refuses(self.owner, self.account):
+        elif store_refuses(self.owner, self.account, note):
             return False
         else:
             seq = self._next
@@ -1243,12 +1247,13 @@ class KeyedStore:
         budget = None if self.owner is None else self.owner.budget
         return budget is not None and not budget.calm and bool(budget.hard)
 
-    def setdefault(self, key, factory):
-        """The key's state, created by `factory` when new; None when the disk budget refuses a new key."""
+    def setdefault(self, key, factory, note: bool = True):
+        """The key's state, created by `factory` when new; None when the disk budget refuses a new key (see `put`
+        for `note`)."""
         state = self.get(key)
         if state is None:
             state = factory()
-            if not self.put(key, state):
+            if not (self.put(key, state) if note else self.put(key, state, note=False)):
                 return None
         return state
 
@@ -1312,12 +1317,16 @@ class KeyedStore:
         try:
             self._writing_states = evicted
             spill.write(f"INSERT OR REPLACE INTO {self.name} VALUES (?, ?, ?, ?, ?, ?, ?)", rows, account=self.account())
-        except StateExhausted:
-            for key, state, seq in reversed(evicted):      # nothing is dropped: back to memory, oldest first
+        except BaseException as exc:
+            # Whatever failed (the volume, a locked or damaged database), nothing is dropped: the evicted states go
+            # back to memory, oldest first, and an error other than StateExhausted reaches the caller.
+            for key, state, seq in reversed(evicted):
                 self.hot[key] = state
                 self.hot.move_to_end(key, last=False)
                 self._seq[key] = seq
             self._held.update(before)
+            if not isinstance(exc, StateExhausted):
+                raise
             if budget.broken:
                 self.broken = budget.broken                 # a partial write: the table can no longer be trusted
             if keep is None and (not budget.finalizing
@@ -1435,6 +1444,25 @@ class KeyedStore:
         self.trim(0)
         for kp, v in self._rows(f"SELECT kp, v FROM {self.name} ORDER BY g, s"):
             yield pickle.loads(kp), pickle.loads(v)
+
+    def grouped_read(self):
+        """Every (key, state) ordered by the group column, then first insertion, like `grouped`, but read without
+        writing: the hot set (sorted in memory) is merged with the rows on disk (sorted by SQLite), and nothing moves,
+        so it also reads when the disk can take no write. A key read back below the reserve is read from memory, its
+        stale row skipped. The merge needs group texts that sort in Python as SQLite sorts them: by code point (as
+        UTF-8 bytes do), which plain ASCII texts always do."""
+        import heapq
+        hot = sorted(((self.group(key), seq, key, state) for seq, key, state in self._hot_ordered(False)),
+                     key=_group_order)
+        if self.owner is None or not self.on_disk:
+            for _group, _seq, key, state in hot:
+                yield key, state
+            return
+        disk = ((g, s, key, pickle.loads(v))
+                for kp, v, g, s in self._rows(f"SELECT kp, v, g, s FROM {self.name} ORDER BY g, s")
+                if (key := pickle.loads(kp)) not in self._shadow)
+        for _group, _seq, key, state in heapq.merge(hot, disk, key=_group_order):
+            yield key, state
 
     def clear(self) -> None:
         self.hot.clear()
@@ -1637,6 +1665,10 @@ class ExecHistory:
 
     def clear(self) -> None:
         self.store.clear()
+
+
+def _group_order(entry: tuple):
+    return entry[0], entry[1]
 
 
 def _first(entry: tuple):
