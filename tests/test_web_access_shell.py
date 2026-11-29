@@ -991,3 +991,43 @@ def test_held_and_refused_writes_past_five_are_one_exact_group(monkeypatch):
     monkeypatch.undo()
     [whole], _held = run_on(_LargeHot(), events)
     assert "8 distinct scripts" in whole.claim and "7 different clients" in whole.claim
+
+
+@pytest.mark.parametrize("shell", [
+    [req(30, "/uploads/s.jsp", method="PUT", status=201, src="198.51.100.66"),
+     req(31, "/uploads/s.jsp?cmd=id", src="198.51.100.66")],
+    [req(30, "/upload.php", method="POST", src="198.51.100.66"), req(31, "/uploads/s.jsp?cmd=id", src="198.51.100.66")],
+], ids=["written", "uploaded"])
+def test_a_scanners_own_shell_used_once_is_never_folded_into_its_roll_up(shell):
+    """A client probes eight names, then writes or uploads a shell and sends it one command: the probes are its
+    roll-up, and the shell its own client put there keeps its own finding at its own lane."""
+    names = ["shell", "cmd", "c99", "r57", "wso", "b374k", "up", "x"]
+    probes = [req(i * 0.1, f"/uploads/{name}.php?cmd=whoami", src="198.51.100.66") for i, name in enumerate(names)]
+    _rule, out = run(history() + probes + shell)
+    clean(out)
+    own = [m for m in out if m.group_key == '["web01", "/uploads/s.jsp"]']
+    roll = [m for m in out if m.group_key == '["web01", "client", "198.51.100.66"]']
+    assert len(out) == 2 and len(own) == 1 and len(roll) == 1
+    assert own[0].proposed_lane == "high" and roll[0].proposed_lane == "lead"
+    assert "198.51.100.66 was answered by 8 distinct scripts" in roll[0].claim
+    assert "/uploads/s.jsp" not in named_in(roll[0])
+
+
+def test_a_refused_own_upload_command_behind_five_refused_writes_is_named(monkeypatch):
+    """Of the strong kind's refused rows, one its own client uploaded and sent a command is kept before writes that
+    were only requested, so the group names (and counts) it."""
+    leads = [req(10 + i, f"/uploads/a{i}.php?cmd=id", src=f"198.51.100.{i + 1}") for i in range(4)]
+    used = [req(50, "/upload.php", method="POST", src="192.0.2.77"), req(51, "/uploads/u.php?cmd=id", src="192.0.2.77")]
+    events = history() + leads + put_scan(5) + used
+    _refuse_singles(monkeypatch)
+    rule = _TinyHot()
+    out, held = run_on(rule, events)
+    clean(out)
+    assert held == 0 and rule.capped == 6
+    roll = next(m for m in out if m.group_key == '["web01", "clients"]')
+    assert roll.proposed_lane == "high" and "/uploads/u.php" in named_in(roll)
+    # the five kept (the command row and four writes) are counted and named; the fifth write is counted by evidence
+    assert "at least 5 distinct scripts" in roll.claim
+    assert any(note.startswith("1 further script(s)") and "by evidence: 1 followed a 2xx write to its own path" in note
+               for note in roll.notes)
+    assert sorted(m.group_key for m in out if m is not roll) == [f'["web01", "/uploads/a{i}.php"]' for i in range(4)]

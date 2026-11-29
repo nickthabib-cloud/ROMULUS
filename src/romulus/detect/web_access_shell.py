@@ -219,6 +219,11 @@ def _strongest(row: tuple) -> tuple:
     return (-row[3], -row[4], -row[5], row[6], row[2])
 
 
+def _kept_strong(row: tuple) -> tuple:
+    """A refused row of the strong kind in the order it is kept: lane, then a command, then strength, then time."""
+    return (-row[3], -row[5], -row[4], row[6], row[2])
+
+
 _MEMBERS = ("SELECT path, client, high, strength, cmd FROM (SELECT path, client, high, strength, cmd, ts, row_number() "
             "OVER (PARTITION BY "
             "client, high, strength, cmd ORDER BY ts, path) AS turn FROM web_shell_singles WHERE {rolled}) "
@@ -303,7 +308,9 @@ class _Singles:
             # upload link, and those never push out the scan's
             kept = self.kept.setdefault(host, ([], []))[strength >= 2]
             kept.append(row)
-            kept.sort(key=_strongest)
+            # of the strong kind, one with a command is kept before a write without one, so a script its own client
+            # uploaded and sent a command is never pushed out by writes that were only requested
+            kept.sort(key=_kept_strong if strength >= 2 else _strongest)
             del kept[self.keep:]
         self.rule.refuse("singles", "the stage volume refused to hold scripts requested once for grouping at "
                                     "finalize; they are counted per host by evidence, and each host's strongest five "
@@ -378,7 +385,8 @@ class AccessLogWebShell(Playbook):
     # A script requested more than once (or with more than one command) always keeps its own finding: using a shell is
     # requesting it again. Scripts requested once are grouped, at most one group per host. One client's beyond this
     # many are grouped: an operator uses a shell or two; a scanner probing a catch-all site sends the same command to
-    # every name on its list.
+    # every name on its list. Only scripts not linked by the client's own write or upload count and are grouped so:
+    # a script its own client wrote or uploaded is pooled with others of that kind, never in its client's group.
     ROLLUP = 5
     # The scripts requested once by clients that each requested no more than ROLLUP of them are pooled per host, and a
     # pool of more than POOL is grouped too. One intrusion leaves few scripts that are requested only once, whatever
@@ -397,10 +405,12 @@ class AccessLogWebShell(Playbook):
                     "to its own path. Answered means 2xx (a 500 counts only beside a 2xx on the same path; "
                     "502/503/504 and 3xx never do); an upload is a 2xx. A script requested more than once keeps its "
                     "own finding; scripts each requested once are one roll-up per host at their strongest lane, "
-                    "counting every script and client, when one client requested more than five of them or the "
-                    "clients that each requested five or fewer requested more than five in all of one kind (kinds: "
-                    "linked by a write to the script's own path or its own client's upload; linked only by an upload "
-                    "not shown to be its own client's, or by a command parameter). Requests that record no client "
+                    "counting every script and client, when one client requested more than five of them linked only "
+                    "by an upload not shown to be its own or by a command parameter, or when the scripts of one kind "
+                    "number more than five in all (kinds: linked by a write to the script's own path or its own "
+                    "client's upload, whatever the client, never in a client's own group; linked only by an upload "
+                    "not shown to be its own client's, or by a command parameter, of the clients with five or fewer "
+                    "of those). Requests that record no client "
                     "are pooled by their kind, never counted as one client, and an upload linked across them is "
                     "called neither the same client's nor another's",
         "telemetry": "http_access only (Apache/nginx/IIS access logs: url.original, http.request.method, "
@@ -610,21 +620,24 @@ class AccessLogWebShell(Playbook):
             singles.close()
 
     def _host_singles(self, singles: _Singles, host: str):
-        """One host's scripts requested once: those of clients past ROLLUP, and each pool of the other clients' when it
-        is past POOL, are one roll-up; the rest (no more than POOL in each pool) keep their own findings.
+        """One host's scripts requested once: those of clients past ROLLUP scripts linked only by an upload not shown
+        to be their own client's or by a command parameter, and each pool when it is past POOL, are one roll-up; the
+        rest (no more than POOL in each pool) keep their own findings.
 
-        The other clients' scripts form two pools. A script whose own client wrote to its path, or uploaded before
-        it, is pooled apart from those linked only by an upload not shown to be their own client's or by a command
-        parameter: a scan spread over many addresses fills the second pool, and it never decides whether the first
-        pool's scripts keep their own findings."""
+        There are two pools. A script whose own client wrote to its path, or uploaded before it, is pooled apart from
+        those linked only by an upload not shown to be their own client's or by a command parameter, whatever its
+        client: a scan, spread over many addresses or from one, fills the second pool or its client's group, and it
+        never decides whether the first pool's scripts keep their own findings."""
         query = singles.query
         p = {"host": host, "n": self.ROLLUP}
+        # A client is heavy by its scripts linked only by another client's upload or a command parameter: a scan's.
         # Requests that record no client are of unknown, possibly many, clients: never one client past ROLLUP, they
-        # are pooled with the light clients' by their evidence.
-        light = ("(client='' OR client IN (SELECT client FROM web_shell_singles WHERE host=:host GROUP BY client "
-                 "HAVING count(*)<=:n))")
-        weak, strong = query(f"SELECT coalesce(sum(strength<2), 0), coalesce(sum(strength>=2), 0) FROM "
-                             f"web_shell_singles WHERE host=:host AND {light}", p).fetchone()
+        # are pooled with the light clients' by their evidence. A script its own client wrote or uploaded before
+        # (strength 2 or more) is never in its client's roll-up: it is pooled only with others of its kind.
+        light = ("(client='' OR client IN (SELECT client FROM web_shell_singles WHERE host=:host AND strength<2 "
+                 "GROUP BY client HAVING count(*)<=:n))")
+        weak, strong = query(f"SELECT coalesce(sum(strength<2 AND {light}), 0), coalesce(sum(strength>=2), 0) FROM "
+                             f"web_shell_singles WHERE host=:host", p).fetchone()
         # Refused rows, by strength, that are not yet reported on their own nor a cited member of the group: exact
         # counts, so the group's notes name every one of them by its evidence.
         left = list(singles.refused.get(host, (0, 0, 0, 0)))
@@ -652,8 +665,8 @@ class AccessLogWebShell(Playbook):
         if not strong_pooled:
             # at POOL or under, every refused member of the pool is kept: each is reported on its own, as a held one
             yield from alone(list(kept_strong), kept_strong)
-        heavy = ("client IN (SELECT client FROM web_shell_singles WHERE host=:host AND client<>'' GROUP BY client "
-                 "HAVING count(*)>:n)")
+        heavy = ("(strength<2 AND client IN (SELECT client FROM web_shell_singles WHERE host=:host AND client<>'' AND "
+                 "strength<2 GROUP BY client HAVING count(*)>:n))")
         while True:
             # the other refused rows are of unknown clients: counted into the pool a scan fills, so the group stands
             # for them
@@ -683,11 +696,11 @@ class AccessLogWebShell(Playbook):
         for row in kept_strong:
             left[row[4]] -= 1
             left_high[row[4]] -= row[3]
-        own = [clause for clause, pooled in (("strength<2", weak_pooled), ("strength>=2", strong_pooled))
-               if not pooled]
+        own = [clause for clause, pooled in ((f"(strength<2 AND {light})", weak_pooled),
+                                             ("strength>=2", strong_pooled)) if not pooled]
         if own:
-            for (path,) in query(f"SELECT path FROM web_shell_singles WHERE host=:host AND {light} AND "
-                                 f"({' OR '.join(own)}) ORDER BY {_STRONGEST}", p).fetchall():
+            for (path,) in query(f"SELECT path FROM web_shell_singles WHERE host=:host AND ({' OR '.join(own)}) "
+                                 f"ORDER BY {_STRONGEST}", p).fetchall():
                 match = self._rebuild(host, path)
                 if match is not None:
                     yield match
@@ -723,6 +736,8 @@ class AccessLogWebShell(Playbook):
                 if address:
                     addresses.add(address)     # each cited script's first answer, which its finding cites
         named = [member[0] for member in members[:self.ROLLUP_NAMED]]
+        # a kept refused member is named whatever its place: past the named held members, nothing else names it
+        named += [row[2] for row in kept_strong if row[2] not in named]
         refused, refused_high = sum(left), sum(left_high)
         client = None
         if clients == 1 and not unrecorded and not refused:
@@ -772,11 +787,11 @@ class AccessLogWebShell(Playbook):
                      if kinds.get(3) else "")),
                  ("a script requested more than once (answered twice, answered beside a 500, or sent more than one "
                   "command) keeps a finding of its own and is never in this group; the group holds the scripts each "
-                  "requested once of any client that requested more than five of them, and, of all other clients, "
-                  "those linked only by an upload not shown to be their own client's or by a command parameter when "
-                  "they number more than five, and those that followed a write to their own path or their own "
-                  "client's upload when they number more than five; requests that record no client are of those "
-                  "other clients")]
+                  "requested once that were linked only by an upload not shown to be their own client's or by a "
+                  "command parameter, of any client that requested more than five of those, and of all other "
+                  "clients when they number more than five; and, of every client, those that followed a write to "
+                  "their own path or their own client's upload when they number more than five; requests that "
+                  "record no client are of those other clients")]
         if members_refused:
             notes.append(f"{members_refused} script(s) counted here were not held for grouping (the stage volume "
                          "refused them) but kept as the strongest refused of their kind: they are counted, named and "
