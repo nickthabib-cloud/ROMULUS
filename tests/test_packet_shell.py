@@ -204,13 +204,16 @@ def test_the_command_pairing_cap_is_reported_as_a_limit(monkeypatch):
 
 
 def test_a_large_text_stream_is_analysed_within_bounds():
-    import time
+    from tests.cost_support import relative_cost
     lines = b"".join(b"line %d of a long text exchange\n" % i for i in range(9000))
     turns = [("c2s", lines[i:i + 1400]) if (i // 1400) % 2 == 0 else ("s2c", lines[i:i + 1400])
              for i in range(0, len(lines), 1400)]
-    started = time.monotonic()
-    a = analyze(conversation(turns, client=OPERATOR, server=WEB), pk.stream_key(*OPERATOR, *WEB))
-    assert a.kinds == [] and time.monotonic() - started < 10
+    read = lambda: analyze(conversation(turns, client=OPERATOR, server=WEB), pk.stream_key(*OPERATOR, *WEB))
+    assert read().kinds == []
+    # in reference passes timed in this process (`tests.cost_support`): it costs about 3; the bound is about ten
+    # seconds on a quiet host
+    cost = relative_cost(read, limit=80)
+    assert cost <= 80, cost
 
 
 def test_a_shell_error_must_name_the_command_just_sent():
@@ -836,12 +839,15 @@ def test_a_password_typed_at_a_prompt_leaves_no_digest_anywhere():
 
 
 def test_hostile_telnet_negotiation_cannot_stall_the_analysis():
-    import time
+    from tests.cost_support import relative_cost
     hostile = b"\xff\xfa" * 60000 + b"\n"
     turns = [("c2s", hostile), ("s2c", hostile), ("c2s", b"\xff\xfa" * 60000)]
-    started = time.monotonic()
-    a = analyze(conversation(turns, client=OPERATOR, server=WEB), pk.stream_key(*OPERATOR, *WEB))
-    assert a.kinds == [] and time.monotonic() - started < 5
+    read = lambda: analyze(conversation(turns, client=OPERATOR, server=WEB), pk.stream_key(*OPERATOR, *WEB))
+    assert read().kinds == []
+    # in reference passes timed in this process (`tests.cost_support`): it costs about 5; the bound is about five
+    # seconds on a quiet host
+    cost = relative_cost(read, limit=40)
+    assert cost <= 40, cost
 
 
 def test_the_opener_comes_from_a_captured_syn_only():

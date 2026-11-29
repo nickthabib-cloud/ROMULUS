@@ -12,6 +12,7 @@ from romulus.hunt import expansion as expansion_module
 from romulus.hunt.expansion import ExpansionEngine
 from romulus.hunt.links import LinkResult
 from tests import expansion_reference
+from tests.cost_support import growth
 from tests.expansion_reference import ReferenceExpansionEngine
 from tests.test_bounded_context import _noise
 from tests.test_context_catalog import _repo, _seed_anchor, _seed_link, exec_event
@@ -177,7 +178,12 @@ def test_planning_cost_per_fetch_stays_near_constant_at_five_thousand_anchors(mo
     assert mission.seconds_per_fetch <= small.seconds_per_fetch * 2.5
 
 
-def _context_time(links: int, monkeypatch) -> tuple[float, int]:
+DISCOVERY = 3
+
+
+def _context_store(links: int):
+    """A hunt whose one anchor has `links` evaluated links, each with the same three discovery records (the only
+    records a context rule is eligible to hold) and twenty records of its own; also returns the record count."""
     repo = _repo()
     _seed_anchor(repo, "h1", "F-A", "host.web_shell", [
         exec_event("fa", ["/bin/sh"], process__pid=9),
@@ -191,6 +197,12 @@ def _context_time(links: int, monkeypatch) -> tuple[float, int]:
         _seed_link(repo, "h1", f"L-{link:04d}", "F-A", discovery + [
             _noise(link * 20 + index) for index in range(20)
         ])
+    assert len(discovery) == DISCOVERY
+    return repo, len(discovery) + links * (len(discovery) + 20)
+
+
+@pytest.mark.slow
+def test_context_pass_is_linear_and_keeps_its_held_bound_at_ten_times_the_links(monkeypatch):
     peak = {"held": 0}
     add = context_module._RuleReaches.add
 
@@ -198,21 +210,19 @@ def _context_time(links: int, monkeypatch) -> tuple[float, int]:
         add(self, anchor, context_link, link_events, held)
         peak["held"] = max(peak["held"], len(held))
 
-    with monkeypatch.context() as scoped:
-        scoped.setattr(context_module._RuleReaches, "add", watching)
-        started = perf_counter()
+    monkeypatch.setattr(context_module._RuleReaches, "add", watching)
+
+    def context_pass(repo):
+        # one whole pass; a pass rerun over the same links (as after a resumed expansion) does the same work
+        peak["held"] = 0
         context_module.finalize_context(repo, "h1")
-        elapsed = perf_counter() - started
-    assert peak["held"] <= len(discovery)
-    return elapsed, len(discovery) + links * (len(discovery) + 20)
+        assert peak["held"] <= DISCOVERY
 
-
-@pytest.mark.slow
-def test_context_pass_is_linear_and_keeps_its_held_bound_at_ten_times_the_links(monkeypatch):
-    small_seconds, small_records = _context_time(30, monkeypatch)
-    large_seconds, large_records = _context_time(300, monkeypatch)
-    print(f"context 1x={small_seconds:.3f}s/{small_records} records "
-          f"10x={large_seconds:.3f}s/{large_records} records")
+    small, small_records = _context_store(30)
+    large, large_records = _context_store(300)
+    # both sizes timed in the same process, the faster of interleaved runs: linear is 10x, quadratic 100x
+    ratio = growth(lambda: context_pass(small), lambda: context_pass(large), limit=15)
+    print(f"context: 10x the links took {ratio:.1f}x the time ({small_records} and {large_records} records)")
 
     assert large_records / small_records > 9
-    assert large_seconds <= small_seconds * 15
+    assert ratio <= 15, round(ratio, 1)

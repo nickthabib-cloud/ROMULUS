@@ -1,8 +1,6 @@
 """Bounded, resumable source-history baseline construction."""
 from __future__ import annotations
 
-import threading
-import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -21,6 +19,7 @@ from romulus.baseline.spec import SPEC_BY_ID, Pending
 from romulus.evidence.typed import Outcome, RawRef, TypedEvent, fv
 from romulus.store.db import make_engine, migrate
 from romulus.store.repo import Repo
+from tests.cost_support import WriteWork
 
 START = datetime(2026, 2, 1, tzinfo=UTC)
 SPEC = SPEC_BY_ID["bl.exec_path"]
@@ -491,47 +490,43 @@ def test_exec_pair_resolves_children_before_three_pid_reuses_are_compacted():
 
 
 @pytest.mark.slow
-def test_million_row_build_uses_short_transactions_and_allows_a_concurrent_writer(tmp_path):
-    path = tmp_path / "concurrent.db"
-    repo, other = _repo(path), Repo(make_engine(path))
-    writer = _writer(repo, FakeHistory())
-    row = writer.segment_row(
-        hunt_id="build", target="host", spec=SPEC,
-        start=START - timedelta(hours=1), end=START, events_total=1_000_000,
-    )
-    assert repo.begin_baseline_segment(row)
-    stopped = threading.Event()
-    waits: list[float] = []
+def test_million_row_build_uses_short_transactions_and_allows_a_concurrent_writer(tmp_path, monkeypatch):
+    # The write lock is held for as long as one transaction's work takes. That work is counted in SQLite
+    # virtual-machine instructions, which a busy host cannot inflate: a million-row build must do no more work in
+    # any one transaction than a small build does, and another connection must be able to take the lock after
+    # every transaction.
+    def build(path, rows):
+        repo = _repo(path)
+        row = _writer(repo, FakeHistory()).segment_row(
+            hunt_id="build", target="host", spec=SPEC,
+            start=START - timedelta(hours=1), end=START, events_total=rows,
+        )
+        assert repo.begin_baseline_segment(row)
 
-    def concurrent_writes():
-        index = 0
-        while not stopped.is_set():
-            before = time.perf_counter()
-            other.create_hunt(f"concurrent-{index}", {}, "d", "test")
-            waits.append(time.perf_counter() - before)
-            index += 1
+        def counts():
+            for index in range(rows):
+                yield {
+                    "segment_id": row["id"], "scope_kind": "host", "scope": f"host:{index % 1000}",
+                    "key_id": f"key-{index}", "key_digest": f"digest-{index}", "key": {"n": index},
+                    "bucket": START.replace(hour=0) - timedelta(days=1), "count": 1,
+                    "first_ts": START - timedelta(minutes=1), "last_ts": START - timedelta(minutes=1),
+                }
 
-    thread = threading.Thread(target=concurrent_writes)
-    thread.start()
+        work = WriteWork(monkeypatch, probe=path)
+        try:
+            repo.append_baseline_segment_rows(row["id"], counts(), (), chunk_size=5000)
+            repo.finalize_baseline_segment(row["id"])
+        finally:
+            work.uninstall()
+        assert repo.baseline_segments(statuses=["active"])[0]["status"] == "active"
+        return work
 
-    def counts():
-        for index in range(1_000_000):
-            yield {
-                "segment_id": row["id"], "scope_kind": "host", "scope": f"host:{index % 1000}",
-                "key_id": f"key-{index}", "key_digest": f"digest-{index}", "key": {"n": index},
-                "bucket": START.replace(hour=0) - timedelta(days=1), "count": 1,
-                "first_ts": START - timedelta(minutes=1), "last_ts": START - timedelta(minutes=1),
-            }
-
-    try:
-        max_lock = repo.append_baseline_segment_rows(row["id"], counts(), (), chunk_size=5000)
-        repo.finalize_baseline_segment(row["id"])
-    finally:
-        stopped.set()
-        thread.join(timeout=35)
-    print(f"million-row building max lock {max_lock:.3f}s; concurrent max wait {max(waits):.3f}s")
-    assert waits and max_lock < 3 and max(waits) < 30
-    assert repo.baseline_segments(statuses=["active"])[0]["status"] == "active"
+    small, large = build(tmp_path / "small.db", 20_000), build(tmp_path / "concurrent.db", 1_000_000)
+    print(f"million-row building: {len(large.transactions)} write transactions, at most {large.most_rows} rows "
+          f"and {large.most_steps}k VM steps each (a 20,000-row build: {small.most_steps}k)")
+    assert large.blocked_after == [] and len(large.transactions) >= 1_000_000 // 5000
+    assert large.most_rows <= 5000
+    assert large.most_steps <= 2 * small.most_steps
 
 
 def _exec(index, ts, pid, ppid, executable, *, host="web01", boot="boot-a"):
@@ -743,33 +738,30 @@ def test_a_build_claimed_by_cleanup_is_not_reclaimed_by_its_owner():
 
 
 @pytest.mark.slow
-def test_cleanup_of_a_million_row_crashed_build_never_holds_the_write_lock_for_a_second(tmp_path):
-    path = tmp_path / "cleanup.db"
-    repo, other = _repo(path), Repo(make_engine(path))
-    row = _building_with_rows(repo, 1_000_000)
-    stopped = threading.Event()
-    waits: list[float] = []
+def test_cleanup_of_a_million_row_crashed_build_never_holds_the_write_lock_for_a_second(tmp_path, monkeypatch):
+    # The write lock is held for as long as one transaction's work takes. That work is counted in SQLite
+    # virtual-machine instructions, which a busy host cannot inflate: removing a crashed million-row build must do
+    # no more work in any one transaction than removing a small one, and another connection must be able to take
+    # the lock after every transaction.
+    from romulus.store.repo import BASELINE_DELETE_CHUNK
 
-    def concurrent_writes():
-        index = 0
-        while not stopped.is_set():
-            before = time.perf_counter()
-            other.create_hunt(f"concurrent-{index}", {}, "d", "test")
-            waits.append(time.perf_counter() - before)
-            index += 1
+    def cleanup(path, rows):
+        repo = _repo(path)
+        row = _building_with_rows(repo, rows)
+        work = WriteWork(monkeypatch, probe=path)
+        try:
+            removed = repo.cleanup_baseline_building(before=START + timedelta(days=1))
+        finally:
+            work.uninstall()
+        assert removed == 1 and list(repo.baseline_counts(row["id"])) == []
+        return work
 
-    thread = threading.Thread(target=concurrent_writes)
-    thread.start()
-    try:
-        started = time.perf_counter()
-        removed = repo.cleanup_baseline_building(before=START + timedelta(days=1))
-        elapsed = time.perf_counter() - started
-    finally:
-        stopped.set()
-        thread.join(timeout=35)
-    print(f"cleanup of a crashed million-row build {elapsed:.1f}s; concurrent max wait {max(waits):.3f}s")
-    assert removed == 1 and list(repo.baseline_counts(row["id"])) == []
-    assert waits and max(waits) < 1
+    small, large = cleanup(tmp_path / "small.db", 20_000), cleanup(tmp_path / "cleanup.db", 1_000_000)
+    print(f"cleanup of a crashed million-row build: {len(large.transactions)} write transactions, at most "
+          f"{large.most_rows} rows and {large.most_steps}k VM steps each (a 20,000-row build: {small.most_steps}k)")
+    assert large.blocked_after == [] and len(large.transactions) >= 1_000_000 // BASELINE_DELETE_CHUNK
+    assert large.most_rows <= BASELINE_DELETE_CHUNK
+    assert large.most_steps <= 2 * small.most_steps
 
 
 def test_work_beyond_the_target_hour_cap_is_returned_as_gaps(monkeypatch):

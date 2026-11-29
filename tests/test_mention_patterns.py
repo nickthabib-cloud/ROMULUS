@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from functools import cache, lru_cache
 from pathlib import Path
 
@@ -21,9 +20,14 @@ import pytest
 import yaml
 
 from romulus.content.mention_patterns import PatternSet, compile_anchored, load_mention_patterns
+from tests.cost_support import Yardstick
 
 ROOT = Path(__file__).resolve().parents[1]
 MENTIONS = ROOT / "content" / "mentions"
+# The most one adversarial line's scan may cost, in reference passes (`tests.cost_support`). The slowest line costs
+# under 3; a matcher that tried a gated expression at every occurrence of its prefix, not only the first few, costs
+# far more.
+MATCH_PASSES = 20
 THEME_FILES = {
     "cradles.yaml",
     "credential_access.yaml",
@@ -434,19 +438,18 @@ def _adversarial_lines(prefix: str, positives: list[str]) -> list[str]:
 
 def test_anchored_patterns_stay_fast_on_large_adversarial_lines(patterns) -> None:
     """A long line full of near-misses must still scan quickly through the whole matcher the sweep runs. Lines are
-    about 200 KB; the budget is per line and generous for slow CI hosts."""
-    budget_seconds = 2.0
+    about 200 KB; each line's scan is bounded in reference passes timed in this process (a busy host slows both
+    alike). The slowest line costs under 3 passes; the bound leaves an eightfold margin."""
+    yardstick = Yardstick()
     slowest = (0.0, "")
     for pattern, built in zip(patterns.patterns, patterns.compiled, strict=True):
         if built.regex is None:
             continue
         for line in _adversarial_lines(built.prefix or built.lead, pattern.examples.positive):
-            started = time.perf_counter()
-            patterns.match(line)
-            elapsed = time.perf_counter() - started
-            slowest = max(slowest, (elapsed, pattern.id))
-            assert elapsed < budget_seconds, f"{pattern.id}: {elapsed:.2f}s on a {len(line)}-char line"
-    print(f"slowest corpus match on adversarial lines: {slowest[0]:.3f}s ({slowest[1]})")
+            cost = yardstick.cost(lambda line=line: patterns.match(line), limit=MATCH_PASSES)
+            slowest = max(slowest, (cost, pattern.id))
+            assert cost <= MATCH_PASSES, f"{pattern.id}: {cost:.1f} reference passes on a {len(line)}-char line"
+    print(f"slowest corpus match on adversarial lines: {slowest[0]:.2f} reference passes ({slowest[1]})")
 
 
 @pytest.mark.parametrize("expression", [

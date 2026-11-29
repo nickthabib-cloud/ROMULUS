@@ -772,14 +772,14 @@ def test_doctor_probes_with_the_real_output_cap_and_fails_a_model_whose_limit_is
 
 
 def test_masked_key_pattern_never_spans_telemetry_and_stays_linear():
-    import time
-
     from romulus.config import redact_text
+    from tests.cost_support import LINEAR_16X, growth
     s = settings(agent_api_key="sk-proj-0123456789abcdefdata")
     record = '{"task":"task-runner","pw":"****","note":"metadata"}'
     assert redact_text(record, s) == record
     assert redact_text("key sk-proj-****data rejected", s) == "key <redacted> rejected"
-    run = "disk-" * 16000 + "****" + "data"
-    started = time.perf_counter()
+    run, short = ("disk-" * 16000 + "****" + "data"), ("disk-" * 1000 + "****" + "data")
     assert redact_text(run, s) == run
-    assert time.perf_counter() - started < 1.0
+    # sixteen times the run, in the same process: a pattern that backtracks across it would grow 256-fold
+    ratio = growth(lambda: redact_text(short, s), lambda: redact_text(run, s), limit=LINEAR_16X)
+    assert ratio <= LINEAR_16X, round(ratio, 1)
