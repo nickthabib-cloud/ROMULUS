@@ -4,8 +4,6 @@ import json
 import random
 import subprocess
 import sys
-import tempfile
-import time
 import tracemalloc
 from pathlib import Path
 
@@ -22,8 +20,8 @@ from romulus.evidence.windows_catalog import (
     POWERSHELL_CHANNEL,
     POWERSHELL_PROVIDER,
 )
-from romulus.evidence.windows_reassembly import ScriptBlockAssembler
-from tests.test_windows_script_round3 import ADVERSARIAL, adversarial, native
+from tests.cost_support import LINEAR_16X, READ_1MB_PASSES, growth, relative_cost
+from tests.test_windows_script_round3 import ADVERSARIAL, adversarial, fresh, joined_observation, native
 from tests.test_windows_script_rules import RULES
 from tests.windows_fixtures import LogicalWindowsEvent, windows_hit
 
@@ -295,54 +293,68 @@ def build_adversarial(name, size):
     return (piece*((size+len(piece)-1)//len(piece)))[:size]
 
 
+def observed(name, size):
+    """The observation a rule reads for one adversarial script of `size` characters."""
+    text = build_adversarial(name, size)
+    return module_native(text) if name.startswith('module_') else joined_observation(text)
+
+
+def run_rules(observation, ran=None):
+    """Every native script rule over one observation, its script read afresh; returns the matches."""
+    matches = []
+    fresh(observation)
+    for name_, cls in sorted(RULES.items()):
+        rule = cls()
+        try:
+            matches.extend(rule.consume([observation]))
+        finally:
+            rule.release_state()
+            rule.close_spill()
+        if ran is not None:
+            ran.append(name_)
+    return matches
+
+
 def production_probe(name, size, memory=False):
     gc.collect()
     if memory:
         tracemalloc.start()
-    text = build_adversarial(name, size)
-    if name.startswith('module_'):
-        observation = module_native(text)
-    else:
-        with tempfile.TemporaryDirectory() as directory:
-            assembler = ScriptBlockAssembler(Path(directory))
-            try:
-                midpoint = len(text)//2
-                views = assembler.consume([native(text[:midpoint], total=2),
-                                           native(text[midpoint:], number=2, total=2, record=2)])
-                [observation] = [view for view in views if view.get('script.view') == 'joined']
-                assert observation.get('script.text') == text
-            finally:
-                assembler.close()
-    rule_times, matches = {}, []
-    for name_, cls in sorted(RULES.items()):
-        rule = cls()
-        started = time.perf_counter()
-        matches.extend(rule.consume([observation]))
-        rule_times[name_] = time.perf_counter()-started
-        rule.release_state()
-        rule.close_spill()
+    observation, ran = observed(name, size), []
+    matches = run_rules(observation, ran)
     parsed = read_event_script(observation)
     peak = tracemalloc.get_traced_memory()[1] if memory else 0
     if memory:
         tracemalloc.stop()
     assert not parsed.partial or parsed.limits
-    return {'seconds': sum(rule_times.values()), 'rules': rule_times, 'peak': peak,
-            'partial': parsed.partial, 'limits': sorted(parsed.limits), 'matches': len(matches)}
+    return {'rules': ran, 'peak': peak, 'partial': parsed.partial, 'limits': sorted(parsed.limits),
+            'matches': len(matches)}
+
+
+# The probe runs in a child process so that a rule that never returns is killed. The timeout is only that guard: the
+# slowest probe, a 1 MB script read under tracemalloc (which slows allocation-heavy reading many times over), takes
+# minutes, and the guard is set far above that. The child measures the rules' cost against work in its own process.
+PROBE_GUARD_SECONDS = 1200
 
 
 @pytest.mark.parametrize('name', (*ADVERSARIAL, *NEW_ADVERSARIAL))
 def test_every_native_script_rule_is_time_and_memory_bounded(name):
     child = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--production-probe', name],
-                           check=False, capture_output=True, text=True, timeout=120)
+                           check=False, capture_output=True, text=True, timeout=PROBE_GUARD_SECONDS)
     assert child.returncode == 0, child.stdout+child.stderr
-    results = json.loads(child.stdout)
-    assert len(results[0]['rules']) == len(RULES)
-    assert results[1]['seconds'] < 8
-    assert results[1]['seconds'] <= 20*max(results[0]['seconds'], .02)
-    assert results[2]['peak'] <= 256*1024*1024
-    print(name, json.dumps(results))
+    result = json.loads(child.stdout)
+    print(name, json.dumps(result))
+    assert len(result['small']['rules']) == len(RULES)
+    # a sixteenfold script (64 KB to 1 MB) through every rule in the same process: quadratic work would grow 256-fold
+    assert result['growth'] <= LINEAR_16X, result
+    # and the 1 MB script's own cost through every rule, which a cap keeps the same at every size, is bounded against
+    # a reference pass (the rules share one reading, so this is the reading's bound)
+    assert result['passes'] <= READ_1MB_PASSES, result
+    assert result['large']['peak'] <= 256*1024*1024
 
 
 if __name__ == '__main__' and '--production-probe' in sys.argv:
-    print(json.dumps([production_probe(sys.argv[-1], 65536), production_probe(sys.argv[-1], 1048576),
-                      production_probe(sys.argv[-1], 1048576, memory=True)]))
+    small, large = observed(sys.argv[-1], 65536), observed(sys.argv[-1], 1048576)
+    ratio = growth(lambda: run_rules(small), lambda: run_rules(large), limit=LINEAR_16X)
+    passes = relative_cost(lambda: run_rules(large), limit=READ_1MB_PASSES)
+    print(json.dumps({'growth': ratio, 'passes': passes, 'small': production_probe(sys.argv[-1], 65536),
+                      'large': production_probe(sys.argv[-1], 1048576, memory=True)}))

@@ -2,7 +2,6 @@
 import gzip
 import json
 import sqlite3
-import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,8 +14,14 @@ from romulus.detect import web_attacks as wa
 from romulus.detect.registry import ALL_PLAYBOOKS
 from romulus.evidence.typed import RawRef, TypedEvent, fv
 from romulus.hunt.citations import expand_event
+from tests.cost_support import relative_cost
 
 ROOT = Path(__file__).resolve().parent.parent
+# Cost bounds in reference passes (`tests.cost_support`), each about the number of seconds it stands for on a quiet
+# host times eight: reading a list of 500,000 repeats (about five seconds) and reading one pathological request
+# target through every grammar (about two seconds).
+REPEATS_PASSES = 40
+GRAMMAR_PASSES = 16
 
 
 def rule_named(name):
@@ -803,10 +808,20 @@ def test_the_total_text_bound_is_an_honest_partial(attack_rule):
 
 
 def test_a_list_of_repeats_costs_bounded_work(attack_rule):
-    began = time.perf_counter()
     assert finish(attack_rule, [event(["/ordinary"] * 500_000, producer="arkime")]) == []
-    assert time.perf_counter() - began < 5
     assert attack_rule.capped == 1                                   # the repeats beyond the bound were not read
+
+    def read_once():
+        rule = rule_named("network.web_attacks")
+        try:
+            assert finish(rule, [event(["/ordinary"] * 500_000, producer="arkime")]) == []
+        finally:
+            rule.close_spill()
+
+    # in reference passes timed in this process (`tests.cost_support`): it costs about a tenth of one; reading every
+    # repeat, or a quadratic step over them, costs many
+    cost = relative_cost(read_once, limit=REPEATS_PASSES)
+    assert cost <= REPEATS_PASSES, cost
 
 
 # ---- remote-file inclusion -------------------------------------------------------------------------------------------
@@ -1484,13 +1499,17 @@ PATHOLOGICAL = {
 @pytest.mark.parametrize("name", PATHOLOGICAL)
 def test_every_grammar_is_bounded_on_a_pathological_value(name):
     text = PATHOLOGICAL[name][:wa.MAX_URI]
-    began = time.perf_counter()
-    decoded, _issues, _evasive = wa._decode(text, wa.MAX_URI)
-    wa._classes(decoded, own=frozenset({"10.0.0.1"}), session=True)
-    wa._agent_classes(decoded[:wa.MAX_UA])
-    wa._redact_uri(text)
-    # measured worst case is a few hundredths of a second; the bound only has to catch runaway backtracking
-    assert time.perf_counter() - began < 2.0
+
+    def read():
+        decoded, _issues, _evasive = wa._decode(text, wa.MAX_URI)
+        wa._classes(decoded, own=frozenset({"10.0.0.1"}), session=True)
+        wa._agent_classes(decoded[:wa.MAX_UA])
+        wa._redact_uri(text)
+
+    # in reference passes timed in this process (`tests.cost_support`): the worst value costs under one; the bound
+    # only has to catch runaway backtracking
+    cost = relative_cost(read, limit=GRAMMAR_PASSES)
+    assert cost <= GRAMMAR_PASSES, cost
 
 
 def test_the_spill_holds_what_the_fold_needs_and_nothing_readable_as_a_secret(attack_rule):

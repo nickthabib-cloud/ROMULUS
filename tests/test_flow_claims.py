@@ -25,6 +25,7 @@ from romulus.detect.flows import (
     record_kind,
 )
 from romulus.detect.sessions import ArkimeSshReverseShellTag, Beaconing, LongExternalConnection
+from tests.cost_support import reference_cpu
 from tests.test_arkime_sessions import session
 from tests.test_flow_rules import MIB, T0, ark, eve, events, run
 from tests.test_session_fingerprints import ssh_session
@@ -588,10 +589,13 @@ def test_releasing_holds_costs_the_same_however_many_holds_the_stage_has(tmp_pat
         db.executemany("INSERT INTO event_raw VALUES (?, ?)", [(f"e{i}", f"k{i}") for i in range(n)])
         db.executemany("INSERT INTO raw VALUES (?, '{}', 0)", [(f"k{i}",) for i in range(n)])
         db.commit()
-        started = time.perf_counter()
+        # the release's cost is this thread's CPU time (descheduling does not count) in reference passes of the same
+        # clock: about six passes; a release that scanned the stage for each id would cost thousands
+        started = time.thread_time()
         stage.release("rule", [f"e{i}" for i in range(0, n, 20)])                  # 10,000 releases
-        elapsed = time.perf_counter() - started
-        assert stage.count() == n - n // 20 and elapsed < 5.0, elapsed
+        spent = time.thread_time() - started
+        passes = spent / reference_cpu()
+        assert stage.count() == n - n // 20 and passes <= 40, (spent, passes)
         # every statement a release or a keep runs looks rows up by a key: none scans a table
         for sql in stage_mod.INDEXED_STATEMENTS:
             args = tuple("x" for _ in range(sql.count("?")))

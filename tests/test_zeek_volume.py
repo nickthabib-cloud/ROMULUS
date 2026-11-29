@@ -7,7 +7,6 @@ returns to the same level after each later page; and normalizing four times the 
 """
 import gc
 import itertools
-import time
 import tracemalloc
 
 import pytest
@@ -15,6 +14,7 @@ import pytest
 from romulus.evidence import zeek
 from romulus.evidence.normalize import normalize_hits
 from romulus.evidence.zeek_catalog import ZEEK_LOGS
+from tests.cost_support import growth
 from tests.fixtures import zeek_factory as zf
 from tests.fixtures import zeek_logs as zl
 
@@ -97,19 +97,18 @@ def test_windows_protocol_memory_returns_to_its_level_after_every_page():
     assert max(later) - min(later) <= RESIDUE // 4, shown
 
 
-def _windows_seconds(rows: int) -> float:
+def _windows_rows(rows: int) -> None:
     stream = zl.stream_rows(rows, kinds=zl.WINDOWS_STREAM)
-    start = time.perf_counter()
     while page := list(itertools.islice(stream, 1000)):
         typed, skips, errors = normalize_hits(page)
         assert (skips, errors) == ({}, []) and len(typed) == len(page)
-    return time.perf_counter() - start
 
 
 @pytest.mark.slow
 def test_four_times_the_windows_protocol_rows_take_about_four_times_as_long():
-    small, large = _windows_seconds(10_000), _windows_seconds(40_000)
-    assert large <= 8 * small, (round(small, 1), round(large, 1))
+    # both sizes timed in the same process, the faster of interleaved runs: linear is 4x, quadratic would be 16x
+    ratio = growth(lambda: _windows_rows(10_000), lambda: _windows_rows(40_000), limit=8)
+    assert ratio <= 8, round(ratio, 1)
 
 
 def test_memory_returns_to_its_level_after_every_page():
@@ -138,18 +137,16 @@ def test_memory_returns_to_its_level_after_every_page():
     assert max(later) - min(later) <= RESIDUE // 4, shown
 
 
-def _seconds(rows: int) -> float:
+def _conn_rows(rows: int) -> None:
     stream = zf.stream_conn_hits(rows)
-    start = time.perf_counter()
     while page := list(itertools.islice(stream, 1000)):
         typed, skips, errors = normalize_hits(page)
         assert (skips, errors) == ({}, []) and len(typed) == len(page)
-    return time.perf_counter() - start
 
 
 @pytest.mark.slow
 def test_four_times_the_rows_take_about_four_times_as_long():
-    small, large = _seconds(20_000), _seconds(80_000)
-    # linear is 4x; the bound is generous so that a loaded machine does not fail it, and still far below the 16x a
-    # quadratic cost would show
-    assert large <= 8 * small, (round(small, 1), round(large, 1))
+    # both sizes timed in the same process, the faster of interleaved runs: linear is 4x; the bound leaves a twofold
+    # margin and is still far below the 16x a quadratic cost would show
+    ratio = growth(lambda: _conn_rows(20_000), lambda: _conn_rows(80_000), limit=8)
+    assert ratio <= 8, round(ratio, 1)

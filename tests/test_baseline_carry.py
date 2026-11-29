@@ -14,6 +14,14 @@ from romulus.evidence.typed import Outcome, TypedEvent, fv
 from romulus.store import schema as tables
 from romulus.store.db import make_engine, migrate
 from romulus.store.repo import Repo
+from tests.cost_support import WriteWork, reference_cpu
+
+# The CPU (in reference passes of CPU time, `tests.cost_support.reference_cpu`) that a million repeated parent
+# observations, and ten million parent execs, may cost: CPU time is not lengthened by a busy host the way elapsed
+# time is, and a throttled host slows the reference pass alike. They cost about 600 and 1,400; each bound is about
+# twice that, below what writing each record's boot span in its own transaction costs.
+MILLION_OBSERVATIONS_PASSES = 1250
+TEN_MILLION_EXECS_PASSES = 2880
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -321,7 +329,10 @@ def test_parent_observations_keep_only_the_boundaries_of_each_process_state_run(
 
 
 @pytest.mark.slow
-def test_parent_observation_chunk_cost_does_not_scale_with_untouched_history(tmp_path):
+def test_parent_observation_chunk_cost_does_not_scale_with_untouched_history(tmp_path, monkeypatch):
+    # The cost of a chunk is the SQLite work its write transactions run, counted in virtual-machine instructions
+    # (which a busy host cannot inflate and which repeat exactly): over twenty times the untouched history it grows
+    # only with the index depth (about a tenth), never with the history itself.
     repo = Repo(make_engine(tmp_path / "parent-observations.db"))
     migrate(repo.engine)
     repo.create_hunt("hunt", {}, "d", "test")
@@ -340,20 +351,25 @@ def test_parent_observation_chunk_cost_does_not_scale_with_untouched_history(tmp
     with repo.engine.begin() as connection:
         connection.execute(statement, list(observations(0, 25_000)))
 
-    started = time.perf_counter()
-    repo.upsert_baseline_parent_observations(observations(25_000, 25_000), chunk_size=5_000)
-    small = time.perf_counter() - started
+    def steps(rows):
+        work = WriteWork(monkeypatch)
+        try:
+            repo.upsert_baseline_parent_observations(rows, chunk_size=5_000)
+        finally:
+            work.uninstall()
+        assert len(work.transactions) == 25_000 // 5_000
+        return sum(item.steps for item in work.transactions)
+
+    small = steps(observations(25_000, 25_000))
 
     with repo.engine.begin() as connection:
         for offset in range(50_000, 500_000, 25_000):
             connection.execute(statement, list(observations(offset, 25_000)))
 
-    started = time.perf_counter()
-    repo.upsert_baseline_parent_observations(observations(500_000, 25_000), chunk_size=5_000)
-    large = time.perf_counter() - started
-    print(f"25k parent observations over 25k: {small:.2f}s; over 500k: {large:.2f}s")
+    large = steps(observations(500_000, 25_000))
+    print(f"25k parent observations over 25k: {small}k VM steps; over 500k: {large}k")
 
-    assert large < max(1.0, small * 4)
+    assert large <= small * 1.3
 
 
 def test_parent_observation_compaction_plan_never_scans_the_observation_table():
@@ -391,18 +407,18 @@ def test_parent_observation_compaction_plan_never_scans_the_observation_table():
 def test_a_million_repeated_parent_observations_compact_to_two_run_boundaries():
     repo, store = _store()
 
-    started = time.perf_counter()
+    started = time.process_time()
     written = store.observe_observation_rows(
         (_observed(10, second, "/usr/sbin/nginx") for second in range(1_000_000)),
         chunk_size=100_000,
     )
-    elapsed = time.perf_counter() - started
+    passes = (time.process_time() - started) / reference_cpu()
     retained = repo.baseline_parent_observation_count("hunt")
-    print(f"1m repeated parent observations in {elapsed:.1f}s; retained rows {retained}")
+    print(f"1m repeated parent observations in {passes:.0f} reference passes of CPU; retained rows {retained}")
 
     assert written == 1_000_000
     assert retained == 2
-    assert elapsed < 180
+    assert passes <= MILLION_OBSERVATIONS_PASSES, passes
 
 
 @pytest.mark.slow
@@ -413,12 +429,12 @@ def test_ten_million_exec_history_is_bounded_by_live_pids():
         for index in range(10_000_000):
             yield _row(index % 1000, index, f"/bin/tool-{index % 7}", ppid=(index - 1) % 1000)
 
-    started = time.perf_counter()
+    started = time.process_time()
     maximum = store.observe_rows(history(), chunk_size=100_000)
-    elapsed = time.perf_counter() - started
-    print(f"10m parent execs in {elapsed:.1f}s; max stored live pids {maximum}")
+    passes = (time.process_time() - started) / reference_cpu()
+    print(f"10m parent execs in {passes:.0f} reference passes of CPU; max stored live pids {maximum}")
     assert maximum == 1000 and repo.baseline_parent_count("hunt") == 1000
-    assert elapsed < 180
+    assert passes <= TEN_MILLION_EXECS_PASSES, passes
 
 
 def test_lookup_requires_continuous_observation_from_parent_exec_to_child():
@@ -471,14 +487,16 @@ def test_flush_writes_only_the_host_markers_that_changed():
         return real(hunt_id, target, host, boot, latest_ts)
 
     repo.set_baseline_parent_boot = counted
-    started = time.perf_counter()
+    statements: list[str] = []
+    event.listen(repo.engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
     store.observe_rows([ParentExec("host1", "boot-a", 200, START + timedelta(seconds=5), "/bin/y", 1, "r")])
-    elapsed = time.perf_counter() - started
-    assert writes == ["host1"]
+    # the work of a flush is counted, not timed: one marker written of the 500 the store holds, and a handful of
+    # statements, not one per host
+    print(f"flush of one changed marker among 500: {len(statements)} statements")
+    assert writes == ["host1"] and len(statements) < 50, statements
     assert repo.baseline_parent_boot("hunt", "", "host1") == ("boot-a", START + timedelta(seconds=5))
     store.observe_rows([ParentExec("host1", "boot-a", 201, START + timedelta(seconds=4), "/bin/z", 1, "r")])
     assert writes == ["host1"], "an exec that does not advance the marker writes no marker"
-    assert elapsed < 0.5
 
 
 def test_resolved_pending_key_is_the_spec_extractor_key_under_its_own_key_version():

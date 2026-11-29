@@ -12,6 +12,7 @@ import pytest
 
 from romulus.detect.auth import AccountOrGroupChange, _view_fit
 from romulus.evidence.typed import Outcome, fv
+from tests.cost_support import reference_cpu
 from tests.storage_capacity_fixture import refuse_configured_stores
 from tests.test_account_changes import ex, record, run
 from tests.test_bounded_host import same_small_and_unbounded, staged_run
@@ -20,6 +21,9 @@ from tests.test_linux_text_breadth import one
 T0 = datetime(2030, 3, 4, 9, 0, tzinfo=UTC)
 GAP = AccountOrGroupChange.BURST_GAP
 SPAN = AccountOrGroupChange.BURST_SPAN
+# The CPU a fleet of 200 hosts may cost to fold, in reference passes of CPU time (`tests.cost_support`): it costs
+# about 500.
+FLEET_PASSES = 1000
 _k = 0
 
 
@@ -390,9 +394,10 @@ def test_a_large_fleet_is_one_item_and_every_host_is_listed(tmp_path, monkeypatc
     events = sorted(_fleet(hosts, users), key=lambda e: (e.ts, e.id))
     parts = [events[i:i + 5000] for i in range(0, len(events), 5000)]
     monkeypatch.setattr(AccountOrGroupChange, "FLEET_CHUNK", 7)            # many chunks of the member list
-    began = time.perf_counter()
+    began = time.process_time()
     rule, out = staged_run(AccountOrGroupChange, parts, tmp_path, hot=500, monkeypatch=monkeypatch)
-    elapsed = time.perf_counter() - began
+    passes = (time.process_time() - began) / reference_cpu()
+    print(f"fleet of {hosts} hosts in {passes:.0f} reference passes of CPU")
     assert rule.records.on_disk > 0 and rule.capped == 0 and rule.limit_reasons() == []
     [m] = out
     assert m.fleet_host_count == hosts and m.fleet_hosts_complete and m.proposed_lane == "high"
@@ -403,7 +408,8 @@ def test_a_large_fleet_is_one_item_and_every_host_is_listed(tmp_path, monkeypatc
     assert {e.host for e in m.events} == {f"node{h:04d}" for h in range(hosts)}   # each host's own record
     assert len([e for e in m.events if e.id not in m.context_ids]) <= AccountOrGroupChange.FLEET_CITE
     assert {item for _host, item in listed} <= {e.id for e in m.events}
-    assert elapsed < 180, elapsed
+    # CPU time in reference passes (`tests.cost_support.reference_cpu`), which a busy host does not lengthen
+    assert passes <= FLEET_PASSES, passes
 
 
 # ---------------------------------------------------------------- the same run on several hosts

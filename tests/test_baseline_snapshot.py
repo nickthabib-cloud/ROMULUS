@@ -1,7 +1,6 @@
 """Deterministic baseline snapshot planning and frozen membership."""
 from __future__ import annotations
 
-import time
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import insert, select
@@ -13,6 +12,7 @@ from romulus.evidence.typed import fv
 from romulus.store import schema as t
 from romulus.store.db import make_engine, migrate
 from romulus.store.repo import Repo
+from tests.cost_support import relative_cost
 from tests.test_baseline_lookback import START as LOOKBACK_START
 from tests.test_baseline_lookback import FakeHistory, _event
 
@@ -293,10 +293,19 @@ def test_planner_filters_a_store_of_ten_thousand_segments_in_bounded_time():
         connection.execute(insert(t.baseline_segment_event_hour), [
             {"segment_id": row["id"], "hour": row["start"], "events": 1} for row in rows])
 
-    before = time.perf_counter()
     snapshot = _freeze(repo, lookback=timedelta(hours=168), min_live_hours=48)
-    elapsed = time.perf_counter() - before
 
     assert snapshot["status"] == "resolved"
     assert len(snapshot["segment_ids"]) == 168
-    assert elapsed < 5
+
+    hunts = iter(range(1_000))
+
+    def freeze_another():
+        hunt_id = f"hunt-{next(hunts)}"
+        repo.create_hunt(hunt_id, {}, "digest", "test")
+        assert len(_freeze(repo, hunt_id, lookback=timedelta(hours=168), min_live_hours=48)["segment_ids"]) == 168
+
+    # A cover is frozen once per hunt, so each run freezes another hunt's. In reference passes timed in this process
+    # (`tests.cost_support`); the bound is about five seconds on a quiet host.
+    cost = relative_cost(freeze_another, limit=40)
+    assert cost <= 40, cost

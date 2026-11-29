@@ -175,7 +175,8 @@ OPENSEARCH_ALLOWLIST: list[tuple[str, re.Pattern]] = [
     ("DELETE", re.compile(r"^/_search/point_in_time$")),
 ]
 ALLOWLISTS = {"elasticsearch": ALLOWLIST, "opensearch": OPENSEARCH_ALLOWLIST}
-FORBIDDEN_QUERY_KEYS = {"script", "script_fields", "runtime_mappings", "stored_fields"}
+# refused anywhere in a body, whoever wrote it: `_script` is a script sort
+FORBIDDEN_QUERY_KEYS = {"script", "_script", "script_fields", "runtime_mappings", "stored_fields"}
 
 SEARCH_FILTER_PATH = (
     "pit_id,timed_out,terminated_early,_shards.failed,hits.total.value,hits.total.relation,"

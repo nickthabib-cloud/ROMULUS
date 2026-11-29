@@ -7,7 +7,13 @@ import os
 import sys
 from pathlib import Path
 
-from romulus.config import load_settings, session_secret_problem, triage_model, with_agent_model
+from romulus.config import (
+    SettingsError,
+    load_settings,
+    session_secret_problem,
+    triage_model,
+    with_agent_model,
+)
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
 # the web server ended without ever having started serving (the status uvicorn itself uses for that): not a refusal
@@ -40,16 +46,26 @@ def _positive_seconds(value: str) -> float:
 
 
 def cmd_doctor(args) -> int:
-    from romulus.doctor import run_all
+    from romulus.doctor import Check, run_all
     env = _env_file(args)
-    try:
-        s = _settings(args)
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return EXIT_USAGE
+
     def show(c) -> None:
         mark = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL"}[c.status]
         print(f"[{mark}] {c.name:32} {c.detail}", flush=True)
+
+    try:
+        s = _settings(args)
+    except SettingsError as exc:
+        # settings that do not load are doctor's first failure: nothing else can be checked until they are fixed
+        failed = Check("settings", "fail", str(exc))
+        if args.json:
+            print(json.dumps([failed.__dict__], indent=2))
+        else:
+            show(failed)
+        return EXIT_FAIL
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
 
     # each line is printed as its check finishes, so a slow check is visible while it runs
     checks = run_all(s, env, check_seconds=getattr(args, "check_timeout", None),
@@ -576,7 +592,11 @@ def cmd_indicators(args) -> int:
 def cmd_web(args) -> int:
     from romulus import web_exposure as serve
     env = _env_file(args)
-    s = load_settings(env)
+    try:
+        s = load_settings(env)
+    except SettingsError as exc:
+        print(f"romulus web: {exc}", file=sys.stderr)
+        return EXIT_FAIL
     # checked before anything is served, so a bad key is a message, never a traceback from the app
     refusal = serve.refusal(s) or session_secret_problem(s.secret_key.get_secret_value())
     if refusal:
