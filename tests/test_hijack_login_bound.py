@@ -654,3 +654,182 @@ def test_the_group_text_sorts_as_the_file_key_does():
              "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 5)))) for _ in range(3000)}
     assert sorted(keys, key=_file_group) == sorted(keys)
     assert len({_file_group(key) for key in keys}) == len(keys)
+
+
+# ------------------------------------------------------------------------- failures of the login-session store
+_JOB = "/srv/tasks/rotate.sh"
+
+
+def _failure_probe(tmp_path, inject, monkeypatch=None) -> dict:
+    """A web account edits a job and the kernel records the change; root runs it in ten login sessions (auid 1000),
+    which the login-session store (two states in memory) moves to disk. `inject(rule, phase)` is called with "spilled"
+    then; a later batch runs the job in session 30 again (held on disk) and in a new session 22 of another account's
+    login; `inject` is called with "end" before the sweep's finalize of the rule. `inject` None: no failure."""
+    from romulus.detect.bounded import StateBudget
+    from romulus.hunt.sweep import Sweep
+
+    ev = _Events(93)
+    rule = NonRootWriteRootExecutedFile()
+    rule.spill_dir = tmp_path
+    rule.budget = StateBudget(tmp_path, disk_total=2**40, reserve=0)
+    rule.files.hot_size = rule.login_runs.hot_size = 2
+    staged: dict[str, TypedEvent] = {}
+    published = []
+
+    def feed(batch):
+        published.extend(_shape(m) for m in rule.consume(batch))
+        staged.update({e.id: e for e in rule.drain_staged()})
+
+    feed([_exec(ev, T0, "app01", "bt-1", ["vi", _JOB], "/usr/bin/vim.basic", "33", ses=4, pid=4000, ppid=3999,
+                cwd="/var/www/html"),
+          ev("file_change", T0 + timedelta(seconds=10), "app01", boot="bt-1", file__path=_JOB,
+             file__change="content", process__uid="33", process__user="www-data", process__session_id=4,
+             process__pid=4001)])
+    for s in range(10):
+        feed([_exec(ev, T0 + timedelta(minutes=1, seconds=s), "app01", "bt-1", [_JOB], _JOB, "0", auid="1000",
+                    ses=30 + s, pid=5100 + s, ppid=4999, cwd="/root")])
+    assert rule.login_runs.on_disk >= 8 and ("app01", _JOB, ("bt-1", 30), "1000") not in rule.login_runs.hot
+    if inject is not None:
+        inject(rule, "spilled", monkeypatch)
+    feed([_exec(ev, T0 + timedelta(minutes=2), "app01", "bt-1", [_JOB], _JOB, "0", auid="1000", ses=30, pid=5200,
+                ppid=4999, cwd="/root"),
+          _exec(ev, T0 + timedelta(minutes=3), "app01", "bt-1", [_JOB], _JOB, "0", auid="1001", ses=22, pid=5201,
+                ppid=4998, cwd="/root")])
+    if inject is not None:
+        inject(rule, "end", monkeypatch)
+    rule.bind_loader(lambda ids: [staged[i] for i in ids if i in staged])
+    final = [_shape(m) for m in Sweep._finalize_rule(rule)]
+    result = {"published": published, "final": final, "evaluated": rule.evaluated, "capped": rule.capped,
+              "limits": dict(rule.limits)}
+    rule.close_spill()
+    return result
+
+
+def _login_write_fails(rule, phase, monkeypatch):
+    """Every write to the login-session table fails as a full or failing disk does (through the spill's own
+    failure path, so the budget and the store are marked broken as a real failure marks them)."""
+    import sqlite3
+
+    from romulus.detect import bounded
+
+    if phase != "spilled":
+        return
+    original = bounded.Spill.write
+
+    def write(self, sql, rows, *, account=None):
+        if "hijack_login_runs" in sql:
+            raise self.failed(sqlite3.OperationalError("disk I/O error"), account=account)
+        return original(self, sql, rows, account=account)
+
+    monkeypatch.setattr(bounded.Spill, "write", write)
+
+
+def _login_read_fails_in_consume(rule, phase, _monkeypatch):
+    """Reading a login session's series back from disk fails while the later batch runs (and stays failing)."""
+    import sqlite3
+
+    def fail(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    if phase == "spilled":
+        rule.login_runs._load = fail
+        rule.login_runs._rows = fail
+
+
+def _login_read_fails_at_finalize(rule, phase, _monkeypatch):
+    """Finalize's first read of the login-session table fails."""
+    import sqlite3
+
+    def rows(_sql):
+        raise sqlite3.OperationalError("disk I/O error")
+        yield  # pragma: no cover
+
+    if phase == "end":
+        rule.login_runs._rows = rows
+
+
+def _login_read_fails_mid_finalize(rule, phase, _monkeypatch):
+    """Finalize reads two series from the login-session table, then the read fails."""
+    import sqlite3
+
+    if phase != "end":
+        return
+    original = rule.login_runs._rows
+
+    def rows(sql):
+        for n, row in enumerate(original(sql)):
+            if n == 2:
+                raise sqlite3.OperationalError("disk I/O error")
+            yield row
+
+    rule.login_runs._rows = rows
+
+
+@pytest.mark.parametrize("inject", [_login_write_fails, _login_read_fails_in_consume, _login_read_fails_at_finalize,
+                                    _login_read_fails_mid_finalize],
+                         ids=["write", "read_in_consume", "read_at_finalize", "read_mid_finalize"])
+def test_a_failing_login_session_store_still_publishes_the_finding_and_names_the_partial(tmp_path, inject,
+                                                                                         monkeypatch):
+    """A write or a read of the login-session store that fails, while the rule reads its records or at finalize, never
+    stops the rule: every record is still evaluated, the file's finding is still published from what can be read
+    (here the run in session 22, another account's login after the web account's change, keeps it urgent), the
+    finding says its login-session runs may be incomplete, and the rule's window cell names the partial."""
+    reference = _failure_probe(tmp_path / "calm", None)
+    failed = _failure_probe(tmp_path / "failed", inject, monkeypatch)
+    monkeypatch.undo()
+    [web] = reference["final"]
+    assert web["lane"] == "urgent" and "audit session 22" in web["claim"] and reference["limits"] == {}
+    assert len(failed["final"]) == 1, failed["limits"]
+    [found] = failed["final"]
+    assert found["group_key"] == web["group_key"] and found["lane"] == "urgent"
+    assert "audit session 22" in found["claim"]
+    assert any("login-session runs" in note for note in found["notes"])
+    assert "login_runs_disk" in failed["limits"]
+    assert not any("finalize stopped" in limit.text for limit in failed["limits"].values())
+    assert failed["evaluated"] == reference["evaluated"] and failed["capped"] == reference["capped"] == 0
+    assert failed["published"] == reference["published"]
+
+
+def test_an_own_elevation_file_whose_login_sessions_were_not_all_read_is_not_rolled_up(tmp_path):
+    """A file that looks run only by its writer's own elevation is rolled up with the writer's other such files into
+    one lead. When the login-session store could not be read, an unread session may be another account's, so each
+    such file judged from what memory holds is published on its own, saying its runs may be incomplete; a file whose
+    only root runs were in unread sessions is not reported, and the window cell names that."""
+    import sqlite3
+
+    from romulus.detect.bounded import StateBudget
+    from romulus.hunt.sweep import Sweep
+
+    def probe(fail: bool) -> tuple[list, dict]:
+        ev = _Events(94)
+        rule = NonRootWriteRootExecutedFile()
+        rule.spill_dir = tmp_path / ("failed" if fail else "calm")
+        rule.budget = StateBudget(rule.spill_dir, disk_total=2**40, reserve=0)
+        rule.login_runs.hot_size = 2
+        staged: dict[str, TypedEvent] = {}
+        for n, path in enumerate(("/home/alice/run1/x.sh", "/home/alice/run2/y.sh", "/home/alice/run3/z.sh")):
+            t = T0 + timedelta(minutes=n)
+            rule.consume([_exec(ev, t, "app01", "bt-1", ["tee", path], "/usr/bin/tee", "1000", ses=5, pid=600 + n,
+                                ppid=599, cwd="/home/alice"),
+                          _exec(ev, t + timedelta(seconds=5), "app01", "bt-1", [path], path, "0", auid="1000", ses=5,
+                                pid=700 + n, ppid=599, cwd="/home/alice")])
+            staged.update({e.id: e for e in rule.drain_staged()})
+        assert rule.login_runs.on_disk == 1
+        if fail:
+            def rows(_sql):
+                raise sqlite3.OperationalError("disk I/O error")
+                yield  # pragma: no cover
+            rule.login_runs._rows = rows
+        rule.bind_loader(lambda ids: [staged[i] for i in ids if i in staged])
+        final = list(Sweep._finalize_rule(rule))
+        limits = dict(rule.limits)
+        rule.close_spill()
+        return final, limits
+
+    [group], calm_limits = probe(False)
+    assert group.group_key == "app01|alice|own-elevation" and group.proposed_lane == "lead" and calm_limits == {}
+    failed, limits = probe(True)
+    assert sorted(m.group_key for m in failed) == ["app01|alice|/home/alice/run2/y.sh",
+                                                   "app01|alice|/home/alice/run3/z.sh"]
+    assert all(any("login-session runs" in note for note in m.notes) for m in failed)
+    assert "login_runs_disk" in limits and "not reported" in limits["login_runs_disk"].text

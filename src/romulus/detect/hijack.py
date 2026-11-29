@@ -40,13 +40,14 @@ from __future__ import annotations
 
 import bisect
 import posixpath
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import ClassVar
 
 from romulus.detect.base import Match, Playbook, argv_incomplete, pf
-from romulus.detect.bounded import HOT_COUNT, CitationUnavailable, KeyedStore, RecentIds
+from romulus.detect.bounded import HOT_COUNT, CitationUnavailable, KeyedStore, RecentIds, StateExhausted
 from romulus.detect.citing import citation_group
 from romulus.detect.correlation import boot_of, boots_conflict
 from romulus.detect.host import (
@@ -112,6 +113,14 @@ WRITE_CITE = 10                 # writer records cited per (host, account, file)
 EXEC_FIRST = 2                  # earliest root runs cited per (host, file, executor)
 LINEAGE_DEPTH = 16
 _EXECUTOR_TECHNIQUE = {"service": "T1053.006", "daemon": "T1053", "login": "T1574"}
+
+
+# A read or write of the login-session store that failed: the stage volume refused it (StateExhausted), or SQLite or
+# the operating system reported an error.
+_LOGIN_STORE_ERRORS = (StateExhausted, sqlite3.Error, OSError)
+LOGIN_UNREAD_NOTE = ("login-session runs may be incomplete: the login-session store could not be read or written, so "
+                     "root runs of this file in login sessions held on disk were not read; the run counts are lower "
+                     "bounds and the lane may be lower than the telemetry shows")
 
 
 def path_key(path: str) -> str:
@@ -390,6 +399,9 @@ class NonRootWriteRootExecutedFile(Playbook):
         # (host, file, (boot id, audit session id), audit login uid) -> _Series of root runs in that login session
         self.login_runs = KeyedStore(self, "hijack_login_runs", self.HOT, group=_file_group)
         self._finalizing: tuple | None = None    # at finalize: (host, file) and its login series, being reported
+        # Why the login-session store can no longer be trusted ("" while it can): once a read or write of it failed,
+        # only the series it holds in memory are used, and a new session's series is held with its file.
+        self._login_lost = ""
         # (host, audit session id) and (host, pid) -> entries whose last element is the record's boot id
         self.sessions = KeyedStore(self, "hijack_sessions", self.HOT)
         self.session_pids = KeyedStore(self, "hijack_session_pids", self.HOT)
@@ -423,10 +435,35 @@ class NonRootWriteRootExecutedFile(Playbook):
             else:
                 self._exec(event)
         for store in (self.files, self.login_runs, self.sessions, self.session_pids):
-            store.trim()
+            if store is self.login_runs:
+                self._trim_login()
+            else:
+                store.trim()
         self.daemons.trim()
         out, self._alone = self._alone, []
         return out
+
+    def _login_failed(self, reason) -> None:
+        """A read or write of the login-session store failed: from now on the rule uses only the series that store
+        holds in memory and holds a new session's series with its file, and the rule's window cell says what was not
+        read. Every record is still evaluated."""
+        if not self._login_lost:
+            self._login_lost = str(reason) or type(reason).__name__
+        self.note_limit("login_runs_disk", f"reading or writing the login-session store failed ({self._login_lost}); "
+                                           "root runs in login sessions held on disk were not read, so a file's run "
+                                           "counts are lower bounds, its lane may be lower than the telemetry shows, "
+                                           "and a file run as root only in those sessions is not reported")
+
+    def _trim_login(self) -> None:
+        if self._login_lost:
+            return                  # memory only: the hot set takes no new key, so it does not grow
+        try:
+            self.login_runs.trim()
+        except _LOGIN_STORE_ERRORS as exc:
+            self._login_failed(exc)
+            return
+        if self.login_runs.broken:  # a write to it failed: its table can no longer be trusted
+            self._login_failed(self.login_runs.broken)
 
     def _file(self, key: tuple, alone: bool = False) -> _File | None:
         """The file's state, created when new; None when the disk budget is spent: the record is refused, unless it
@@ -672,8 +709,15 @@ class NonRootWriteRootExecutedFile(Playbook):
                 # is at its reserve, the hunt's disk total is spent, or a write to it failed), the new session's
                 # series is held with the file's own state, which the file already holds, and the run evaluates as
                 # every other run of the file does. Later runs of that session find it there first.
-                series = self.login_runs.setdefault((*key, executor[1], executor[2]), lambda: _Series(detail=detail),
-                                                    note=False)
+                # Once a read or write of that store failed, only what it holds in memory is used.
+                lkey = (*key, executor[1], executor[2])
+                if not self._login_lost:
+                    try:
+                        series = self.login_runs.setdefault(lkey, lambda: _Series(detail=detail), note=False)
+                    except _LOGIN_STORE_ERRORS as exc:
+                        self._login_failed(exc)
+                if self._login_lost:
+                    series = self.login_runs.hot.get(lkey)
             if series is None:
                 series = state.runs.setdefault(executor, _Series(detail=detail))
             forms = list(dict.fromkeys(form for _path, form in items))
@@ -798,9 +842,26 @@ class NonRootWriteRootExecutedFile(Playbook):
         """A reader of the login-session series of files in key order: called with each (host, file) key in
         ascending order, it gives that file's {executor: series}. The series are read once, file by file in the
         store's group order (the same order), from memory and disk without moving anything (finalize writes nothing
-        to the spill); only the file asked for is held."""
-        rows = iter(self.login_runs.grouped_read())
-        pending = next(rows, None)
+        to the spill); only the file asked for is held. When a read of the store fails (or one failed before), the
+        series it holds in memory are read instead, in the same order, and the failure is named (`_login_failed`)."""
+        def in_memory():
+            # rows of files already read are skipped by `read`; a file's own rows read again replace themselves
+            return iter(sorted(self.login_runs.hot.items(), key=lambda item: _file_group(item[0])))
+
+        if self.login_runs.broken:
+            self._login_failed(self.login_runs.broken)
+        rows = in_memory() if self._login_lost else self.login_runs.grouped_read()
+
+        def advance():
+            nonlocal rows
+            try:
+                return next(rows, None)
+            except _LOGIN_STORE_ERRORS as exc:
+                self._login_failed(exc)
+                rows = in_memory()
+                return next(rows, None)
+
+        pending = advance()
 
         def read(key: tuple) -> dict[tuple, _Series]:
             nonlocal pending
@@ -809,7 +870,7 @@ class NonRootWriteRootExecutedFile(Playbook):
                 (host, pkey, tag, auid), series = pending
                 if (host, pkey) == key:
                     found[("login", tag, auid)] = series
-                pending = next(rows, None)
+                pending = advance()
             return found
 
         return read
@@ -825,17 +886,24 @@ class NonRootWriteRootExecutedFile(Playbook):
             for write in (*state.writes, *state.kernel_writes):
                 by_account[write.account].append(write)
             self._finalizing = (key, login(key))
+            # The file's login-session series could not all be read: its findings say so, and one that looks like
+            # the writer's own elevation is published on its own (an unread session may be another account's).
+            unread = bool(self._login_lost)
             for account in sorted(by_account):
                 actors = sorted(by_account[account], key=lambda w: (w.ts, w.event_id))
+                before = len(out)
                 with citation_group(self, out, (*key, account), actors):
                     match = self._finding(key[0], key[1], account, [w for w in actors if not w.kernel],
                                           [w for w in actors if w.kernel], state, self._finalizing[1])
                     if match is None:
                         continue
-                    if getattr(match, "own_path", None):
+                    if getattr(match, "own_path", None) and not unread:
                         own[(key[0], account)].append((match.own_path, match))
                     else:
                         out.append(match)
+                if unread:
+                    for match in out[before:]:
+                        match.notes.append(LOGIN_UNREAD_NOTE)
             self._finalizing = None
         # The same account name elevating its own files under the same layout on several hosts (configuration
         # management run against each of them) is one lead; a host whose layout differs keeps its own.
