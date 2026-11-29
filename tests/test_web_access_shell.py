@@ -611,9 +611,11 @@ def test_a_refused_grouping_row_is_counted_and_the_group_says_at_least(monkeypat
     # the used shell is published whatever the grouping could hold
     assert [m.proposed_lane for m in out if m.group_key == '["web01", "/uploads/img/t.php"]'] == ["high"]
     [roll] = [m for m in out if m.group_key == '["web01", "clients"]']
-    assert held == 0 and "at least 4 distinct scripts" in roll.claim
-    assert "4 of at least 4 scripts are cited" in roll.claim and "2 of at least 2 clients" in roll.claim
-    assert any(note.startswith("56 further script(s) requested once on this host were not held") for note in roll.notes)
+    # four held and the five kept refused rows are counted and cited by client turn; the other 51 by evidence
+    assert held == 0 and "at least 9 distinct scripts" in roll.claim
+    assert "5 of at least 9 scripts are cited" in roll.claim and "3 of at least 3 clients" in roll.claim
+    assert any(note.startswith("5 script(s) counted here were not held for grouping") for note in roll.notes)
+    assert any(note.startswith("51 further script(s) requested once on this host were not held") for note in roll.notes)
     assert rule.capped == 56 and any("refused to hold scripts requested once" in reason and "56 record(s)" in reason
                                      for reason in rule.limit_reasons())
 
@@ -682,23 +684,26 @@ def test_a_refused_high_member_keeps_the_roll_up_high(monkeypatch):
     out, held = run_on(rule, history() + leads + put)
     clean(out)
     # the refused write keeps its own high finding, as without the refusal; the group of leads stays a lead, its
-    # cited records all leads, and counts the other refused scripts
+    # cited records all leads, and counts the refused leads kept as members
     assert held == 0 and [(m.group_key, m.proposed_lane) for m in out] == [
         ('["web01", "/uploads/z.jsp"]', "high"), ('["web01", "clients"]', "lead")]
     own, roll = out
     assert "the write targeted the script itself" in own.claim
-    assert "at least 4 distinct scripts" in roll.claim and {e.get("http.request.method") for e in roll.events} == {
-        "GET"}
-    assert any(note.startswith("2 further script(s) requested once on this host were not held") for note in roll.notes)
-    # a refused high member beyond the ones reported on their own still keeps the group high, and the notes say so
+    assert "6 distinct scripts" in roll.claim and "at least" not in roll.claim
+    assert {e.get("http.request.method") for e in roll.events} == {"GET"}
+    assert any(note.startswith("2 script(s) counted here were not held") for note in roll.notes)
+    assert not any("further script(s)" in note for note in roll.notes)
+    # refused high members are kept before refused leads and cited: the group is high on a cited high member, and
+    # the refused high rows beyond those kept are counted in its notes
     many = [req(50 + i, f"/uploads/b{i}.php?cmd=id", src=f"198.51.100.{i + 40}") for i in range(7)]
     rule = _TinyHot()
     out, _held = run_on(rule, history() + leads + [req(49, "/upload.php", method="POST", src=EDITOR)] + many)
     clean(out)
-    roll = next(m for m in out if m.group_key == '["web01", "clients"]')
-    assert [m.proposed_lane for m in out if m.group_key != '["web01", "clients"]'] == ["high"] * 5
-    assert roll.proposed_lane == "high" and any(
-        "2 of them were at the high lane by their own evidence" in note for note in roll.notes)
+    [roll] = out
+    assert roll.group_key == '["web01", "clients"]' and roll.proposed_lane == "high"
+    assert {f"/uploads/b{i}.php" for i in range(5)} <= set(named_in(roll)[:5])
+    assert any(note.startswith("4 further script(s)") and "2 of them were at the high lane by their own evidence"
+               in note for note in roll.notes)
 
 
 def test_each_host_is_grouped_on_its_own():
@@ -738,15 +743,18 @@ def test_a_host_whose_scripts_were_all_refused_still_reports_them(monkeypatch):
     assert [(m.group_key, m.proposed_lane) for m in out] == [
         *((f'["web01", "/uploads/a{i}.php"]', "lead") for i in range(4)), ('["web02", "/uploads/z.jsp"]', "high")]
     assert "the write targeted the script itself" in out[-1].claim
-    # a refused pool of more than five with no held member: the strongest five are reported on their own
+    # a refused pool of more than five with no held member is grouped as a held one would be: the five kept are
+    # counted, named and cited, and the other three counted by evidence
     many = [req(50 + i, f"/uploads/m{i}.php?cmd=id", src=f"198.51.100.{i + 1}", host="web03") for i in range(8)]
     rule = _TinyHot()
     out, held = run_on(rule, history() + history(host="web03") + leads + many)
     clean(out)
-    web03 = [m for m in out if m.group_key.startswith('["web03"')]
-    assert [m.group_key for m in web03] == [f'["web03", "/uploads/m{i}.php"]' for i in range(5)]
-    assert all(any(note.startswith("8 scripts requested once on this host were refused") for note in m.notes)
-               for m in web03)
+    [web03] = [m for m in out if m.group_key.startswith('["web03"')]
+    assert web03.group_key == '["web03", "clients"]' and web03.proposed_lane == "lead"
+    assert "at least 5 distinct scripts" in web03.claim
+    assert named_in(web03) == [f"/uploads/m{i}.php" for i in range(5)]
+    assert any(note.startswith("3 further script(s)") and "3 rest on a command in a query parameter alone" in note
+               for note in web03.notes)
 
 
 @pytest.mark.parametrize("query, lane", [("", "lead"), ("?cmd=id", "high")])
@@ -826,11 +834,12 @@ def test_a_refused_write_is_reported_on_its_own_even_when_the_refused_rows_join_
     clean(out)
     assert held == 0
     lanes = {m.group_key: m.proposed_lane for m in out}
-    assert lanes == {'["web01", "/uploads/z.jsp"]': "high", '["web01", "/uploads/b0.php"]': "high",
-                     '["web01", "/uploads/b1.php"]': "high", '["web01", "clients"]': "lead"}
+    assert lanes == {'["web01", "/uploads/z.jsp"]': "high", '["web01", "clients"]': "high"}
     roll = next(m for m in out if m.group_key == '["web01", "clients"]')
-    assert "at least 4 distinct scripts" in roll.claim
-    assert any(note.startswith("2 further script(s) requested once on this host were not held") for note in roll.notes)
+    # the refused high rows are cited members, so the group's lane rests on cited records
+    assert "8 distinct scripts" in roll.claim and "at least" not in roll.claim
+    assert named_in(roll)[:2] == ["/uploads/b0.php", "/uploads/b1.php"]
+    assert {"/uploads/b0.php?cmd=id", "/uploads/b1.php?cmd=id"} <= {e.get("url.original") for e in roll.events}
     z = next(m for m in out if m.group_key == '["web01", "/uploads/z.jsp"]')
     assert "the write targeted the script itself" in z.claim and "PUT" in {e.get("http.request.method") for e in z.events}
 
@@ -857,13 +866,13 @@ def test_a_scans_refused_high_rows_never_push_out_a_refused_own_upload_link(monk
     mine = next(m for m in out if m.group_key == '["web01", "/uploads/z_own.php"]')
     assert "the same client sent an upload-style request, POST /upload.php (status 200)" in mine.claim
     roll = next(m for m in out if m.group_key == '["web01", "clients"]')
-    assert any(note.startswith("6 further script(s) requested once on this host were not held") for note in roll.notes)
+    assert any(note.startswith("1 further script(s) requested once on this host were not held") for note in roll.notes)
     assert "/uploads/z_own.php" not in named_in(roll)
 
 
-def test_refused_high_rows_reported_on_their_own_leave_a_small_pool_ungrouped(monkeypatch):
-    """Four held leads and two refused high rows: the high rows are reported on their own, and the pool is decided
-    again without them, so four leads keep their own findings rather than forming a group of five or fewer."""
+def test_refused_high_rows_join_the_pool_as_held_ones_would(monkeypatch):
+    """Four held leads and two refused high rows: six of a kind are grouped, as when every row is held, and the high
+    rows are cited, so the group is high on cited records."""
     from romulus.detect import bounded
     original = bounded.Spill.write
 
@@ -878,9 +887,12 @@ def test_refused_high_rows_reported_on_their_own_leave_a_small_pool_ungrouped(mo
     out, held = run_on(rule, history() + leads + [req(30, "/upload.php", method="POST", src=EDITOR)] + linked)
     clean(out)
     assert held == 0 and rule.capped == 2
-    assert sorted((m.group_key, m.proposed_lane) for m in out) == sorted(
-        [(f'["web01", "/uploads/a{i}.php"]', "lead") for i in range(4)]
-        + [(f'["web01", "/uploads/b{i}.php"]', "high") for i in range(2)])
+    [roll] = out
+    assert (roll.group_key, roll.proposed_lane) == ('["web01", "clients"]', "high") and "6 distinct scripts" in roll.claim
+    assert named_in(roll)[:2] == ["/uploads/b0.php", "/uploads/b1.php"]
+    monkeypatch.undo()
+    _rule, whole = run(history() + leads + [req(30, "/upload.php", method="POST", src=EDITOR)] + linked)
+    assert [(m.group_key, m.proposed_lane) for m in whole] == [(roll.group_key, roll.proposed_lane)]
 
 
 def _refuse_singles(monkeypatch):
@@ -964,12 +976,13 @@ def test_mission_scale_refusals_stay_exactly_counted_with_bounded_kept_rows(monk
     assert [len(rows) for rows in singles.kept["web01"]] == [5, 5]
     [roll] = [m for m in out if m.group_key == '["web01", "clients"]']
     assert roll.proposed_lane == "high"
-    # four held leads and five kept writes are counted, and the other 2291 by evidence in the notes: 2300 in all
-    assert "at least 9 distinct scripts" in roll.claim
+    # four held leads, five kept leads and five kept writes are counted, and the other 2286 by evidence in the notes:
+    # 2300 in all
+    assert "at least 14 distinct scripts" in roll.claim
     assert sum(e.get("http.request.method") == "PUT" for e in roll.events) == 5
     [rest] = [note for note in roll.notes if "further script(s)" in note]
-    assert rest.startswith("2291 further script(s)") and "1995 followed a 2xx write to its own path" in rest
-    assert "296 rest on a command in a query parameter alone" in rest
+    assert rest.startswith("2286 further script(s)") and "1995 followed a 2xx write to its own path" in rest
+    assert "291 rest on a command in a query parameter alone" in rest
 
 
 def test_held_and_refused_writes_past_five_are_one_exact_group(monkeypatch):
@@ -1031,3 +1044,61 @@ def test_a_refused_own_upload_command_behind_five_refused_writes_is_named(monkey
     assert any(note.startswith("1 further script(s)") and "by evidence: 1 followed a 2xx write to its own path" in note
                for note in roll.notes)
     assert sorted(m.group_key for m in out if m is not roll) == [f'["web01", "/uploads/a{i}.php"]' for i in range(4)]
+
+
+def _one_address_writes(n, *, start=40, src="203.0.113.9", query="?cmd=id"):
+    """One address PUTs n scripts of its own and requests each once."""
+    out = []
+    for a in range(n):
+        path = f"/uploads/w{a:04d}.jsp"
+        out += [req(start + a * 0.01, path, method="PUT", status=201, src=src),
+                req(start + a * 0.01 + 0.005, path + query, src=src)]
+    return out
+
+
+def _one_address_upload_scan(n, *, start=40, src="203.0.113.9"):
+    """One address uploads, then probes n names once each with a command."""
+    return [req(start - 1, "/upload.php", method="POST", src=src),
+            *(req(start + a * 0.01, f"/uploads/n{a:04d}.php?cmd=id", src=src) for a in range(n))]
+
+
+_UPLOADED_SHELL = [req(30, "/upload.php", method="POST", src="198.51.100.66"),
+                   req(31, "/uploads/s.jsp?cmd=id", src="198.51.100.66")]
+_WRITTEN_SHELL = [req(30, "/uploads/s.jsp", method="PUT", status=201, src="198.51.100.66"),
+                  req(31, "/uploads/s.jsp?cmd=id", src="198.51.100.66")]
+
+
+@pytest.mark.parametrize("shell, scanner, count", [
+    (_UPLOADED_SHELL, lambda: _one_address_writes(8), 8),
+    (_UPLOADED_SHELL, lambda: _one_address_writes(120), 120),
+    (_UPLOADED_SHELL, lambda: _one_address_upload_scan(40), 40),
+    (_WRITTEN_SHELL, lambda: _one_address_writes(8, query=""), 8),
+], ids=["A-8-writes", "B-120-writes", "C-upload-then-40", "D-written-beside-8-writes"])
+def test_one_address_writing_many_scripts_never_pulls_another_clients_shell_into_its_group(shell, scanner, count):
+    """A shell its own client uploaded or wrote, then sent one command, beside one address that writes or uploads many
+    scripts: that address is its own group, and the shell keeps its own high finding, never named in the group."""
+    _rule, out = run(history() + shell + scanner())
+    clean(out)
+    own = [m for m in out if m.group_key == '["web01", "/uploads/s.jsp"]']
+    roll = [m for m in out if m.group_key == '["web01", "client", "203.0.113.9"]']
+    assert len(out) == 2 and len(own) == 1 and len(roll) == 1
+    assert own[0].proposed_lane == "high"
+    assert f"203.0.113.9 was answered by {count} distinct scripts" in roll[0].claim
+    assert "/uploads/s.jsp" not in named_in(roll[0])
+    # the shell's answer is never a cited member (its PUT may be cited as an upload-style request before a probe)
+    assert not any(e.get("url.original") == "/uploads/s.jsp?cmd=id" for e in roll[0].events)
+
+
+def test_a_lone_clients_high_script_is_cited_before_one_clients_many_writes():
+    """One group holds one address's many writes and a pool of six other addresses' high scripts: the group cites
+    each client's strongest script in turn, so the other addresses are cited, not five writes of one address."""
+    upload = [req(39, "/upload.php", method="POST", src=EDITOR)]
+    others = [req(40.5 + i * 0.01, f"/uploads/o{i}.php?cmd=id", src=f"198.51.100.{i + 1}") for i in range(6)]
+    _rule, out = run(history() + _one_address_writes(8, start=41, query="") + upload + others)
+    clean(out)
+    [roll] = out
+    assert roll.group_key == '["web01", "clients"]' and roll.proposed_lane == "high"
+    assert "14 distinct scripts" in roll.claim and "7 different clients" in roll.claim
+    cited = named_in(roll)[:5]
+    assert cited[0] == "/uploads/w0000.jsp" and cited[1:] == [f"/uploads/o{i}.php" for i in range(4)]
+    assert "5 of 7 clients are in cited records" in roll.claim

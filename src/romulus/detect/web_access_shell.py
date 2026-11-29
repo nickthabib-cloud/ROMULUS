@@ -212,8 +212,9 @@ class _Script:
 # The order in which scripts requested once are cited and named: the strongest evidence first (a write to the script's
 # own path, then an upload by the same client, then by another client, then command parameters alone), then time.
 _STRONGEST = "high DESC, strength DESC, cmd DESC, ts, path"
-# A roll-up's members in that order, taking one script of each client in turn within each kind of evidence, so the
-# few it cites stand for as many of its clients as they can.
+# A roll-up's members: high first, then each client's strongest script in turn (a request that records no client is
+# its own turn), then that order, so the few it cites stand for as many of its clients as they can and one client's
+# many scripts never crowd out another client's high one.
 def _strongest(row: tuple) -> tuple:
     """A row (host, client, path, high, strength, cmd, ts) in the order of _STRONGEST."""
     return (-row[3], -row[4], -row[5], row[6], row[2])
@@ -224,10 +225,10 @@ def _kept_strong(row: tuple) -> tuple:
     return (-row[3], -row[5], -row[4], row[6], row[2])
 
 
-_MEMBERS = ("SELECT path, client, high, strength, cmd FROM (SELECT path, client, high, strength, cmd, ts, row_number() "
-            "OVER (PARTITION BY "
-            "client, high, strength, cmd ORDER BY ts, path) AS turn FROM web_shell_singles WHERE {rolled}) "
-            "ORDER BY high DESC, strength DESC, cmd DESC, turn, ts, path LIMIT {limit}")
+_MEMBERS = ("SELECT path, client, high, strength, cmd, turn FROM (SELECT path, client, high, strength, cmd, ts, "
+            "row_number() OVER (PARTITION BY CASE WHEN client='' THEN path ELSE client END, high ORDER BY strength DESC, "
+            "cmd DESC, ts, path) AS turn FROM web_shell_singles WHERE {rolled}) "
+            "ORDER BY high DESC, turn, strength DESC, cmd DESC, ts, path LIMIT {limit}")
 
 
 class _Singles:
@@ -316,10 +317,9 @@ class _Singles:
                                     "finalize; they are counted per host by evidence, and each host's strongest five "
                                     "refused scripts of each kind (linked by a write to their own path or their own "
                                     "client's upload; or not) are kept: those of a kind that forms no group are "
-                                    "reported each on its own, those linked by a write or their own client's upload "
-                                    "are counted, named and cited in their host's group when their kind forms one, "
-                                    "and the rest are counted by evidence in that group's notes, or only here when "
-                                    "their kind has no held member to group with",
+                                    "reported each on its own, those of a kind that does are counted, named and "
+                                    "cited in their host's group, and the rest are counted by evidence in that "
+                                    "group's notes",
                          len(rows))
 
     def ready(self) -> None:
@@ -385,8 +385,9 @@ class AccessLogWebShell(Playbook):
     # A script requested more than once (or with more than one command) always keeps its own finding: using a shell is
     # requesting it again. Scripts requested once are grouped, at most one group per host. One client's beyond this
     # many are grouped: an operator uses a shell or two; a scanner probing a catch-all site sends the same command to
-    # every name on its list. Only scripts not linked by the client's own write or upload count and are grouped so:
-    # a script its own client wrote or uploaded is pooled with others of that kind, never in its client's group.
+    # every name on its list. A client's scripts are counted by kind (linked by its own write or upload, or not), so
+    # a client's own written or uploaded script is never in a group of its scan, and one client's many writes never
+    # fill the pool another client's own shell is judged in.
     ROLLUP = 5
     # The scripts requested once by clients that each requested no more than ROLLUP of them are pooled per host, and a
     # pool of more than POOL is grouped too. One intrusion leaves few scripts that are requested only once, whatever
@@ -405,12 +406,12 @@ class AccessLogWebShell(Playbook):
                     "to its own path. Answered means 2xx (a 500 counts only beside a 2xx on the same path; "
                     "502/503/504 and 3xx never do); an upload is a 2xx. A script requested more than once keeps its "
                     "own finding; scripts each requested once are one roll-up per host at their strongest lane, "
-                    "counting every script and client, when one client requested more than five of them linked only "
-                    "by an upload not shown to be its own or by a command parameter, or when the scripts of one kind "
-                    "number more than five in all (kinds: linked by a write to the script's own path or its own "
-                    "client's upload, whatever the client, never in a client's own group; linked only by an upload "
-                    "not shown to be its own client's, or by a command parameter, of the clients with five or fewer "
-                    "of those). Requests that record no client "
+                    "counting every script and client, of each kind (linked by a write to the script's own path or "
+                    "its own client's upload; linked only by an upload not shown to be its own client's, or by a "
+                    "command parameter): the scripts of a client that requested more than five of that kind, and "
+                    "those of all other clients when they number more than five; a client's many scripts of one "
+                    "kind never move its scripts of the other kind or another client's. Requests that record no "
+                    "client "
                     "are pooled by their kind, never counted as one client, and an upload linked across them is "
                     "called neither the same client's nor another's",
         "telemetry": "http_access only (Apache/nginx/IIS access logs: url.original, http.request.method, "
@@ -442,10 +443,10 @@ class AccessLogWebShell(Playbook):
                  "script requested once, held in memory up to the hot size and then in the disk spill, grouped per "
                  "host by SQL; never released. Rows the stage volume refuses are counted per host by evidence and "
                  "join their own kind's pool (a refused write or own-client upload link never fills a scan's), and "
-                 "each host's strongest five refused rows of each kind are kept in memory: reported on their own "
-                 "when their kind forms no group, counted, named and cited in the group when it does (a scan's "
-                 "high ones are reported on their own beside a group with no high member), and every refused row "
-                 "not reported or cited is counted by evidence in the group's notes or the rule's limits",
+                 "each host's strongest five refused rows of each kind are kept in memory (high first): reported "
+                 "on their own when their kind forms no group, counted, named and cited in the group when it "
+                 "does, and every other refused row is counted by evidence in the group's notes. A group's lane is "
+                 "set by its cited members only",
         "lanes": "high when an upload link and command parameters both hold, or a write request targeted the "
                  "script's own path before it was answered; lead for either alone. With less than 24 h of the "
                  "host's log read before the first answer, only an upload that may be the same client's links (the "
@@ -620,108 +621,92 @@ class AccessLogWebShell(Playbook):
             singles.close()
 
     def _host_singles(self, singles: _Singles, host: str):
-        """One host's scripts requested once: those of clients past ROLLUP scripts linked only by an upload not shown
-        to be their own client's or by a command parameter, and each pool when it is past POOL, are one roll-up; the
-        rest (no more than POOL in each pool) keep their own findings.
+        """One host's scripts requested once, in two kinds: linked by a write to the script's own path or its own
+        client's upload (strength 2 or more), and linked only by an upload not shown to be its own client's or by a
+        command parameter. Of each kind, the scripts of a client with more than ROLLUP of that kind, and the pool of
+        all other clients' when it is past POOL, are one roll-up; the rest (no more than POOL of each kind) keep their
+        own findings.
 
-        There are two pools. A script whose own client wrote to its path, or uploaded before it, is pooled apart from
-        those linked only by an upload not shown to be their own client's or by a command parameter, whatever its
-        client: a scan, spread over many addresses or from one, fills the second pool or its client's group, and it
-        never decides whether the first pool's scripts keep their own findings."""
+        A client's scripts of one kind never decide where its scripts of the other kind go, and one client's many
+        scripts never fill the pool other clients' scripts are judged in: a scanner that writes or uploads many
+        scripts is its own group, and another client's one shell keeps its own finding beside it."""
         query = singles.query
         p = {"host": host, "n": self.ROLLUP}
-        # A client is heavy by its scripts linked only by another client's upload or a command parameter: a scan's.
-        # Requests that record no client are of unknown, possibly many, clients: never one client past ROLLUP, they
-        # are pooled with the light clients' by their evidence. A script its own client wrote or uploaded before
-        # (strength 2 or more) is never in its client's roll-up: it is pooled only with others of its kind.
-        light = ("(client='' OR client IN (SELECT client FROM web_shell_singles WHERE host=:host AND strength<2 "
-                 "GROUP BY client HAVING count(*)<=:n))")
-        weak, strong = query(f"SELECT coalesce(sum(strength<2 AND {light}), 0), coalesce(sum(strength>=2), 0) FROM "
-                             f"web_shell_singles WHERE host=:host", p).fetchone()
-        # Refused rows, by strength, that are not yet reported on their own nor a cited member of the group: exact
-        # counts, so the group's notes name every one of them by its evidence.
+        weak_kind, strong_kind = "strength<2", "strength>=2"
+
+        def light(kind):
+            # Requests that record no client are of unknown, possibly many, clients: never one client past ROLLUP,
+            # they are pooled with the light clients'.
+            return (f"({kind} AND (client='' OR client IN (SELECT client FROM web_shell_singles WHERE host=:host AND "
+                    f"{kind} GROUP BY client HAVING count(*)<=:n)))")
+
+        def heavy(kind):
+            return (f"({kind} AND client IN (SELECT client FROM web_shell_singles WHERE host=:host AND client<>'' AND "
+                    f"{kind} GROUP BY client HAVING count(*)>:n))")
+        weak, strong = query(f"SELECT coalesce(sum({light(weak_kind)}), 0), coalesce(sum({light(strong_kind)}), 0) "
+                             f"FROM web_shell_singles WHERE host=:host", p).fetchone()
+        # Refused rows, by strength, not yet reported on their own nor kept as members of the group: exact counts, so
+        # the group's notes name every one of them by its evidence.
         left = list(singles.refused.get(host, (0, 0, 0, 0)))
         left_high = list(singles.refused_high.get(host, (0, 0, 0, 0)))
         total = sum(left)
         kept_weak, kept_strong = (list(rows) for rows in singles.kept.get(host, ((), ())))
-
-        def alone(rows, kept):
-            """Report refused rows each on its own: they leave the counts the group stands for."""
-            for row in rows:
-                kept.remove(row)
+        # A refused row's evidence is known, so it joins its own kind's pool; which client sent it is known only for
+        # the rows kept, so the refused rows are counted into the pool of light clients, never a client's own group.
+        weak_pooled = weak + left[0] + left[1] > self.POOL
+        strong_pooled = strong + left[2] + left[3] > self.POOL
+        members_refused = []
+        for kept, pooled in ((kept_weak, weak_pooled), (kept_strong, strong_pooled)):
+            if pooled:
+                members_refused += kept     # counted, named and cited in the group like a held member
+            for row in kept:
                 left[row[4]] -= 1
                 left_high[row[4]] -= row[3]
+                if pooled:
+                    continue
+                # a pool at POOL or under: every refused member is kept, and each is reported on its own, as a held
+                # one would be
                 match = self._rebuild(host, row[2])
                 if match is not None:
                     if total > 1:
                         match.notes.append(f"{total} scripts requested once on this host were refused by the stage "
                                            "volume before grouping; this one is reported on its own for its "
-                                           "evidence, and the others are reported on their own, grouped or counted "
-                                           "in the rule's limits")
+                                           "evidence, and the others are reported on their own or grouped")
                     yield match
-        # A refused row's evidence is known, so it joins its own pool: one linked by a write to its own path or its own
-        # client's upload is pooled with the held ones of that kind, never counted into the pool a scan fills.
-        strong_pooled = strong + left[2] + left[3] > self.POOL
-        if not strong_pooled:
-            # at POOL or under, every refused member of the pool is kept: each is reported on its own, as a held one
-            yield from alone(list(kept_strong), kept_strong)
-        heavy = ("(strength<2 AND client IN (SELECT client FROM web_shell_singles WHERE host=:host AND client<>'' AND "
-                 "strength<2 GROUP BY client HAVING count(*)>:n))")
-        while True:
-            # the other refused rows are of unknown clients: counted into the pool a scan fills, so the group stands
-            # for them
-            refused, refused_high = left[0] + left[1], left_high[0] + left_high[1]
-            weak_pooled = weak + refused > self.POOL
-            if refused and not (weak_pooled and weak):
-                # The refused rows join no group: the pool stays at POOL or under (every refused row is then kept), or
-                # it holds refused rows alone, with no held member to cite. The strongest kept are reported on their
-                # own, so a refused upload link or command is never lost to the stage volume; refused rows of this
-                # kind beyond them are counted in the rule's limits.
-                yield from alone(list(kept_weak), kept_weak)
-                left[0] = left[1] = left_high[0] = left_high[1] = 0   # none of them is in this host's group
-                continue
-            pools = [clause for clause, pooled in (("strength<2", weak_pooled), ("strength>=2", strong_pooled))
-                     if pooled]
-            if refused_high and any(row[3] for row in kept_weak):
-                (held_high,) = query(f"SELECT max(high) FROM web_shell_singles WHERE host=:host AND "
-                                     f"({' OR '.join([heavy, *pools])})", p).fetchone()
-                if not held_high and not any(row[3] for row in kept_strong):
-                    # A refused high row would make a group high that no cited record supports: the refused high
-                    # rows kept are reported on their own instead, and the pools are decided again without them.
-                    # Refused high rows beyond them still count for the group, which its notes then say.
-                    yield from alone([row for row in kept_weak if row[3]], kept_weak)
-                    continue
-            break
-        # the refused rows of the grouped strong pool that are kept are members the group counts, names and cites
-        for row in kept_strong:
-            left[row[4]] -= 1
-            left_high[row[4]] -= row[3]
-        own = [clause for clause, pooled in ((f"(strength<2 AND {light})", weak_pooled),
-                                             ("strength>=2", strong_pooled)) if not pooled]
+        own = [light(kind) for kind, pooled in ((weak_kind, weak_pooled), (strong_kind, strong_pooled)) if not pooled]
         if own:
             for (path,) in query(f"SELECT path FROM web_shell_singles WHERE host=:host AND ({' OR '.join(own)}) "
                                  f"ORDER BY {_STRONGEST}", p).fetchall():
                 match = self._rebuild(host, path)
                 if match is not None:
                     yield match
-        rolled = f"host=:host AND ({' OR '.join([heavy, *pools])})"
-        count, clients, unrecorded, high, cmd = query(
-            f"SELECT count(*), count(DISTINCT nullif(client, '')), coalesce(sum(client=''), 0), max(high), max(cmd) "
+        pools = [kind for kind, pooled in ((weak_kind, weak_pooled), (strong_kind, strong_pooled)) if pooled]
+        rolled = f"host=:host AND ({' OR '.join([heavy(weak_kind), heavy(strong_kind), *pools])})"
+        count, clients, unrecorded, cmd = query(
+            f"SELECT count(*), count(DISTINCT nullif(client, '')), coalesce(sum(client=''), 0), max(cmd) "
             f"FROM web_shell_singles WHERE {rolled}", p).fetchone()
-        if not (count or kept_strong):
+        if not (count or members_refused):
             return
         kinds = dict(query(f"SELECT strength, count(*) FROM web_shell_singles WHERE {rolled} GROUP BY strength",
                            p).fetchall())
         members = query(_MEMBERS.format(rolled=rolled, limit=max(self.ROLLUP, self.ROLLUP_NAMED)), p).fetchall()
-        # The kept refused members join the held ones in the order of evidence (held first among equals), so the
-        # strongest members are cited whichever of them the stage volume held.
-        members = sorted([*members, *((row[2], row[1], row[3], row[4], row[5]) for row in kept_strong)],
-                         key=lambda member: (-member[2], -member[3], -member[4]))
+        # The kept refused members join the held ones in the order of evidence, each taking its client's next turn
+        # after the client's held members of its lane (held first among equals), so the strongest members are cited
+        # whichever of them the stage volume held.
+        turns = {}
+        for row in members_refused:
+            key = (row[1] or row[2], row[3])
+            if key not in turns:
+                turns[key] = query(f"SELECT count(*) FROM web_shell_singles WHERE {rolled} AND client=:c AND high=:h",
+                                   {**p, "c": row[1], "h": row[3]}).fetchone()[0] if row[1] else 0
+            turns[key] += 1
+            members.append((row[2], row[1], row[3], row[4], row[5], turns[key]))
+        members.sort(key=lambda member: (-member[2], member[5], -member[3], -member[4]))
         seen = set()
-        for row in kept_strong:
+        for row in members_refused:
             count += 1
             kinds[row[4]] = kinds.get(row[4], 0) + 1
-            high, cmd = max(high or 0, row[3]), max(cmd or 0, row[5])
+            cmd = max(cmd or 0, row[5])
             if not row[1]:
                 unrecorded += 1
             elif row[1] not in seen and not query(f"SELECT 1 FROM web_shell_singles WHERE {rolled} AND client=:c "
@@ -737,18 +722,18 @@ class AccessLogWebShell(Playbook):
                     addresses.add(address)     # each cited script's first answer, which its finding cites
         named = [member[0] for member in members[:self.ROLLUP_NAMED]]
         # a kept refused member is named whatever its place: past the named held members, nothing else names it
-        named += [row[2] for row in kept_strong if row[2] not in named]
+        named += [row[2] for row in members_refused if row[2] not in named]
         refused, refused_high = sum(left), sum(left_high)
         client = None
         if clients == 1 and not unrecorded and not refused:
-            client = next((row[1] for row in kept_strong if row[1]), None) or query(
+            client = next((row[1] for row in members_refused if row[1]), None) or query(
                 f"SELECT client FROM web_shell_singles WHERE {rolled} AND client<>'' LIMIT 1", p).fetchone()[0]
-        # A refused row counted but not cited lifts the lane only when it is of the scan's kind (the pinned case of a
-        # group whose cited records include a high member); a refused high row of the strong pool beyond those kept
-        # implies every kept one, cited first, is high.
-        high = bool(high) or refused_high > 0
+        # Only cited members set the lane. Members are cited high first, and each kind keeps its high refused rows
+        # first, so a high member held or kept is always cited; a refused high row beyond those kept means its kind
+        # kept only high rows, one of them cited.
+        high = any(match.proposed_lane == "high" for match in cited)
         yield self._roll_up(host, client, count, clients, unrecorded, len(addresses), high, bool(cmd), cited, named,
-                            refused, kinds, refused_high, left, len(kept_strong))
+                            refused, kinds, refused_high, left, len(members_refused))
 
     # What linked each script requested once, by the `strength` held for it, strongest first.
     _KINDS = ((3, "followed a 2xx write to its own path"), (2, "followed an upload-style request from the same client"),
@@ -789,9 +774,10 @@ class AccessLogWebShell(Playbook):
                   "command) keeps a finding of its own and is never in this group; the group holds the scripts each "
                   "requested once that were linked only by an upload not shown to be their own client's or by a "
                   "command parameter, of any client that requested more than five of those, and of all other "
-                  "clients when they number more than five; and, of every client, those that followed a write to "
-                  "their own path or their own client's upload when they number more than five; requests that "
-                  "record no client are of those other clients")]
+                  "clients when they number more than five; and, likewise, those that followed a write to their "
+                  "own path or their own client's upload, of any client with more than five of those, and of all "
+                  "other clients when they number more than five; requests that record no client are of those "
+                  "other clients")]
         if members_refused:
             notes.append(f"{members_refused} script(s) counted here were not held for grouping (the stage volume "
                          "refused them) but kept as the strongest refused of their kind: they are counted, named and "
