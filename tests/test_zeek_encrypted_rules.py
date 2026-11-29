@@ -1,6 +1,5 @@
 """Connection-level and Kerberos rules for remote administration, RPC and directory traffic the sensor cannot read,
 in every Zeek shipper shape, with the lookalikes they must not report and mission-scale volume."""
-import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -17,6 +16,7 @@ from romulus.detect.zeek_encrypted import (
     SmbRpcFanout,
 )
 from romulus.detect.zeek_rates import Rc4TgsFanout
+from tests.cost_support import growth
 from tests.fixtures import zeek_factory as zf
 from tests.fixtures import zeek_logs as zl
 from tests.test_zeek_windows_protocols import normalize
@@ -502,18 +502,22 @@ def test_large_benign_background_stays_quiet_and_one_attacker_inside_it_is_found
 
 @pytest.mark.parametrize('cls', [SmbRpcFanout, EpmDynamicRpc, LdapBulkResponse])
 def test_background_time_grows_linearly(cls):
-    timings = []
-    for count in (5_000, 20_000):
+    def sweep(count):
         background, _templates = _background(count, (445, 135, 389, 49700))
-        rule = cls()
-        rule.site_facts = facts()
-        start = time.perf_counter()
-        try:
-            run(rule, [background[i:i + 2000] for i in range(0, len(background), 2000)])
-        finally:
-            rule.release_state()
-        timings.append(time.perf_counter() - start)
-    assert timings[1] <= 8 * timings[0], timings              # linear is 4x; quadratic would be 16x
+        batches = [background[i:i + 2000] for i in range(0, len(background), 2000)]
+
+        def go():
+            rule = cls()
+            rule.site_facts = facts()
+            try:
+                run(rule, batches)
+            finally:
+                rule.release_state()
+        return go
+
+    # both sizes timed in the same process, the faster of interleaved runs: linear is 4x; quadratic would be 16x
+    ratio = growth(sweep(5_000), sweep(20_000), limit=8)
+    assert ratio <= 8, round(ratio, 1)
 
 
 # ---- first-seen remote-administration pair baseline -----------------------------------------------------------------

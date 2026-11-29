@@ -117,7 +117,8 @@ def test_labels_and_checker_counts_reach_every_rendered_sentence_group(repo, tmp
     manifest["revision"] = {"number": 1, "id": "h1-r1", "supersedes": None}
     rendered = markdown.render(manifest)
     assert rendered.count(LABEL) == 6
-    assert '"labelled\\_suspicious\\_only": 6' in rendered
+    # the checker counts sit in a code span, which shows its text as it is (no Markdown escapes)
+    assert '"labelled_suspicious_only": 6' in rendered
     path = _docx(tmp_path, monkeypatch, manifest)
     with ZipFile(path) as archive:
         document = ElementTree.fromstring(archive.read("word/document.xml"))

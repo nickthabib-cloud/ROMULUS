@@ -450,7 +450,7 @@ class _ProfileClient:
     def mapping(self, target):
         return {target: {"mappings": {"properties": self.properties}}}
 
-    def search(self, _target, body):
+    def search(self, _target, body, **_options):
         self.bodies.append(body)
         stamps = {"tmin": ("2018-01-01T00:00:00.000Z", 1514764800000),
                   "tmax": ("2018-01-01T12:00:00.000Z", 1514808000000),

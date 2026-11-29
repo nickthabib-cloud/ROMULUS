@@ -1,10 +1,13 @@
 """Nonexecuting constant interpretation is bounded and tied to actual invocation sites."""
-import time
-
 import pytest
 
 from romulus.detect.powershell_tokens import read_event_script, read_script
+from tests.cost_support import READ_1MB_PASSES, relative_cost
 from tests.windows_event_support import event
+
+# The most a reading of a script under 100 KB may cost, in reference passes (`tests.cost_support`): the costliest
+# here takes about two.
+SMALL_READ_PASSES = 15
 
 
 @pytest.mark.parametrize('source,command', [
@@ -149,13 +152,16 @@ def test_unknown_format_or_call_lookup_is_never_guessed():
 
 
 def test_constant_growth_and_large_malformed_inputs_are_bounded():
+    # each reading's cost is bounded in reference passes timed in this process, so a busy host slows both alike
     source = '$x="a";' + '$x=$x+$x;' * 40
-    started = time.perf_counter()
     assert not read_script(source).partial
-    assert time.perf_counter() - started < 2
-    started = time.perf_counter()
-    assert read_script("']'::b()," * (1_048_576 // 9)).partial
-    assert time.perf_counter() - started < 8
+    # forty doublings of one constant would be a terabyte if the reader expanded them; read, it costs a tenth of a pass
+    growth = relative_cost(lambda: read_script(source), limit=SMALL_READ_PASSES)
+    assert growth <= SMALL_READ_PASSES, growth
+    malformed = "']'::b()," * (1_048_576 // 9)
+    assert read_script(malformed).partial
+    passes = relative_cost(lambda: read_script(malformed), limit=READ_1MB_PASSES)
+    assert passes <= READ_1MB_PASSES, passes
 
 
 @pytest.mark.parametrize('source', [
@@ -210,7 +216,8 @@ def test_mutated_array_join_target_retains_generic_obfuscation_without_tool_iden
 
 def test_deep_balanced_groups_do_not_make_switch_role_cleanup_quadratic():
     source = '(' * 20_000 + ')' * 20_000 + '; Get-Date'
-    started = time.perf_counter()
     parsed = read_script(source)
     assert 'get-date' in parsed.commands and parsed.partial
-    assert time.perf_counter() - started < 1.2
+    # about two reference passes; cleanup that rescanned the groups for each one would cost hundreds
+    passes = relative_cost(lambda: read_script(source), limit=SMALL_READ_PASSES)
+    assert passes <= SMALL_READ_PASSES, passes

@@ -240,10 +240,13 @@ def check_site_networks(s: Settings, client: ElasticClient | None = None) -> Che
     except ValueError as error:
         return Check("site.internal_networks", "fail", str(error))
     notes = []
+    # the definition's one-line summary opens the detail once: in the "not set" note, or before the first finding
+    lead = f"{definition.summary()}; "
     if not definition.configured:
         notes.append(f"internal networks are not set (Site setup page or {INTERNAL_SETTING}): "
                      f"{definition.summary()}; rules that depend on traffic direction report that they searched only in part "
                      "coverage")
+        lead = ""
     client = client or ElasticClient(s, timeout=ES_TIMEOUT)
     coverage = None
     try:
@@ -255,7 +258,7 @@ def check_site_networks(s: Settings, client: ElasticClient | None = None) -> Che
         result = check_host_addresses(client, contracts, definition, None)
         result["coverage"] = coverage
     except (SourceError, ValueError) as e:
-        notes.append(f"{definition.summary()}; host addresses could not be checked: {e}")
+        notes.append(f"{lead}host addresses could not be checked: {e}")
         if coverage is None:
             coverage = {"status": "unknown", "warn": True, "outside": None, "outside_share": None,
                         "reasons": ["source inventory or mappings unavailable"],
@@ -264,11 +267,11 @@ def check_site_networks(s: Settings, client: ElasticClient | None = None) -> Che
         return Check("site.internal_networks", "warn", "; ".join(notes), data={"coverage": coverage})
     if not result["values_present"]:
         unchecked = "; ".join(f"{t}: {why}" for t, why in sorted(result["unchecked_targets"].items()))
-        notes.append(f"{definition.summary()}; no host.ip value in host telemetry ({result['window']}), so the "
+        notes.append(f"{lead}no host.ip value in host telemetry ({result['window']}), so the "
                      "definition could not be checked against the site's own hosts"
                      + (f" ({unchecked})" if unchecked else ""))
     elif not result["outside"]:
-        notes.append(f"{definition.summary()}; every host.ip value in host telemetry ({result['window']}) is inside")
+        notes.append(f"{lead}every host.ip value in host telemetry ({result['window']}) is inside")
     if result["warning"]:
         notes.append(result["warning"])
     if coverage["status"] != "not_applicable":
@@ -547,7 +550,11 @@ def check_home_modes(s: Settings, posix: bool | None = None,
     """Warn when the ROMULUS home, the database, report or log directory lets anyone but its owner in: they hold
     findings, evidence that may carry credentials, and the audit log; the stage directory (staged telemetry) is judged
     too. A directory inside a home that is private to its owner cannot be reached by others whatever its own mode, so
-    it is judged only when the home itself is open or the directory lives elsewhere (as ROMULUS_STAGE_DIR may)."""
+    it is judged only when the home itself is open or the directory lives elsewhere (as ROMULUS_STAGE_DIR may).
+
+    The database file is judged by its own mode as well, because a file's mode travels with it (a copy, a moved
+    home): readable by its group or by everyone, it is named with the fix. That alone is a warning only when the home
+    is open too; inside a private home it is reported in an OK result."""
     if not (os.name == "posix" if posix is None else posix):
         return Check("paths.home_mode", "ok", "permission modes are not checked on this platform")
     opened = []
@@ -566,16 +573,24 @@ def check_home_modes(s: Settings, posix: bool | None = None,
             opened.append(f"{path} (open to {who})")
         elif path == s.home:
             home_private = True
+    database = ""
+    try:
+        who = open_mode(mode_of(s.db_path))
+    except OSError:
+        who = None                     # no database yet, or its folder is unreadable (named above)
+    if who:
+        database = f"the database file {s.db_path} is readable by {who}: chmod 600 it"
     if opened:
         return Check("paths.home_mode", "warn", f"{'; '.join(opened)}: run chmod 700 on the ROMULUS home and the "
-                                                "stage directory, so only the service account can read them")
+                                                "stage directory, so only the service account can read them"
+                                                + (f"; {database}" if database else ""))
     return Check("paths.home_mode", "ok", "the home, database, report, log and stage directories are private to their "
-                                          "owner")
+                                          "owner" + (f"; {database} (only the private home keeps others from it)"
+                                                     if database else ""))
 
 
-def key_file_problem(mode: int) -> str | None:
-    """Why a TLS private key with this POSIX mode must not be used, or None."""
-    return "is readable by every local user" if mode & 0o004 else None
+# The key-mode rule is the web server's own (web_exposure), so doctor fails exactly what `romulus web` refuses.
+key_file_problem = web_exposure.key_file_problem
 
 
 def check_web_tls(s: Settings, posix: bool | None = None) -> Check:
@@ -587,29 +602,28 @@ def check_web_tls(s: Settings, posix: bool | None = None) -> Check:
                                         "for built-in TLS, or neither")
     try:
         web_exposure.trusted_proxies(s)
+        web_exposure.hsts_seconds(s)
         state = web_exposure.plaintext_state(s)
     except ValueError as exc:
         return Check("web.tls", "fail", str(exc))
     if state == "tls":
-        problems = []
-        for name, value in (("ROMULUS_WEB_TLS_CERT", s.web_tls_cert), ("ROMULUS_WEB_TLS_KEY", s.web_tls_key)):
-            path = Path(value)
-            try:
-                with path.open("rb") as handle:
-                    handle.read(1)
-                mode = stat.S_IMODE(path.stat().st_mode)
-            except OSError as exc:
-                problems.append(f"{name} {path} cannot be read: {exc.strerror or exc}")
-                continue
-            why = key_file_problem(mode) if posix and name == "ROMULUS_WEB_TLS_KEY" else None
-            if why:
-                problems.append(f"{name} {path} {why} ({oct(mode)}): chmod 600 it")
+        problems = web_exposure.tls_file_problems(s, posix)
         if problems:
-            return Check("web.tls", "fail", "; ".join(problems))
-        return Check("web.tls", "ok", f"built-in TLS on {s.web_bind}")
+            return Check("web.tls", "fail", "; ".join(problems) + "; `romulus web` refuses to start")
+        return Check("web.tls", "ok", f"built-in TLS on {s.web_bind}, TLS 1.2 or later; "
+                                      f"{web_exposure.hsts_summary(s)}")
     if state == "loopback":
-        return Check("web.tls", "ok", f"plain HTTP on loopback only ({s.web_bind}); put a TLS reverse proxy in front "
-                                      "to reach it from other machines")
+        proxies = web_exposure.trusted_proxies(s)
+        missing = [name for name, value in (("ROMULUS_WEB_TRUSTED_PROXIES (the proxy's address)", proxies),
+                                            ("ROMULUS_COOKIE_SECURE=1", s.web_cookie_secure)) if not value]
+        detail = f"plain HTTP on loopback only ({s.web_bind})"
+        if not missing:
+            return Check("web.tls", "ok", f"{detail}, set up for a TLS reverse proxy in front: forwarded headers are "
+                                          f"trusted from {', '.join(proxies)} (ROMULUS_WEB_TRUSTED_PROXIES) and the "
+                                          "session cookie is marked Secure (ROMULUS_COOKIE_SECURE=1); "
+                                          f"{web_exposure.hsts_summary(s)}")
+        return Check("web.tls", "ok", f"{detail}; to reach it from other machines, use built-in TLS or put a TLS "
+                                      f"reverse proxy in front and set {' and '.join(missing)}")
     if state == "allowed":
         return Check("web.tls", "warn", f"plain HTTP on {s.web_bind} under {web_exposure.PLAINTEXT_SWITCH} (lab "
                                         "exception): passwords and session cookies cross the network unencrypted. "
@@ -772,19 +786,65 @@ def check_site(s: Settings) -> Check:
     )
 
 
+def check_shipped_content(s: Settings) -> Check:
+    """The content ROMULUS ships with, loaded as a hunt, a report and the web UI load it: every shipped content
+    directory, the ATT&CK bundles, the rule tags, the indicator lists (and ROMULUS_INDICATOR_DIR's, when it is set),
+    the service catalog and the ransom-note catalog. Anything missing or that does not load fails: a hunt would refuse
+    to start, or the catalog or a report would not build."""
+    from romulus.catalog.attack import ICS_ATTACK_BUNDLE, ICS_PINNED_JSON_SHA256, load_attack_bundle
+    from romulus.catalog.browser import load_tags
+    from romulus.content.shipped import missing_shipped, shipped_dir
+    from romulus.detect.indicators import load_indicators
+    from romulus.detect.service_catalog import load_catalog
+    from romulus.detect.smb_impact import note_names
+
+    def attack() -> str:
+        enterprise = load_attack_bundle()
+        ics = load_attack_bundle(ICS_ATTACK_BUNDLE, expected_sha256=ICS_PINNED_JSON_SHA256)
+        return f"ATT&CK {len(enterprise.techniques)} Enterprise and {len(ics.techniques)} ICS techniques"
+
+    def indicators() -> str:
+        shipped = load_indicators(shipped_dir("indicators"))
+        text = f"{len(shipped.indicators)} shipped indicators"
+        if override := os.environ.get("ROMULUS_INDICATOR_DIR"):
+            chosen = load_indicators()
+            text += f"; ROMULUS_INDICATOR_DIR {override}: {len(chosen.indicators)} in {len(chosen.files)} file(s)"
+        return text
+
+    def network() -> str:
+        services = load_catalog()
+        names, patterns = note_names()
+        return f"{len(services.entries)} services, {len(names)} note names and {len(patterns)} note patterns"
+
+    problems = [f"missing shipped content: {item}" for item in missing_shipped()]
+    found: list[str] = []
+    for name, load in (("attack", attack), ("rule_tags", lambda: (load_tags(), "rule tags")[1]),
+                       ("indicators", indicators), ("network", network)):
+        try:
+            found.append(load())
+        except Exception as error:  # noqa: BLE001 - every failure is reported; one never hides the next
+            problems.append(redact_text(f"{name}: {type(error).__name__}: {error}", s)[:500])
+    data = {"root": str(shipped_dir("attack").parent), "problems": problems}
+    if problems:
+        return Check("content.shipped", "fail", "; ".join(problems)[:1500], data)
+    return Check("content.shipped", "ok", f"{'; '.join(found)} in {data['root']}", data)
+
+
 def check_mention_patterns(s: Settings) -> Check:
-    """The mention pattern set a hunt would load: the patterns and files loaded and every refusal. An empty or missing
-    directory, or any refused pattern or file, is a warning (the sweep then reports its mention pool as not scanned or
-    partial); never a failure."""
+    """The mention pattern set a hunt would load: the patterns and files loaded and every refusal. A directory that
+    does not exist fails, as a hunt refuses to start without it. An empty directory, or any refused pattern or file,
+    is a warning (the sweep then reports its mention pool as not scanned or partial)."""
     from romulus.content.mention_patterns import SHIPPED_DIR, load_mention_patterns, mention_dir
 
     directory = mention_dir(s)
     where = ("ROMULUS_MENTION_DIR " if directory != SHIPPED_DIR else "the shipped corpus ") + str(directory)
+    if not directory.is_dir():
+        return Check("mentions.patterns", "fail", f"{where} does not exist: hunts refuse to start without it",
+                     {"directory": str(directory), "shipped": directory == SHIPPED_DIR, "patterns": 0, "files": 0,
+                      "refused": [], "refused_total": 0})
     loaded = load_mention_patterns(directory)
     data = {"directory": str(directory), "shipped": directory == SHIPPED_DIR, "patterns": len(loaded.patterns),
             "files": len(loaded.files), "refused": loaded.refused[:20], "refused_total": len(loaded.refused)}
-    if not directory.is_dir():
-        return Check("mentions.patterns", "warn", f"{where} is missing: hunts will not scan unparsed text", data)
     if not loaded.files and not loaded.refused:
         return Check("mentions.patterns", "warn", f"{where} holds no pattern files: hunts will not scan unparsed text",
                      data)
@@ -929,6 +989,7 @@ def doctor_steps(s: Settings, env_file: Path | None = None, check_seconds: float
         Step("paths", lambda: check_paths(s, env_file), bound(LOCAL_SECONDS), False),
         Step("web.tls", lambda: check_web_tls(s), bound(LOCAL_SECONDS), False),
         Step("web.secret_key", lambda: check_session_secret(s), bound(LOCAL_SECONDS), False),
+        Step("content.shipped", lambda: check_shipped_content(s), bound(LOCAL_SECONDS), False),
         Step("site.collection", lambda: check_site(s), bound(LOCAL_SECONDS), False),
         Step("mentions.patterns", lambda: check_mention_patterns(s), bound(LOCAL_SECONDS), False),
         Step("db.integrity", lambda: check_db(s, integrity), integrity + DB_GRACE_SECONDS, False),

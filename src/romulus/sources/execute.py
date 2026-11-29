@@ -38,6 +38,9 @@ def execute(client: ElasticClient, intent: SearchIntent, contract: FieldContract
             reasons=[reason], error=reason, total=None, total_relation="unknown",
         )
     started = datetime.now(UTC)
+    # a retry of a refused aggregate or histogram request counts against the caller's budget and deadline
+    retry_kwargs = ({"on_retry": on_query, "deadline": deadline, "clock": clock}
+                    if on_query is not None or deadline is not None else {})
 
     def outcome(**kw) -> SearchOutcome:
         try:
@@ -78,7 +81,7 @@ def execute(client: ElasticClient, intent: SearchIntent, contract: FieldContract
             body = q.body
             capped = False
             for _ in range(MAX_COMPOSITE_PAGES):
-                d = client.search(q.target, body)
+                d = client.search(q.target, body, **retry_kwargs)
                 if d.get("timed_out"):
                     reasons.append("timed_out")
                 if d.get("_shards", {}).get("failed"):
@@ -122,7 +125,7 @@ def execute(client: ElasticClient, intent: SearchIntent, contract: FieldContract
                            returned=len(buckets), buckets=buckets)
 
         if intent.kind == "histogram":
-            shell, d = client.run(q)
+            shell, d = client.run(q, **retry_kwargs)
             if d is None:
                 return shell
             buckets = [{"key": (datetime.fromtimestamp(b["key"], UTC).isoformat() if contract.zeek_sensor

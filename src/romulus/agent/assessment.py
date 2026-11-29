@@ -33,7 +33,7 @@ from romulus.agent.provider import (
     record_call,
     record_secret_guard,
 )
-from romulus.agent.provider.base import estimate_tokens, redact_value
+from romulus.agent.provider.base import estimate_tokens, estimate_tokens_of_length, redact_value
 from romulus.agent.refusals import reason, validation_reasons
 from romulus.agent.safety import injection_flags
 from romulus.agent.toolbox import argument_schema
@@ -330,8 +330,9 @@ def _suspicious_alias(aliases: AliasBook, row: dict, cache: dict[str, bool]) -> 
 
 def _non_observed_alias(aliases: AliasBook, alias_row: dict) -> bool:
     kind, target_id = alias_row["kind"], alias_row["target_id"]
-    # a raw record shows that a record with its text exists, never an observed action
-    if kind in {"A", "H", "Q"}:
+    # a raw record shows that a record with its text exists, never an observed action; an entity is a name and an
+    # incident a grouping, neither of them a record of the action
+    if kind in {"A", "H", "Q", "N", "I"}:
         return True
     if kind == "L":
         link = aliases.repo.expansion_link(target_id)
@@ -853,8 +854,11 @@ def _assessment_input(repo, hunt_id: str, token_budget: int, *, owner_token=None
     # Remove the lowest-lane incident material first, then terminal hypotheses, then the remaining
     # output cards in reverse priority order. Every input-only omission is named; the report stays complete.
     limit = max(1, token_budget)
+    # each card is serialized once: the input's length is kept as cards are removed, so trimming is linear in it
+    size = _SerializedSize(output, _TRIMMED_SECTIONS)
+
     def estimated_tokens() -> int:
-        return estimate_tokens(json.dumps(output, sort_keys=True, ensure_ascii=False, default=str))
+        return estimate_tokens_of_length(size.chars())
 
     omitted = {"lower_lane_incidents": 0, "refuted_or_abandoned_hypotheses": 0, "agent_links": 0,
                "agent_findings": 0, "coverage_gaps": 0, "other_hypotheses": 0}
@@ -874,26 +878,66 @@ def _assessment_input(repo, hunt_id: str, token_budget: int, *, owner_token=None
                              "message": "; ".join(details) + "; they remain in the report."}
 
     while estimated_tokens() > limit and output["incidents"]:
-        output["incidents"].pop()
+        size.pop("incidents")
         record_omission("lower_lane_incidents")
+    status_by_alias = {aliases.alias_for("H", row["id"]): row["status"] for row in hypotheses}
     for status in ("abandoned", "refuted"):
-        for card in list(reversed(output["hypotheses"])):
+        for index in range(len(output["hypotheses"]) - 1, -1, -1):
             if estimated_tokens() <= limit:
                 break
-            row = next((hypothesis for hypothesis in hypotheses if aliases.alias_for("H", hypothesis["id"]) == card["alias"]), None)
-            if row and row["status"] == status:
-                output["hypotheses"].remove(card)
+            if status_by_alias.get(output["hypotheses"][index]["alias"]) == status:
+                size.pop("hypotheses", index)
                 record_omission("refuted_or_abandoned_hypotheses")
 
     for key, omission_key in (("agent_links", "agent_links"), ("agent_findings", "agent_findings"),
                               ("coverage_gaps", "coverage_gaps")):
         while estimated_tokens() > limit and output[key]:
-            output[key].pop()
+            size.pop(key)
             record_omission(omission_key)
     while estimated_tokens() > limit and output["hypotheses"]:
-        output["hypotheses"].pop()
+        size.pop("hypotheses")
         record_omission("other_hypotheses")
     return {"digest": digest(output), "data": output}
+
+
+_TRIMMED_SECTIONS = ("incidents", "hypotheses", "agent_links", "agent_findings", "coverage_gaps")
+
+
+def _dumped(value) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+
+class _SerializedSize:
+    """The length of `_dumped(output)` while items are removed from its listed sections, each item serialized once:
+    a section's length is its items' lengths and their separators; every other entry is serialized when it is read
+    (they are small, and the omission summary changes as items are removed)."""
+
+    def __init__(self, output: dict, sections: tuple[str, ...]):
+        self.output = output
+        self.items = {key: [len(_dumped(item)) for item in output[key]]
+                      for key in sections if isinstance(output.get(key), list)}
+        self.sums = {key: sum(lengths) for key, lengths in self.items.items()}
+        self.fixed: dict[str, int] = {}
+
+    def pop(self, key: str, index: int = -1) -> None:
+        self.output[key].pop(index)
+        self.sums[key] -= self.items[key].pop(index)
+
+    def chars(self) -> int:
+        # {"key": value, ...}: the braces, then each entry's quoted key, ": " and value, joined by ", "
+        total = 2 + 2 * max(0, len(self.output) - 1)
+        for key, value in self.output.items():
+            total += len(_dumped(key)) + 2
+            if key in self.items:
+                count = len(self.items[key])
+                total += 2 + self.sums[key] + 2 * max(0, count - 1)
+            elif key == "omitted":
+                total += len(_dumped(value))
+            else:
+                if key not in self.fixed:
+                    self.fixed[key] = len(_dumped(value))
+                total += self.fixed[key]
+        return total
 
 
 # The assessment answer, with its narrative, is typically 3,000-5,000 output tokens. An adapter that adds thinking

@@ -394,9 +394,9 @@ def test_a_large_partial_hunt_writes_streams_and_releases_its_material_with_shor
     holds the lock for long, and nothing is held in memory per key."""
     import time
 
-    from romulus.store import repo as repo_module
     from romulus.store.db import make_engine, migrate
-    from romulus.store.repo import Repo
+    from romulus.store.repo import BASELINE_CHUNK, Repo
+    from tests.cost_support import HOLD_PASSES, WriteWork, reference_cpu
 
     repo = Repo(make_engine(tmp_path / "large.db"))
     migrate(repo.engine)
@@ -419,24 +419,9 @@ def test_a_large_partial_hunt_writes_streams_and_releases_its_material_with_shor
         }, (), counts=counts(), scope_hours=({"scope_kind": "host", "scope": f"host:web{index:02d}", "hour": start,
                                               "events": keys // 50} for index in range(50)),
             event_hours=[{"hour": start, "events": keys}])
-    holds: list[float] = []
-    real = repo_module.write_txn
-
-    class Timed:
-        def __init__(self, engine):
-            self.inner = real(engine)
-
-        def __enter__(self):
-            self.began = time.perf_counter()
-            return self.inner.__enter__()
-
-        def __exit__(self, *exc):
-            try:
-                return self.inner.__exit__(*exc)
-            finally:
-                holds.append(time.perf_counter() - self.began)
-
-    monkeypatch.setattr(repo_module, "write_txn", Timed)
+    # Each write transaction's hold is the CPU time its thread spends in it, with the rows it changed: a busy host
+    # that deschedules the test cannot lengthen it.
+    work = WriteWork(monkeypatch)
 
     began = time.perf_counter()
     first = run_hunt_segment_writer(repo, "hunt-a", hunt_partial=True)
@@ -454,9 +439,13 @@ def test_a_large_partial_hunt_writes_streams_and_releases_its_material_with_shor
 
     assert second["material"]["kept"] is False
     assert repo.baseline_window_material_pairs("hunt-a") == []
+    unit = reference_cpu()
     print(f"large writer: {hours * keys} rows written in {written_in:.1f}s, released in {released_in:.1f}s, "
-          f"{len(holds)} write transactions, longest hold {max(holds):.3f}s")
-    assert max(holds) < 2.0
+          f"{len(work.transactions)} write transactions, longest hold {work.most_cpu:.3f}s of CPU "
+          f"({work.most_cpu / unit:.1f} reference passes), at most {work.most_rows} rows")
+    # every transaction changes at most one streamed chunk of rows (a cell of 5,000 keys is one chunk)
+    assert work.most_rows <= BASELINE_CHUNK and len(work.transactions) >= hours * keys // BASELINE_CHUNK
+    assert work.most_cpu <= HOLD_PASSES * unit, (work.most_cpu, unit)
 
 
 def test_a_running_hunts_material_is_never_charged_or_released():

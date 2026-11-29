@@ -147,7 +147,7 @@ class EndpointSource:
         return {target: {"mappings": {"properties": {
             name: {"type": kind} for name, kind in self.types[target].items()}}}}
 
-    def search(self, target, body):
+    def search(self, target, body, **_options):
         from romulus.errors import SourceError
         if self.fail:
             self.requests.append((target, deepcopy(body)))
@@ -649,7 +649,7 @@ def test_doctor_on_a_target_with_no_record_asks_nothing_more_and_does_not_warn()
 def test_doctor_newest_record_answer_that_is_not_complete_is_unknown():
     source = EndpointSource({"wire": [row("10.1.0.8")]})
     answer = source.search
-    source.search = lambda target, body: {**answer(target, body), "timed_out": True}
+    source.search = lambda target, body, **_options: {**answer(target, body), "timed_out": True}
     result = _check(source, window=None)
     assert result["status"] == "unknown" and result["reasons"] == ["wire: newest record time unknown"]
 

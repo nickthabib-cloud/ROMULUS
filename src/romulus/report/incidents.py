@@ -248,27 +248,40 @@ def build_incident_graph(repo: Repo, hunt_id: str, findings: list[dict], *, incl
 
     joining = [edge for edge in edges if edge["incident_role"] == "evidence"]
     grouping = {item for item, finding in finding_by_id.items() if _groups(finding["rule_id"], rules)}
+    # each grouping finding's evidence neighbours, read once (the joins below change roots as they go)
+    grouping_neighbours: dict[str, list[str]] = defaultdict(list)
     for edge in joining:
         if edge["from"] not in grouping and edge["to"] not in grouping:
             union(edge["from"], edge["to"])
+        for item, other in ((edge["from"], edge["to"]), (edge["to"], edge["from"])):
+            if item in grouping and other not in grouping:
+                grouping_neighbours[item].append(other)
     for item in sorted(grouping):
-        neighbours = {find(edge["to"] if edge["from"] == item else edge["from"]) for edge in joining
-                      if item in (edge["from"], edge["to"])
-                      and (edge["to"] if edge["from"] == item else edge["from"]) not in grouping}
+        neighbours = {find(other) for other in grouping_neighbours.get(item, ())}
         if len(neighbours) == 1:
             union(item, next(iter(neighbours)))
     components: dict[str, list[str]] = defaultdict(list)
     for finding_id in sorted(finding_by_id):
         components[find(finding_id)].append(finding_id)
 
+    # Each incident reads only the edges that leave its members and the links anchored on them, indexed once: an
+    # observed edge can still reach another incident (a grouping finding that joined none), so `to` is checked.
+    edges_from: dict[str, list[dict]] = defaultdict(list)
+    for edge in edges:
+        edges_from[edge["from"]].append(edge)
+    links_by_anchor: dict[str, list[int]] = defaultdict(list)
+    for index, link in enumerate(links):
+        links_by_anchor[link["anchor_finding_id"]].append(index)
     anchor_by_id = {row["id"]: row for row in repo.expansion_anchors(hunt_id)}
     incidents = []
     for finding_ids in components.values():
         finding_ids.sort(key=lambda item: (finding_by_id[item]["observed_at"] is None,
                                           finding_by_id[item]["observed_at"] or "", item))
         member_set = set(finding_ids)
-        incoming = {edge["to"] for edge in edges if edge["style"] == "observed"
-                    and edge["from"] in member_set and edge["to"] in member_set}
+        # edges with one `from` keep their order, so the narrative's stable sort reads them as over every edge
+        member_edges = [edge for item in finding_ids for edge in edges_from.get(item, ())]
+        incoming = {edge["to"] for edge in member_edges if edge["style"] == "observed"
+                    and edge["to"] in member_set}
         entry_candidates = [item for item in finding_ids if item not in incoming]
         entry_point = entry_candidates[0] if entry_candidates else finding_ids[0]
         techniques = sorted({technique for item in finding_ids for technique in attack_by_finding[item]})
@@ -278,7 +291,8 @@ def build_incident_graph(repo: Repo, hunt_id: str, findings: list[dict], *, incl
                         if entity_nodes[item]["entity_kind"] == "host"})
         accounts = sorted({str(entity_nodes[item]["value"]) for item in entity_ids
                            if entity_nodes[item]["entity_kind"] == "account"})
-        incident_links = [link for link in links if link["anchor_finding_id"] in member_set]
+        incident_links = [links[index] for index in sorted(
+            index for item in finding_ids for index in links_by_anchor.get(item, ()))]
         unexpanded = [{"anchor_id": item, "reasons": anchor_by_id[item]["reasons"]}
                       for item in finding_ids if item in anchor_by_id
                       and anchor_by_id[item]["status"] == "unexpanded"]
@@ -296,35 +310,42 @@ def build_incident_graph(repo: Repo, hunt_id: str, findings: list[dict], *, incl
             "attack_techniques": techniques, "attack_tactics": tactics,
             "hosts": hosts, "accounts": accounts,
             "link_ids": [link["id"] for link in incident_links],
-            "observed_edges": sum(edge["style"] == "observed" and edge["from"] in member_set
-                                  for edge in edges),
-            "hypothesis_edges": sum(edge["incident_role"] == "hypothesis"
-                                    and edge["from"] in member_set for edge in edges),
-            "inferred_edges": sum(edge["style"] in {"inferred", "agent_hypothesis"}
-                                  and edge["from"] in member_set
-                                  for edge in edges),
+            "observed_edges": sum(edge["style"] == "observed" for edge in member_edges),
+            "hypothesis_edges": sum(edge["incident_role"] == "hypothesis" for edge in member_edges),
+            "inferred_edges": sum(edge["style"] in {"inferred", "agent_hypothesis"} for edge in member_edges),
             "open_ends": {"unexpanded_anchors": unexpanded, "pending_anchors": pending, "partial_anchors": partial,
                           "unresolved_links": unresolved},
         }
-        incident["narrative"] = incident_narrative(incident, finding_by_id, edges, rules)
+        incident["narrative"] = incident_narrative(incident, finding_by_id, member_edges, rules)
         incidents.append(incident)
     incidents.sort(key=lambda incident: (finding_by_id[incident["finding_ids"][0]]["observed_at"] is None,
                                         finding_by_id[incident["finding_ids"][0]]["observed_at"] or "", incident["id"]))
     # Add AI-only nodes and citation relationships after deterministic membership and narratives are fixed.
-    if include_agent_links:
-        for finding in agent_findings:
-            node = {"id": finding["id"], "kind": "finding", "lane": finding["lane"],
-                    "observed_at": finding["observed_at"], "rule_id": finding["rule_id"],
-                    "provenance": "agent", "style": "agent", "incident_role": "hypothesis"}
-            nodes = [item for item in nodes if item["id"] != finding["id"]]
-            nodes.append(node)
+    if include_agent_links and agent_findings:
+        # each AI finding's node replaces any placeholder node of its id; the anchors of the links that reached an
+        # event it cites are read from one index of link events
+        replaced = {finding["id"] for finding in agent_findings}
+        nodes = [item for item in nodes if item["id"] not in replaced]
+        cited_events = set().union(*agent_events.values())
+        anchors_by_event: dict[str, set[str]] = defaultdict(set)
+        for link in links:
+            for event_id in expansion_by_id[link["id"]]["event_ids"]:
+                if event_id in cited_events:
+                    anchors_by_event[event_id].add(link["anchor_finding_id"])
+        agent_nodes: dict[str, tuple[int, dict]] = {}
+        for position, finding in enumerate(agent_findings):
+            # a repeated id keeps one node, its latest, placed where it was last listed
+            agent_nodes[finding["id"]] = (position, {
+                "id": finding["id"], "kind": "finding", "lane": finding["lane"],
+                "observed_at": finding["observed_at"], "rule_id": finding["rule_id"],
+                "provenance": "agent", "style": "agent", "incident_role": "hypothesis"})
             event_ids = agent_events[finding["id"]]
             targets = {item for eid in event_ids for item in findings_by_event.get(eid, ())}
-            targets.update(link["anchor_finding_id"] for link in links
-                           if event_ids.intersection(expansion_by_id[link["id"]]["event_ids"]))
+            targets.update(anchor for eid in event_ids for anchor in anchors_by_event.get(eid, ()))
             for target in sorted(targets & finding_by_id.keys()):
                 edges.append({"id": f"agent-cite:{finding['id']}:{target}", "from": finding["id"], "to": target,
                               "link_id": None, "link_type": "cited_evidence", "style": "agent",
                               "kind": "agent_hypothesis", "incident_role": "hypothesis"})
+        nodes.extend(node for _position, node in sorted(agent_nodes.values(), key=lambda pair: pair[0]))
     return {"nodes": nodes, "edges": edges, "links": links, "agent_links": agent_links,
             "incidents": incidents}

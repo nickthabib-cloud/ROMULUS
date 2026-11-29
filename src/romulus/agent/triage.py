@@ -36,6 +36,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from time import monotonic
 
+from romulus.agent.absence import neutralise
 from romulus.agent.provider import (
     AgentBudget,
     AgentStopped,
@@ -337,8 +338,11 @@ def validate(parsed, chunk_ids: dict[str, list[str]]) -> tuple[dict[str, dict], 
         elif any(cite not in chunk_ids[group] for cite in cites):
             drops["foreign_citation"] += 1
         else:
+            # a rationale that states something was absent from the telemetry is kept whole behind a fixed label; the
+            # verdict is kept either way
             verdicts[group] = {"assessment": assessment, "incident_label": label or None,
-                               "rationale": " ".join(rationale.split()), "cites": list(dict.fromkeys(cites))}
+                               "rationale": neutralise(" ".join(rationale.split())).text,
+                               "cites": list(dict.fromkeys(cites))}
     return verdicts, drops
 
 

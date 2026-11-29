@@ -19,7 +19,7 @@ from romulus.hunt.agent_tools import HuntToolExecutor
 from romulus.hunt.links import LinkFetcher
 from romulus.hunt.pivot import PivotExecutor
 from romulus.sources import agent_query as aq
-from romulus.sources.es import ElasticClient, SourceError
+from romulus.sources.es import ElasticClient, SourceError, WriteAttemptBlocked
 from romulus.sources.packets import ArkimeSessionHits, ArkimeSessionSearch
 from romulus.sources.profile import contract_from_types
 from tests.test_agent_search_events import END, SESSION, T, _dns, _hunt, _keyword_contract
@@ -43,7 +43,7 @@ class QueryES:
         self.error = error
         self.calls: list[tuple[str, dict]] = []
 
-    def search(self, target, body):
+    def search(self, target, body, **_options):
         self.calls.append((target, json.loads(json.dumps(body))))
         if self.error is not None:
             raise self.error
@@ -581,3 +581,146 @@ def test_a_deeply_nested_query_is_refused_never_a_handler_failure(depth):
         assert result["data"]["error"]["code"] == "query_refused"
         assert "too_deep" in json.dumps(result["data"]["error"]["reasons"])
     assert client.calls == []
+
+
+# ---- a single value where Elasticsearch reads one, and no key that names a script --------------------------------
+# Elasticsearch answers most of these with a 400 and runs nothing; the validator refuses them first, so what is sent
+# never depends on how the cluster reads an object in a position that takes one value.
+
+SCRIPTISH = {"source": "doc['a'].value"}          # an object without a forbidden key: only the shape check stops it
+SINGLE_VALUE_PROBES = [
+    {"t": {"terms": {"field": "a", "missing": SCRIPTISH}}},
+    {"t": {"terms": {"field": "a", "missing": ["x"]}}},
+    {"t": {"terms": {"field": "a", "execution_hint": {"map": SCRIPTISH}}}},
+    {"t": {"terms": {"field": "a", "value_type": {"type": "string"}}}},
+    {"t": {"terms": {"field": "a", "shard_min_doc_count": {"n": 1}}}},
+    {"t": {"terms": {"field": "a", "show_term_doc_count_error": [True]}}},
+    {"m": {"multi_terms": {"terms": [{"field": "a", "missing": SCRIPTISH}, {"field": "b"}]}}},
+    {"m": {"multi_terms": {"terms": [{"field": "a"}, {"field": "b", "missing": ["x"]}]}}},
+    {"m": {"multi_terms": {"terms": [{"field": "a"}, {"field": "b"}], "shard_min_doc_count": SCRIPTISH}}},
+    {"m": {"multi_terms": {"terms": [{"field": "a"}, {"field": "b"}], "show_term_doc_count_error": {"x": 1}}}},
+]
+SCRIPT_ORDER_PROBES = [
+    {"t": {"terms": {"field": "a", "order": {"_script": "asc"}}}},
+    {"t": {"terms": {"field": "a", "order": {"_SCRIPT": "desc"}}}},
+    {"t": {"terms": {"field": "a", "order": {"__script": "asc"}}}},
+    {"t": {"terms": {"field": "a", "order": {"_script_value": "asc"}}}},
+    {"t": {"terms": {"field": "a", "order": {"script": "asc"}}}},
+    {"t": {"terms": {"field": "a", "order": {"bucket_script": "asc"}}}},
+    {"t": {"terms": {"field": "a", "order": [{"_count": "desc"}, {"_script": "asc"}]}}},
+    {"m": {"multi_terms": {"terms": [{"field": "a"}, {"field": "b"}], "order": {"_script": "asc"}}}},
+    {"h": {"date_histogram": {"field": "@timestamp", "fixed_interval": "1h", "order": {"_script": "asc"}}}},
+    {"x": {"top_hits": {"size": 1, "sort": [{"_script": {"order": "asc"}}]}}},
+    {"x": {"top_hits": {"size": 1, "sort": ["script"]}}},
+    {"x": {"top_hits": {"size": 1, "sort": [{"Script": "asc"}]}}},
+]
+
+
+@pytest.mark.parametrize("aggs", SINGLE_VALUE_PROBES + SCRIPT_ORDER_PROBES,
+                         ids=range(len(SINGLE_VALUE_PROBES) + len(SCRIPT_ORDER_PROBES)))
+def test_an_object_where_one_value_goes_or_a_script_order_key_is_refused_and_never_sent(aggs):
+    client = QueryES()
+    result = _query(_box(client), size=0, aggs=aggs)
+    assert result["status"] == "refused", result
+    assert result["data"]["error"]["code"] == "query_refused"
+    assert client.calls == []
+
+
+@pytest.mark.parametrize("aggs, code", [(SINGLE_VALUE_PROBES[0], "bad_shape"), (SINGLE_VALUE_PROBES[6], "bad_shape"),
+                                        (SCRIPT_ORDER_PROBES[0], "forbidden_construct"),
+                                        (SCRIPT_ORDER_PROBES[9], "forbidden_construct")])
+def test_the_refusal_names_the_position_and_why(aggs, code):
+    with pytest.raises(aq.QueryRefused) as refused:
+        aq.validate_es_query(None, aggs, None, 0, None, window_seconds=3600)
+    assert refused.value.code == code and refused.value.path.startswith("aggs.")
+
+
+@pytest.mark.parametrize("sort", [["_script"], [{"_script": "asc"}], [{"script": "desc"}], [{"_script_score": "asc"}],
+                                  [{"SCRIPT_SCORE": {"order": "asc"}}], ["@timestamp", {"__script": "asc"}]])
+def test_a_sort_key_that_names_a_script_is_refused_and_never_sent(sort):
+    client = QueryES()
+    result = _query(_box(client), query=TERM, sort=sort)
+    assert result["status"] == "refused", result
+    assert "forbidden_construct" in json.dumps(result["data"]["error"]["reasons"])
+    assert client.calls == []
+
+
+def test_single_values_and_ordinary_order_and_sort_keys_are_sent():
+    client = QueryES()
+    aggs = {"t": {"terms": {"field": "a", "missing": "N/A", "execution_hint": "map", "value_type": "string",
+                            "shard_min_doc_count": 1, "show_term_doc_count_error": True,
+                            "order": [{"_count": "desc"}, {"_key": "asc"}]},
+                  "aggs": {"script_count": {"cardinality": {"field": "b"}}}},
+            "m": {"multi_terms": {"terms": [{"field": "a", "missing": "x"}, {"field": "b", "missing": 0}],
+                                  "order": {"script_count": "desc"}},
+                  "aggs": {"script_count": {"cardinality": {"field": "c"}}}}}
+    sort = [{"powershell.file.script_block_text": "asc"}, "_score"]
+    result = _query(_box(client), size=5, aggs=aggs, sort=sort, query=TERM)
+    assert result["status"] == "complete", result
+    [(_target, body)] = client.calls
+    assert body["aggs"] == aggs and body["sort"] == sort
+
+
+def test_the_es_client_refuses_a_script_sort_whoever_wrote_it():
+    seen = []
+    client = ElasticClient(Settings(es_url="http://es.invalid"),
+                           transport=httpx.MockTransport(lambda request: seen.append(request) or httpx.Response(200)))
+    with pytest.raises(WriteAttemptBlocked):
+        client.search("net-a", {"query": {"match_all": {}}, "sort": [{"_script": {"type": "number"}}]})
+    assert seen == []
+
+
+# ---- the clamps: what the model cannot widen ------------------------------------------------------------------------
+
+RUNTIME = {"x": {"type": "keyword", "script": {"source": "emit('a')"}}}
+
+
+@pytest.mark.parametrize("arguments", [
+    {"query": {"bool": {"filter": [TERM], "runtime_mappings": RUNTIME}}},
+    {"query": {"constant_score": {"filter": TERM, "runtime_mappings": RUNTIME}}},
+    {"size": 0, "aggs": {"t": {"terms": {"field": "x", "runtime_mappings": RUNTIME}}}},
+    {"query": {"template": {"id": "stored-template", "params": {}}}},
+    {"query": {"bool": {"filter": [TERM], "search_template": {"id": "t"}}}},
+    {"query": {"bool": {"filter": [{"stored_script": {"id": "s"}}]}}},
+    {"query": {"match": {"a": {"query": "x", "lang": "painless"}}}},
+    {"query": TERM, "runtime_mappings": RUNTIME},
+    {"query": TERM, "script_fields": {"x": {"script": "1"}}},
+    {"query": TERM, "stored_fields": ["*"]},
+    {"query": TERM, "docvalue_fields": ["a"]},
+    {"query": TERM, "track_total_hits": True},
+    {"query": TERM, "timeout": "1h"},
+    {"query": TERM, "terminate_after": 0},
+    {"query": TERM, "index": "other-index"},
+    {"query": TERM, "indices_boost": [{"other-index": 2}]},
+    {"query": TERM, "pit": {"id": "x"}},
+    {"query": TERM, "search_after": [1]},
+    {"query": TERM, "size": -1},
+    {"query": TERM, "sort": [{"a": "asc"}, {"b": "asc"}, {"c": "asc"}, {"d": "asc"}]},
+])
+def test_a_query_that_would_widen_or_script_the_search_is_refused_and_never_sent(arguments):
+    client = QueryES()
+    result = _query(_box(client), **arguments)
+    assert result["status"] == "refused", result
+    assert client.calls == []
+
+
+@pytest.mark.parametrize("query", [
+    {"query_string": {"query": "a:x", "rewrite": ["constant_score"]}},
+    {"query_string": {"query": "a:x", "rewrite": {"x": 1}}},
+    {"match": {"a": {"query": "x", "fuzzy_rewrite": {"x": 1}}}},
+    {"prefix": {"a": {"value": "x", "rewrite": ["constant_score"]}}},
+])
+def test_a_rewrite_that_is_not_one_value_is_refused_never_a_validator_failure(query):
+    with pytest.raises(aq.QueryRefused) as refused:
+        aq.validate_es_query(query, None, None, 1, None, window_seconds=3600)
+    assert refused.value.code in ("rewrite_not_allowed", "bad_shape")
+
+
+@pytest.mark.parametrize("order", ["_script", "script", "ASC", 1])
+def test_a_composite_source_orders_asc_or_desc_only(order):
+    aggs = {"c": {"composite": {"sources": [{"s": {"terms": {"field": "a", "order": order}}}]}}}
+    with pytest.raises(aq.QueryRefused) as refused:
+        aq.validate_es_query(None, aggs, None, 0, None, window_seconds=3600)
+    assert refused.value.code == "bad_shape" and refused.value.path.endswith(".order")
+    aq.validate_es_query(None, {"c": {"composite": {"sources": [{"s": {"terms": {"field": "a", "order": "desc"}}}]}}},
+                         None, 0, None, window_seconds=3600)

@@ -100,7 +100,12 @@ class TransientFailure(Exception):
 
 
 def estimate_tokens(text: str) -> int:
-    return int(len(text) / CHARS_PER_TOKEN) + 8
+    return estimate_tokens_of_length(len(text))
+
+
+def estimate_tokens_of_length(chars: int) -> int:
+    """estimate_tokens of a text `chars` characters long."""
+    return int(chars / CHARS_PER_TOKEN) + 8
 
 
 # the documented API root for providers that have one; any other provider needs AGENT_BASE_URL

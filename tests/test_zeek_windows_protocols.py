@@ -8,7 +8,6 @@ shipper rewrites, what each shipper does not index, credentials, identity at vol
 values.
 """
 import json
-import time
 
 import pytest
 
@@ -23,6 +22,7 @@ from romulus.evidence.zeek_catalog import (
     lookup_log,
 )
 from romulus.evidence.zeek_credentials import LDAP_FILTER_WITHHELD
+from tests.cost_support import LINEAR_16X, LINEAR_64X, ZEEK_256KB_PASSES, growth, relative_cost
 from tests.fixtures import zeek_logs as zl
 
 FAMILIES = {"smb_tx", "rpc_tx", "kerberos_tx", "ntlm_tx", "remote_session", "ldap_tx", "address_assignment",
@@ -137,13 +137,10 @@ def test_a_long_smb_cmd_burst_keeps_every_command_and_takes_linear_time():
     for shape in ("malcolm", "elastic"):
         events, skips, errors = normalize_hits(burst(5000, shape))
         assert (skips, errors) == ({}, []) and len({e.id for e in events}) == 5000, shape
-    timings = []
-    for n in (2000, 8000):
-        hits = burst(n, "malcolm")
-        start = time.perf_counter()
-        normalize_hits(hits)
-        timings.append(time.perf_counter() - start)
-    assert timings[1] <= 8 * timings[0], timings              # linear is 4x; quadratic would be 16x
+    small, large = burst(500, "malcolm"), burst(8000, "malcolm")
+    # sixteen times the burst: quadratic work would grow 256-fold
+    ratio = growth(lambda: normalize_hits(small), lambda: normalize_hits(large), limit=LINEAR_16X)
+    assert ratio <= LINEAR_16X, round(ratio, 1)
     # the same burst shipped twice merges copy by copy, keeping both raw records
     hits = burst(200, "malcolm")
     events, skips, _ = normalize_hits(hits + [{**h, "_index": "arkime_sessions3-x"} for h in hits])
@@ -519,48 +516,46 @@ def test_text_a_sensor_could_not_decode_is_typed_as_written():
 # ---- linear time on adversarial values -------------------------------------------------------------------------------
 
 N = 256 * 1024
+# Each 256 KB value is timed against the same value built at a sixty-fourth of the size, in the same process: quadratic
+# work grows 4096-fold, far above linear growth, however busy the machine is. (The LDAP filter scanner is also measured
+# on its own text, where a record's fixed cost cannot hide a quadratic term: test_zeek_credentials.)
+SMALL = N // 64
 
 
-def _fields():
-    """(row, columns) of a 256 KB adversarial value in every typed column the Windows-protocol steps scan."""
-    yield zl.SMB_FILES, {"path": "\\" * N}
-    yield zl.SMB_FILES, {"path": "\\\\" + "a\\\\" * (N // 3), "name": "\\\\" * (N // 2)}
-    yield zl.SMB_CMD, {"tree": "\\a" * (N // 2), "version": "9" * N, "command": "SMB::" * (N // 5)}
-    yield zl.DCE_RPC, {"endpoint": "unknown-" + "a" * N, "operation": "unknown-" + "1" * N}
-    yield zl.DCE_RPC, {"endpoint": "unknown-" + "-" * N, "operation": "x" * N}
-    yield zl.KERBEROS, {"client": "/" * N, "cipher": "unknown-" + "9" * N, "error_msg": "KDC_ERR_" * (N // 8)}
-    yield zl.KERBEROS, {"client": "a/" * (N // 2), "service": "b/" * (N // 2)}
-    yield zl.NTLM, {"hostname": "." * N, "username": "a\\" * (N // 2), "domainname": "." * N}
-    yield zl.RDP, {"client_build": "RDP " * (N // 4), "client_channels": ["c"] * (N // 8)}
-    yield zl.LDAP, {"opcode": "bind simple" * (N // 11), "argument": "a" * N}
-    yield zl.LDAP_61, {"opcodes": ["bind sasl"] * (N // 10), "arguments": ["PLAIN"] * (N // 6)}
-    for search in ("(userpassword" * (N // 13), "pass" * (N // 4), "(userPassword=" + "a" * N,
-                   "userpassword;" * (N // 13), "(" * N, "1.2.840.113556.1.4." * (N // 19), "unicodepwd" * (N // 10),
-                   ";" * N, "(userPassword=*" * (N // 15)):
+def _fields(n: int = N):
+    """(row, columns) of an adversarial value of about `n` characters (256 KB by default) in every typed column the
+    Windows-protocol steps scan."""
+    yield zl.SMB_FILES, {"path": "\\" * n}
+    yield zl.SMB_FILES, {"path": "\\\\" + "a\\\\" * (n // 3), "name": "\\\\" * (n // 2)}
+    yield zl.SMB_CMD, {"tree": "\\a" * (n // 2), "version": "9" * n, "command": "SMB::" * (n // 5)}
+    yield zl.DCE_RPC, {"endpoint": "unknown-" + "a" * n, "operation": "unknown-" + "1" * n}
+    yield zl.DCE_RPC, {"endpoint": "unknown-" + "-" * n, "operation": "x" * n}
+    yield zl.KERBEROS, {"client": "/" * n, "cipher": "unknown-" + "9" * n, "error_msg": "KDC_ERR_" * (n // 8)}
+    yield zl.KERBEROS, {"client": "a/" * (n // 2), "service": "b/" * (n // 2)}
+    yield zl.NTLM, {"hostname": "." * n, "username": "a\\" * (n // 2), "domainname": "." * n}
+    yield zl.RDP, {"client_build": "RDP " * (n // 4), "client_channels": ["c"] * (n // 8)}
+    yield zl.LDAP, {"opcode": "bind simple" * (n // 11), "argument": "a" * n}
+    yield zl.LDAP_61, {"opcodes": ["bind sasl"] * (n // 10), "arguments": ["PLAIN"] * (n // 6)}
+    for search in ("(userpassword" * (n // 13), "pass" * (n // 4), "(userPassword=" + "a" * n,
+                   "userpassword;" * (n // 13), "(" * n, "1.2.840.113556.1.4." * (n // 19), "unicodepwd" * (n // 10),
+                   ";" * n, "(userPassword=*" * (n // 15)):
         yield zl.LDAP_SEARCH, {"filter": search}
-    yield zl.LDAP_SEARCH, {"attributes": ["a"] * (N // 4)}
-    yield zl.DHCP, {"msg_types": ["ACK"] * (N // 4), "msg_orig": ["10.0.0.1"] * (N // 16)}
-    yield zl.KNOWN_SERVICES, {"service": ["SPICY_KRB_TCP"] * (N // 16)}
+    yield zl.LDAP_SEARCH, {"attributes": ["a"] * (n // 4)}
+    yield zl.DHCP, {"msg_types": ["ACK"] * (n // 4), "msg_orig": ["10.0.0.1"] * (n // 16)}
+    yield zl.KNOWN_SERVICES, {"service": ["SPICY_KRB_TCP"] * (n // 16)}
 
 
-def _time(fn) -> float:
-    best = float("inf")
-    for _ in range(3):
-        start = time.perf_counter()
-        fn()
-        best = min(best, time.perf_counter() - start)
-        if best < 0.05:
-            break
-    return best
-
-
-@pytest.mark.parametrize("row,columns", list(_fields()),
+@pytest.mark.parametrize("row,columns,small", [(row, columns, small) for (row, columns), (_, small)
+                                                in zip(_fields(), _fields(SMALL), strict=True)],
                          ids=[f"{row.log}-{i}" for i, (row, _) in enumerate(_fields())])
-def test_an_adversarial_256_kb_value_is_normalized_in_linear_time(row, columns):
-    h = zl.plain(row.with_(**columns), "big")
+def test_an_adversarial_256_kb_value_is_normalized_in_linear_time(row, columns, small):
+    h, little = (zl.plain(row.with_(**values), "big") for values in (columns, small))
     event = normalize_plain_zeek(h, sensor=zl.SENSOR)
     assert json.dumps(event.model_dump(mode="json"))
-    # the 50 ms the other analyzer logs are given, scaled for the lists' own typing (a list of 65,536 items is typed
-    # item by item, linearly)
-    limit = 0.1 if any(isinstance(value, list) for value in columns.values()) else 0.05
-    assert _time(lambda: normalize_plain_zeek(h, sensor=zl.SENSOR)) < limit, (row.log, list(columns))
+    ratio = growth(lambda: normalize_plain_zeek(little, sensor=zl.SENSOR),
+                   lambda: normalize_plain_zeek(h, sensor=zl.SENSOR), limit=LINEAR_64X)
+    # and the 256 KB record's own cost against a reference pass in this process: linear work too slow for its size
+    # fails here, however busy the machine is
+    passes = relative_cost(lambda: normalize_plain_zeek(h, sensor=zl.SENSOR), limit=ZEEK_256KB_PASSES)
+    assert passes <= ZEEK_256KB_PASSES, (round(passes, 2), round(ratio, 1))
+    assert ratio <= LINEAR_64X, (row.log, list(columns), round(ratio, 1))
