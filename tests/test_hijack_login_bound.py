@@ -833,3 +833,64 @@ def test_an_own_elevation_file_whose_login_sessions_were_not_all_read_is_not_rol
                                                    "app01|alice|/home/alice/run3/z.sh"]
     assert all(any("login-session runs" in note for note in m.notes) for m in failed)
     assert "login_runs_disk" in limits and "not reported" in limits["login_runs_disk"].text
+
+
+def test_a_read_failing_part_way_through_many_files_keeps_every_file_read_before_it(tmp_path):
+    """Finalize reads the login series file by file; when the read fails part way, every file read before the failure
+    gives the finding it gives with no failure, and every later file is judged from the series held in memory, says
+    so, and is still published when a series in memory runs it."""
+    import sqlite3
+
+    from romulus.detect.bounded import StateBudget
+
+    hosts = ("web1", "web10", "web1é", "db")
+    paths = ("/srv/a.sh", "/srv/a.sh-old", "/opt/über.sh")
+
+    def probe(fail_after: int | None, spill_dir):
+        rng = random.Random(7)
+        ev = _Events(95)
+        rule = NonRootWriteRootExecutedFile()
+        rule.files.hot_size = rule.login_runs.hot_size = 4
+        rule.spill_dir = spill_dir
+        rule.budget = StateBudget(spill_dir, disk_total=2**40, reserve=0)
+        t = T0
+        staged: dict[str, TypedEvent] = {}
+        for _ in range(10):
+            batch = []
+            for host in rng.sample(hosts, 3):
+                path = rng.choice(paths)
+                t += timedelta(seconds=30)
+                batch.append(_exec(ev, t, host, "bt-1", ["tee", "-a", path], "/usr/bin/tee", "33", ses=3, pid=100,
+                                   ppid=99, cwd="/var/www/html"))
+                for ses in rng.sample(range(10, 60), 3):
+                    t += timedelta(seconds=1)
+                    batch.append(_exec(ev, t, host, "bt-1", [path], path, "0", auid="1000", ses=ses,
+                                       pid=200 + ses, ppid=199, cwd="/root"))
+            rule.consume(batch)
+            staged.update({e.id: e for e in rule.drain_staged()})
+        assert rule.login_runs.on_disk > 20
+        if fail_after is not None:
+            original = rule.login_runs._rows
+
+            def rows(sql):
+                for n, row in enumerate(original(sql)):
+                    if n == fail_after:
+                        raise sqlite3.OperationalError("disk I/O error")
+                    yield row
+
+            rule.login_runs._rows = rows
+        rule.bind_loader(lambda ids: [staged[i] for i in ids if i in staged])
+        findings = [_shape(m) for m in rule.finalize()]
+        limits = dict(rule.limits)
+        rule.close_spill()
+        return findings, limits
+
+    reference, calm = probe(None, tmp_path / "calm")
+    assert calm == {} and len(reference) > 4
+    failed, limits = probe(len(reference) * 2, tmp_path / "failed")
+    assert "login_runs_disk" in limits
+    noted = [any("login-session runs" in n for n in m["notes"]) for m in failed]
+    first = noted.index(True)
+    assert first > 0 and all(noted[first:])
+    assert failed[:first] == reference[:first]
+    assert {m["group_key"] for m in failed} <= {m["group_key"] for m in reference}

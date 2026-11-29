@@ -402,6 +402,7 @@ class NonRootWriteRootExecutedFile(Playbook):
         # Why the login-session store can no longer be trusted ("" while it can): once a read or write of it failed,
         # only the series it holds in memory are used, and a new session's series is held with its file.
         self._login_lost = ""
+        self._login_unread = False      # series it held on disk then were not read
         # (host, audit session id) and (host, pid) -> entries whose last element is the record's boot id
         self.sessions = KeyedStore(self, "hijack_sessions", self.HOT)
         self.session_pids = KeyedStore(self, "hijack_session_pids", self.HOT)
@@ -449,6 +450,9 @@ class NonRootWriteRootExecutedFile(Playbook):
         read. Every record is still evaluated."""
         if not self._login_lost:
             self._login_lost = str(reason) or type(reason).__name__
+        if not self.login_runs.on_disk:
+            return                  # every series it holds is in memory: nothing goes unread
+        self._login_unread = True
         self.note_limit("login_runs_disk", f"reading or writing the login-session store failed ({self._login_lost}); "
                                            "root runs in login sessions held on disk were not read, so a file's run "
                                            "counts are lower bounds, its lane may be lower than the telemetry shows, "
@@ -716,8 +720,8 @@ class NonRootWriteRootExecutedFile(Playbook):
                         series = self.login_runs.setdefault(lkey, lambda: _Series(detail=detail), note=False)
                     except _LOGIN_STORE_ERRORS as exc:
                         self._login_failed(exc)
-                if self._login_lost:
-                    series = self.login_runs.hot.get(lkey)
+                if self._login_lost and lkey in self.login_runs.hot:
+                    series = self.login_runs.get(lkey)      # held in memory: no read of the disk
             if series is None:
                 series = state.runs.setdefault(executor, _Series(detail=detail))
             forms = list(dict.fromkeys(form for _path, form in items))
@@ -888,7 +892,7 @@ class NonRootWriteRootExecutedFile(Playbook):
             self._finalizing = (key, login(key))
             # The file's login-session series could not all be read: its findings say so, and one that looks like
             # the writer's own elevation is published on its own (an unread session may be another account's).
-            unread = bool(self._login_lost)
+            unread = self._login_unread
             for account in sorted(by_account):
                 actors = sorted(by_account[account], key=lambda w: (w.ts, w.event_id))
                 before = len(out)
