@@ -970,3 +970,24 @@ def test_mission_scale_refusals_stay_exactly_counted_with_bounded_kept_rows(monk
     [rest] = [note for note in roll.notes if "further script(s)" in note]
     assert rest.startswith("2291 further script(s)") and "1995 followed a 2xx write to its own path" in rest
     assert "296 rest on a command in a query parameter alone" in rest
+
+
+def test_held_and_refused_writes_past_five_are_one_exact_group(monkeypatch):
+    """Held and refused writes that pass five only together are one group, counted exactly, and a refused script's
+    client that a held one shares is counted once."""
+    again = [req(60, "/uploads/x.jsp", method="PUT", status=201, src="203.0.113.1"),
+             req(60.1, "/uploads/x.jsp", src="203.0.113.1")]
+    events = history() + put_scan(7) + again
+    _refuse_singles(monkeypatch)
+    rule = _TinyHot()
+    out, held = run_on(rule, events)
+    clean(out)
+    assert held == 0 and rule.capped == 4
+    [roll] = out
+    assert roll.proposed_lane == "high" and "at least" not in roll.claim
+    assert "8 distinct scripts" in roll.claim and "7 different clients" in roll.claim
+    assert set(named_in(roll)) == {f"/uploads/w{a:04d}.jsp" for a in range(7)} | {"/uploads/x.jsp"}
+    assert not any("further script(s)" in note for note in roll.notes)
+    monkeypatch.undo()
+    [whole], _held = run_on(_LargeHot(), events)
+    assert "8 distinct scripts" in whole.claim and "7 different clients" in whole.claim
