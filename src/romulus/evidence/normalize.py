@@ -103,9 +103,9 @@ from romulus.evidence.syslog_relay import (
     alert_content_key,
     alert_identity,
     alert_sender_attestation,
-    alert_shaped,
     alert_skip_reason,
     eve_shaped,
+    foreign_alert_shaped,
     is_relay_syslog,
     parse_relay_alert,
     peer_is_host_address,
@@ -4015,6 +4015,10 @@ def _relay_events(hit: dict, alerts: list[tuple[dict, RelayLine, object]], contr
         raise TextSkip("text line too long: syslog relay")
     if len(program) > MAX_PROGRAM_CHARS:
         raise Skip(_relay_reason(program, "program name too long"))
+    if eve_shaped(line.body):
+        # a sensor's JSON event log sent through syslog, under whatever program name its output was given: any of
+        # its record types, none of them read here
+        raise AlertLineSkip(EVE_OVER_SYSLOG, _EVE_FAMILIES)
     if program.lower() in ALERT_PROGRAMS:
         # the syslog output's line, else the alert file's line (time and "[**]" markers) a site relays instead
         parsed = parse_relay_alert(line.body) or parse_service("suricata-fastlog", line.body)
@@ -4024,9 +4028,6 @@ def _relay_events(hit: dict, alerts: list[tuple[dict, RelayLine, object]], contr
         untyped = alert_skip_reason(line.body)
         if untyped is not None:
             raise AlertLineSkip(untyped)
-        if eve_shaped(line.body):
-            # the sensor's JSON event log sent through syslog: any of its record types, none of them read here
-            raise AlertLineSkip(EVE_OVER_SYSLOG, _EVE_FAMILIES)
         raise Skip(_relay_reason(program, "not an alert line"))
     if program == "audit":
         # the journal rules read this identifier as journald's copy of an audit record another dataset holds; a
@@ -4052,13 +4053,14 @@ def _relay_events(hit: dict, alerts: list[tuple[dict, RelayLine, object]], contr
             events = _program_events(view, program, line.body, origin, journal={},
                                      pid=(line.pid, f"{nid}:pid") if line.pid is not None else None)
         except Skip as refused:
-            if alert_shaped(line.body):
+            if foreign_alert_shaped(line.body):
                 raise AlertLineSkip(OTHER_PROGRAM_ALERT) from refused
             raise Skip(_relay_reason(program, refused.reason)) from refused
         if not events:
-            if alert_shaped(line.body):
-                # another IDS's alert line (or a line that carries one): no reader types it under this program, and
-                # it must never read as a program line that could hide nothing
+            if foreign_alert_shaped(line.body):
+                # another IDS's alert line: no reader types it under this program, and it must never read as a
+                # program line that could hide nothing (a clock time in brackets or a quoted alert mid-line is not
+                # one, and stays counted under its program)
                 raise AlertLineSkip(OTHER_PROGRAM_ALERT) from first
             detail = service_skip_reason(program, line.body) or (
                 None if _GENERIC_IDENTIFIER_SKIP.fullmatch(first.reason) else first.reason)

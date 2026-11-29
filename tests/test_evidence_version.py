@@ -116,7 +116,7 @@ PINNED_EVIDENCE = {9: "4e9103b2e1eab468361e1cde83127dd13cd5d87a4c7a0926ac35cf211
                    # gave (tested against it), and relayed lines take their host identity, source address and alert
                    # identity as evidence.syslog_relay documents, under the relay producers' own versions
                    # (syslog-relay, suricata-syslog): no record of an existing source normalizes differently.
-                   21: "7f9289dce48328db7cd7c512b74047882bb5e9432459e43493dbe487868a489d"}
+                   21: "9e5c3efba8107ec51b8b4daf01305232ed9e96370ae5bee0ed34c32a24c22929"}
 WINDOWS_EVIDENCE_FILES = ("community.py", "windows.py", "windows_catalog.py", "windows_reassembly.py", "rpc_catalog.py")
 PINNED_WINDOWS = {
     # A record's host addresses stand beside its stable source identifier, so clones that share the identifier
@@ -190,9 +190,9 @@ ARKIME_EVIDENCE_FILES = ("normalize.py", "arkime_protocols.py", "raw_scrub.py", 
 # Windows records on a network target.
 # Nor does the reading of relayed syslog documents, which no EVE or Arkime record is.
 # Nor does the linear sudo reader, nor what the dispatcher does with relayed lines.
-PINNED_SURICATA = {"suricata-eve@2": "b9abe69c8416501b87698e4379d852c23a6d409521a831b0a9c6f0f905c0cda8",
+PINNED_SURICATA = {"suricata-eve@2": "ad8e4588bd5b33ea2788b75eed2fab2e91372ddbe1bf6208985d7cb8fd73c437",
                    "suricata-eve@1": "8aba0c3bbb2061eef70c0c9dd77e5ab49a42bbed9a68b01ba4b4eeffad181e38"}
-PINNED_ARKIME = {"arkime@1": "a234f254e3405abd0c6cd0ae6403a8ad7e6c271ebcf3a0c0688a44770765f530"}
+PINNED_ARKIME = {"arkime@1": "6fd2d989863b9b01d8f87f23c36b119689080b034ed7406728a69ed07fd92486"}
 
 
 # The packet stage's normalizer: HTTP bodies rebuilt by TShark -> http_body events, and TCP connections rebuilt
@@ -333,7 +333,7 @@ RELAY_ALERT_EVIDENCE_FILES = ("syslog_relay.py", "normalize.py", "linux_service_
 # file's form or an unread alert form is no longer a notice, and each alert says whether its sender is an alert feed.
 # (Version 2 has not been released: its digest also holds the sender attestation's reason, the line's source address
 # and the unread forms counted as alerts not typed.)
-PINNED_RELAY_ALERT = {"suricata-syslog@2": "4fc4eca62c6dc89bf4845f10091aa891e37ba2d0619859605d6753f5e4ed4199",
+PINNED_RELAY_ALERT = {"suricata-syslog@2": "c021c572e068d437497bc07344b4caee068bb694817a6a995e01ac92999cf957",
                       "suricata-syslog@1": "4752e7474bd9ef8920748911e8806a1af73ba84f138828895381b030717983d9"}
 
 

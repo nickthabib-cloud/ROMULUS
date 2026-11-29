@@ -232,7 +232,6 @@ def test_a_sensors_own_notices_are_not_alerts_and_poison_nothing(line):
     "Alert: [1:2000001:3] TEST made-up signature from 203.0.113.9 to 192.0.2.20",
     "  [**] [1:2000001:3] TEST made-up signature [**] {TCP} 203.0.113.9:1 -> 192.0.2.20:2",
     "TEST made-up signature [Classification: Made Up] [Priority: 1] {TCP} 203.0.113.9:1 -> 192.0.2.20:2",
-    '{"event_type":"alert","alert":{"signature":"TEST"}} [Priority: 1]',
     "11/18/2024-14:00:03.123456  [**] [1:2000001:3] TEST made-up [**] [Classification: x] [Priority: 1] {TCP} bad",
 ])
 def test_an_alert_shaped_line_in_a_form_no_reader_types_is_never_read_as_a_notice(line):
@@ -268,8 +267,18 @@ UNTYPED_FORMS = {
     "eve_json": ("suricata", EVE_LINE, EVE_OVER_SYSLOG, "net.suricata_alert_stack"),
     "eve_json_dns_rule": ("suricata", EVE_LINE.replace('"alert"', '"dns"', 1), EVE_OVER_SYSLOG,
                           "net.dns_tunnel_shape"),
+    # the forms Suricata's documented syslog output and real transports give the same record
+    "eve_cee_cookie": ("suricata", "@cee: " + EVE_LINE, EVE_OVER_SYSLOG, "net.suricata_alert_stack"),
+    "eve_byte_order_mark": ("suricata", "\ufeff" + EVE_LINE, EVE_OVER_SYSLOG, "net.suricata_alert_stack"),
+    "eve_escaped_tab": ("suricata", "#011" + EVE_LINE, EVE_OVER_SYSLOG, "net.suricata_alert_stack"),
+    "eve_cut_by_a_size_limit": ("suricata", EVE_LINE[:150], EVE_OVER_SYSLOG, "net.dns_tunnel_shape"),
+    "eve_under_its_own_identity": ("suricata-eve", "@cee:" + EVE_LINE, EVE_OVER_SYSLOG, "net.dns_tunnel_shape"),
     # another IDS's syslog alert output: the very line, under a program whose alerts no reader types
     "other_program": ("snort", rf.alert_line(prio=1), OTHER_PROGRAM_ALERT, "net.suricata_alert_stack"),
+    "other_program_portless": ("snort", "[1:2000001:3] TEST made-up signature {ICMP} 203.0.113.9 -> 192.0.2.20",
+                               OTHER_PROGRAM_ALERT, "net.suricata_alert_stack"),
+    "other_program_marked": ("snort", "[**] " + rf.alert_line(prio=1), OTHER_PROGRAM_ALERT,
+                             "net.suricata_alert_stack"),
 }
 
 
@@ -317,6 +326,33 @@ def test_an_alert_line_under_another_program_is_never_an_alert_and_never_reads_a
     assert cells and {row["state"] for row in cells} == {"evaluated_partial"}
     assert OTHER_PROGRAM_ALERT in str([row["detail"] for row in cells if row["target"] == rf.SYSLOG_INDEX])
     assert not _stack(result)
+
+
+@pytest.mark.parametrize("program,body", [
+    ("made-up-daemon", "[12:34:56] worker started"),
+    ("nginx", "upstream timed out [12:00:01] while reading response header"),
+    ("made-up-daemon", "[1:2:3] step one of three"),
+    ("made-up-daemon", "job [10:20:30] moved 192.0.2.1 -> 192.0.2.2"),
+    ("made-up-daemon", "operator note: saw [1:2000001:3] TEST quoted alert [Classification: x] [Priority: 1] today"),
+    ("made-up-daemon", "[**] restarting [**]"),
+])
+def test_clock_times_and_quoted_alerts_in_ordinary_lines_stay_lines_of_their_program(tmp_path, program, body):
+    """A bracketed clock time, a numbered step or an alert quoted in the middle of a line is ordinary syslog: the
+    line is counted under its program, no reason says an alert-shaped line was seen, and no alert cell is partial
+    for it."""
+    assert _CLOCK_REASON_PREFIX
+    fed: dict = {}
+    events, skips, errors = normalize_hits([rf.relay_doc(program, body)], skip_families=fed)
+    assert not events and not errors and not fed
+    assert skips == {f"relayed syslog program {program!r} is not normalized": 1}
+    assert sw.Sweep._unsupported_skips(skips) == {}
+    result = rf.run_sweep(tmp_path, {rf.SYSLOG_INDEX: [rf.relay_doc(program, body)]},
+                          {rf.SYSLOG_INDEX: _contracts()[rf.SYSLOG_INDEX]})
+    states = {row["state"] for row in result["cells"] if row["rule_id"] == "net.suricata_alert_stack"}
+    assert "evaluated_partial" not in states and not result["partial"]
+
+
+_CLOCK_REASON_PREFIX = OTHER_PROGRAM_ALERT
 
 
 # ------------------------------------------------------------------------------------------------ one alert, one event
@@ -549,10 +585,13 @@ def test_the_alert_rules_fire_once_on_relayed_alerts_indexed_twice(tmp_path, mon
     # index's caveat and the claim says the sensors' own feed holds the same lines; read first from the feed, the
     # cited lines are the feed's and nothing needs saying.
     if order == "syslog_first":
-        assert "the same lines are also in a sensor's own alert feed, which attests them" in finding["claim"]
-        assert "does not show to be an alert feed:" not in finding["claim"]
+        cited = len(finding["event_ids"])
+        assert (f"{cited} of the {cited} cited line(s) relayed from a general syslog sender are also in a sensor's "
+                f"own alert feed, which attests those.") in finding["claim"]
+        assert "do not show that the IDS engine wrote them" not in finding["claim"]
     else:
         assert "alert feed" not in finding["claim"]
+
     assert "Suricata raised 7 'Made Up Classification' alert(s)" in finding["claim"]
     assert "across 6 distinct signature(s) for traffic from 203.0.113.9 to 192.0.2.20" in finding["claim"]
     cells = {(row["rule_id"], row["target"]): row for row in result["cells"] if row["partition"] == "window"}
@@ -581,6 +620,33 @@ def test_the_alert_rules_fire_once_on_relayed_alerts_indexed_twice(tmp_path, mon
               and row["target"] == second and (row["detail"] or {}).get("relayed_alert_copies")]
     assert sum(row["detail"]["relayed_alert_copies"] for row in copied) == 7
     assert {row["state"] for row in copied} == {"evaluated_complete"}
+
+
+@pytest.mark.parametrize("order", ["syslog_first", "alerts_first"])
+def test_only_the_cited_lines_a_feed_copy_repeats_are_said_to_be_attested(tmp_path, order):
+    """Three alert lines in the general index, of which the sensor's own feed holds one. Read first from the general
+    index, the claim says one of the three cited lines is attested by the feed and gives the reason for the other
+    two; it never says all are. Read first from the feed, the feed's line is cited as it is and the two other lines
+    carry their own statement."""
+    lines = [rf.alert_line(2000001 + n, prio=1, src=f"203.0.113.9:{4000 + n}") for n in range(3)]
+    syslog = [rf.alert_doc(line, when=rf.T0 + timedelta(seconds=n), native_id=f"s{n}", index=rf.SYSLOG_INDEX,
+                           variant="text") for n, line in enumerate(lines)]
+    feed = [rf.alert_doc(lines[1], when=rf.T0 + timedelta(seconds=1), native_id="a1", index=rf.ALERT_INDEX)]
+    docs = ({rf.SYSLOG_INDEX: syslog, rf.ALERT_INDEX: feed} if order == "syslog_first"
+            else {rf.ALERT_INDEX: feed, rf.SYSLOG_INDEX: syslog})
+    result = rf.run_sweep(tmp_path, docs, _contracts())
+    [finding] = _stack(result)
+    assert finding["lane"] == "high" and "Suricata raised 3 " in finding["claim"]
+    assert result["stats"]["skips"][COPY_SKIP] == 1
+    if order == "syslog_first":
+        assert ("1 of the 3 cited line(s) relayed from a general syslog sender are also in a sensor's own alert "
+                "feed, which attests those. For the other 2, the records do not show that the IDS engine wrote "
+                "them") in finding["claim"]
+    else:
+        assert "These alerts are syslog lines relayed from a sender the source inventory does not show" in (
+            finding["claim"])
+        assert "Other alerts of this group are from an attested source." in finding["claim"]
+    assert "cited line(s) relayed" not in finding["claim"] or "3 of the 3" not in finding["claim"]
 
 
 @pytest.mark.parametrize("order", ["syslog_first", "alerts_first"])

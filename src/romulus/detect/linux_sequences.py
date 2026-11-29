@@ -1301,6 +1301,10 @@ class AlertThenHostExecution(LinuxSequence):
             return
         addresses = e.get("host.ip") or []
         addresses = [addresses] if isinstance(addresses, str) else addresses
+        if not addresses and e.has("log.source.address"):
+            # a relayed line whose source address was not taken for the host's own (it may be a forwarding relay's):
+            # this host has an address the records do not give it
+            self._address_withheld = getattr(self, "_address_withheld", 0) + 1
         for address in addresses:
             if ip := canon_ip(address):
                 if not getattr(self, "_address_index", False):
@@ -1333,6 +1337,14 @@ class AlertThenHostExecution(LinuxSequence):
         if unmapped:
             self.note_coverage("alert_host_unmapped",
                 f"{unmapped} inbound alert destination(s) had no unique observed host.ip mapping; host execution linkage was unresolved.")
+            withheld = getattr(self, "_address_withheld", 0)
+            if withheld:
+                # the mapping may be missing only because host records were relayed without an address of their
+                # own: the alerts' hosts were not searched for, which is no clean result
+                self.note_limit("host_address_withheld",
+                                f"{withheld} host record(s) were relayed through syslog without an address of their "
+                                f"own (the source inventory does not pair the relay's peer address with one host), "
+                                f"so {unmapped} inbound alert destination(s) could not be matched to a host")
         for host, signature in self.query(
                 "SELECT DISTINCT h.host,json_extract(a.data,'$.signature') FROM records a JOIN records h "
                 "ON h.role='address' AND h.key=a.key WHERE a.role='alert' AND "

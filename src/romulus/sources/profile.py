@@ -1203,7 +1203,7 @@ def _relay_profile(client, target: str, field_types: dict, notes: list[str]) -> 
                                "one machine (such as localhost): each is attributed to the address the relay "
                                "received it from, which this inventory does not list")
     detail["alert_senders"] = _relay_alert_senders(client, target, query, program_field, host_field, detail)
-    detail["shared_peers"] = _relay_shared_peers(client, target, query, field_types, host_field, detail)
+    detail["shared_peers"] = _relay_shared_peers(client, target, query, field_types, host_field, detail, notes)
     if aggs.get("programs") and not detail["programs_complete"] and detail["records"]:
         detail["notes"].append(f"program inventory incomplete (more than {RELAY_PROGRAM_LIMIT} programs, a program "
                                "name the exact field does not hold, or a partial answer)")
@@ -1273,38 +1273,63 @@ def _relay_alert_senders(client, target: str, query: dict, program_field, host_f
     return sorted(alert_hosts - other_hosts)
 
 
-RELAY_PEER_LIMIT = 500
+RELAY_PEER_PAGE_SIZE = 1000
+RELAY_PEER_PAGE_LIMIT = 200         # pages of (peer, header name) pairs read; past it the pairing is unknown
+RELAY_PEERS_UNKNOWN = ("syslog relay peer addresses are not paired with header host names ({why}): no relayed host "
+                       "record is given the relay's peer address as its own (host.ip), so alerts and connections to "
+                       "those hosts' addresses are not matched to them")
 
 
-def _relay_shared_peers(client, target: str, query: dict, field_types: dict, host_field, detail: dict):
+def _relay_shared_peers(client, target: str, query: dict, field_types: dict, host_field, detail: dict,
+                        notes: list[str] | None = None):
     """The peer addresses (the string `host`) that send under more than one header name: forwarding relays, whose
-    address is no one host's own. From one complete count of every peer with the header names it sends under; None
-    when the peer or the name cannot be counted exactly, the count is past its bound or partial: no peer address is
-    then taken for a host's own."""
+    address is no one host's own. Every (peer, header name) pair of the target is read, a page at a time, and the
+    names are compared as the normalizer reads them (lower case, no trailing dot, first label; a name that names no
+    one machine counts as a name of its own), so one machine spelled two ways is one. None when a pair field cannot
+    be counted exactly, an answer is partial or the page budget is spent: no peer address is then taken for a
+    host's own, and `notes` says so."""
     import ipaddress
 
+    from romulus.evidence.syslog_relay import header_host
+
+    def unknown(why: str):
+        if notes is not None:
+            notes.append(RELAY_PEERS_UNKNOWN.format(why=why))
+
     peer_field = relay_exact_field(field_types, "host")
-    if peer_field is None or host_field is None or detail["records"] is None:
-        return None
-    try:
-        response = client.search(target, {"size": 0, "track_total_hits": False, "query": query, "aggs": {
-            "peers": {"terms": {"field": peer_field, "size": RELAY_PEER_LIMIT},
-                      "aggs": {"names": {"terms": {"field": host_field, "size": 2}}}}}})
-    except SourceError:
-        return None
-    agg = (response.get("aggregations") or {}).get("peers") or {}
-    if (response.get("timed_out") or response.get("terminated_early") or (response.get("_shards") or {}).get("failed")
-            or "buckets" not in agg or agg.get("sum_other_doc_count") or agg.get("doc_count_error_upper_bound")):
-        return None
-    shared = set()
-    for bucket in agg["buckets"]:
-        names = (bucket.get("names") or {})
-        if len(names.get("buckets") or []) > 1 or names.get("sum_other_doc_count"):
+    if "host" not in field_types:
+        return []                          # the relay indexes no peer address: none is typed, none is shared
+    if peer_field is None or host_field is None:
+        return unknown("the peer address or the header name has no exact field to count by")
+    if detail["records"] is None:
+        return unknown("the record count is unknown")
+    names: dict[str, set] = {}
+    after = None
+    for _page in range(RELAY_PEER_PAGE_LIMIT):
+        composite = {"size": RELAY_PEER_PAGE_SIZE, "sources": [{"peer": {"terms": {"field": peer_field}}},
+                                                               {"name": {"terms": {"field": host_field}}}]}
+        if after is not None:
+            composite["after"] = after
+        try:
+            response = client.search(target, {"size": 0, "track_total_hits": False, "query": query,
+                                              "aggs": {"pairs": {"composite": composite}}})
+        except SourceError as error:
+            return unknown(f"the source refused the count: {error}"[:200])
+        agg = (response.get("aggregations") or {}).get("pairs") or {}
+        if (response.get("timed_out") or response.get("terminated_early")
+                or (response.get("_shards") or {}).get("failed") or "buckets" not in agg):
+            return unknown("the source answered in part")
+        for bucket in agg["buckets"]:
+            key = bucket.get("key") if isinstance(bucket.get("key"), dict) else {}
             try:
-                shared.add(str(ipaddress.ip_address(str(bucket.get("key")).strip())))
+                peer = str(ipaddress.ip_address(str(key.get("peer")).strip()))
             except ValueError:
                 continue                    # not an address: the normalizer types no address from it either
-    return sorted(shared)
+            names.setdefault(peer, set()).add(header_host(key.get("name")) or "")
+        after = agg.get("after_key")
+        if not after or not agg["buckets"]:
+            return sorted(peer for peer, seen in names.items() if len(seen) > 1)
+    return unknown(f"more than {RELAY_PEER_PAGE_SIZE * RELAY_PEER_PAGE_LIMIT:,} peer and name pairs")
 
 
 def mixed_text_query(fields) -> dict:

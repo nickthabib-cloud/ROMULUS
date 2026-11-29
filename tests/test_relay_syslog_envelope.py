@@ -386,6 +386,29 @@ def test_the_peer_address_is_a_hosts_own_only_when_the_inventory_pairs_it_with_o
     assert PEER_HOST_CAVEAT in event.caveats and "a relay forwarding several machines" in PEER_HOST_CAVEAT
 
 
+def test_an_alert_to_a_host_whose_address_was_withheld_leaves_the_alert_to_host_rule_partial(tmp_path):
+    """Host records relayed without an address of their own cannot be matched to an inbound alert's destination.
+    The rule that joins alerts to host execution says so on its coverage and is partial; with the pairing known the
+    same records give the hosts their addresses and nothing is withheld."""
+    from romulus.sources.profile import contract_from_types
+
+    # (the rule reads an alert as inbound only to an address inside the site's networks: a private one here)
+    docs = [rf.relay_doc("sshd", LOGIN, logsource="host5", address="10.0.0.50", native_id="h1"),
+            rf.alert_doc(rf.alert_line(prio=1, src="203.0.113.9:4444", dst="10.0.0.50:22"), index=rf.SYSLOG_INDEX,
+                         variant="text", native_id="a1", when=rf.T0 + timedelta(seconds=5))]
+
+    def window_cell(contract, where):
+        result = rf.run_sweep(tmp_path / where, {rf.SYSLOG_INDEX: copy.deepcopy(docs)}, {rf.SYSLOG_INDEX: contract})
+        return next(row for row in result["cells"] if row["rule_id"] == "corr.alert_then_host_execution"
+                    and row["partition"] == "window")
+
+    withheld = window_cell(contract_from_types(rf.SYSLOG_INDEX, rf.relay_types()), "unknown")
+    assert withheld["state"] in ("evaluated_partial", "positive_only_partial")
+    assert "relayed through syslog without an address of their own" in str(withheld["detail"])
+    paired = window_cell(rf.paired_contract(), "paired")
+    assert "without an address of their own" not in str(paired["detail"])
+
+
 def test_relayed_host_events_are_identified_under_the_envelope_readers_own_version():
     """The shared readers type the line (their normalizer names them); the event id carries the envelope reader's
     version, so an event typed under an earlier reading of the envelope is never reused for this one."""

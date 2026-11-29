@@ -256,9 +256,11 @@ name, a loopback address) is never a host identity, because every machine that s
 host and a sequence across them would read as one host's: such a line's host is the address the relay received it
 from (the string `host`), the event says so (that address is the sending machine's, or a relay forwarding several
 machines), and with no usable address the event has no host. The string `host` is always typed as the line's source
-address (`log.source.address`). It is the host's own address (`host.ip`) only when the preflight counted every peer
-address with the header names it sends under and this one sends under one name; behind a peer that forwards for
-several machines, or without that count, no host takes it and the event says why (never on a sensor's alert, whose
+address (`log.source.address`). It is the host's own address (`host.ip`) only when the preflight read every pair of
+peer address and header name (a page at a time, the names compared as events carry them) and this peer sends under
+one name; behind a peer that forwards for several machines, or without that pairing, no host takes it and the event
+says why. When the pairing is unknown the source profile says so, and the rule that joins inbound alerts to host
+execution is partial for the hosts it could not match (never on a sensor's alert, whose
 envelope address is the observer's). `@timestamp` is the event time as an ISO string or an epoch-millisecond number, and the facility and severity stay
 typed (`log.syslog.*`). Typed host events of relayed lines carry the shared readers' normalizer and an event id
 under the envelope reader's own version (`syslog-relay`), which the hunt manifest records. The body is `message`
@@ -279,9 +281,13 @@ those slots or without a classification is read too, and so is the alert file's 
 when a site relays that instead. Any other line under that program that names a signature (`[gid:sid:rev]`) or
 carries an alert trailer is an alert no reader typed, never an engine notice: a decoder event without addresses, a
 malformed trailer or an unknown form is counted under its reason and leaves the rules reading alerts partial on that
-partition (never "no events"). The same holds for an alert-shaped line under any other program (another IDS's syslog
-alert output, a line that quotes one), and for the sensor's JSON event log sent through syslog, which could hold any
-of its record types: the rules reading any family an EVE record feeds are partial on that partition.
+partition (never "no events"). The same holds for another IDS's alert line under its own program: a signature id at
+the head of the body together with the trailer's words or its `{PROTO} a -> b` endpoints. A bracketed clock time or
+an alert quoted in the middle of an ordinary line is not one, and stays counted under its program. A sensor's JSON
+event log sent through syslog could hold any of its record types, so the rules reading any family an EVE record feeds
+are partial on that partition. It is known under any program name, after leading spaces, tabs, a byte order mark and
+the `@cee:` cookie, by an object that names an `event_type` near its start; it is not parsed, so a record a syslog
+size limit cut short is one too.
 
 One alert is one event. A relayed alert's event id, under the producer `suricata-syslog`, is what its line says and
 the document that holds it, so identical lines of one index (one signature firing twice on one flow in a
@@ -302,8 +308,9 @@ only). Every other relayed alert is typed with `alert.sender_attested` false, th
 available (`alert.sender_attestation`: no inventory, an incomplete one, a header that names no machine, or a sender
 that also sends other programs) and a caveat that the record does not show the IDS engine wrote it. Attestation is
 information only: the alert rule gives the group the lane its priority and classification give, and states in the
-claim and its notes that the alerts were relayed by a sender not shown to be an alert feed, with the reasons. When
-the same lines are also in a sensor's own feed, the claim says that instead, so it agrees with the records it cites.
+claim and its notes that the alerts were relayed by a sender not shown to be an alert feed, with the reasons. A
+cited line is attested by a copy only when that very line was also read from a sensor's own feed: the claim says how
+many of the cited relayed lines are, and keeps the reasons for the rest, so it agrees with the records it cites.
 
 The source profile counts a relay target's documents, programs and source hosts (the header names as events carry
 them; records whose header names no one machine are counted apart) and reads one bounded sample through the normalizer to say which programs' lines became typed events and which no reader

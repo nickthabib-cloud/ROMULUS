@@ -70,12 +70,30 @@ class TinyIndex:
         docs = self.indices[target][1]
         return [doc for doc in docs if query is None or tf._matches(query, doc["_source"], "@timestamp", doc)]
 
+    @staticmethod
+    def _composite(rows, body):
+        """A composite aggregation over terms sources (a document without a source's value is in no bucket), paged
+        by `after`."""
+        names = [next(iter(source)) for source in body["sources"]]
+        fields = [next(iter(source.values()))["terms"]["field"] for source in body["sources"]]
+        counts: dict = {}
+        for doc in rows:
+            values = [tf._values(doc["_source"], field) for field in fields]
+            if all(values):
+                key = tuple(str(found[0]) for found in values)
+                counts[key] = counts.get(key, 0) + 1
+        after = body.get("after")
+        keys = sorted(key for key in counts if after is None or key > tuple(str(after[name]) for name in names))
+        page = keys[:body["size"]]
+        buckets = [{"key": dict(zip(names, key, strict=True)), "doc_count": counts[key]} for key in page]
+        return {"buckets": buckets, **({"after_key": buckets[-1]["key"]} if buckets else {})}
+
     def _aggs(self, rows, aggs):
         out = {}
         for name, spec in aggs.items():
             (kind, body), = ((key, value) for key, value in spec.items() if key != "aggs")
             if kind == "composite":
-                out[name] = tf.MiniES._composite([(0, n, doc) for n, doc in enumerate(rows)], spec)
+                out[name] = self._composite(rows, body)
                 continue
             if kind == "filter":
                 kept = [doc for doc in rows if tf._matches(body, doc["_source"], "@timestamp", doc)]
@@ -261,9 +279,38 @@ def test_the_inventory_names_the_peers_that_forward_for_several_hosts():
     assert profile.model_dump()["linux_text"]["relay"]["shared_peers"] == ["192.0.2.50"]
     _profile, paired = build_profile(_source(), rf.SYSLOG_INDEX)
     assert paired.relay_shared_peers == ()
-    _profile, unknown = build_profile(_source(fail=lambda body: "peers" in (body.get("aggs") or {})), rf.SYSLOG_INDEX)
+    refused, unknown = build_profile(_source(fail=lambda body: "pairs" in (body.get("aggs") or {})), rf.SYSLOG_INDEX)
     assert unknown.relay_shared_peers is None
+    # the profile says so: without the pairing no relayed host record is given an address of its own
+    assert any(note.startswith("syslog relay peer addresses are not paired with header host names")
+               for note in refused.notes)
     assert "relay_shared_peers" not in contract_from_types("t", tf.HOST_TYPES).model_dump()
+
+
+def test_the_peer_pairing_is_paged_without_a_fixed_bound_and_reads_names_as_the_normalizer_does(monkeypatch):
+    """Every (peer, header name) pair is read a page at a time, so a site with more senders than one page holds is
+    still paired. One machine whose header name is spelled several ways (case, a trailing dot, its domain) is one
+    name; two machines behind one peer are two. Past the page budget the pairing is unknown, and the profile says
+    so."""
+    from romulus.sources import profile as profiles
+
+    monkeypatch.setattr(profiles, "RELAY_PEER_PAGE_SIZE", 50)
+    docs = [rf.relay_doc("sshd", "x", logsource=f"host{n}", address=f"192.0.{2 + n // 250}.{n % 250 + 1}",
+                         native_id=f"p{n}") for n in range(600)]
+    docs += [rf.relay_doc("sshd", "x", logsource=name, address="198.51.100.5", native_id=f"s{n}")
+             for n, name in enumerate(("Web1", "web1.example.test.", "WEB1.example.test"))]
+    docs += [rf.relay_doc("sshd", "x", logsource=name, address="198.51.100.9", native_id=f"r{n}")
+             for n, name in enumerate(("hosta", "hostb"))]
+    client = TinyIndex({rf.SYSLOG_INDEX: (rf.relay_mapping_body(), docs)})
+    profile, contract = build_profile(client, rf.SYSLOG_INDEX)
+    assert contract.relay_shared_peers == ("198.51.100.9",)            # one spelling-varied machine is not shared
+    pages = [body for _target, body in client.bodies if "pairs" in (body.get("aggs") or {})]
+    assert len(pages) >= 12 and not [note for note in profile.notes if "not paired" in note]
+    monkeypatch.setattr(profiles, "RELAY_PEER_PAGE_LIMIT", 3)
+    profile, contract = build_profile(TinyIndex({rf.SYSLOG_INDEX: (rf.relay_mapping_body(), docs)}), rf.SYSLOG_INDEX)
+    assert contract.relay_shared_peers is None
+    assert any("not paired with header host names (more than 150 peer and name pairs)" in note
+               for note in profile.notes)
 
 
 def test_a_mapping_that_only_hints_at_windows_keeps_its_relay_hosts_and_their_note():

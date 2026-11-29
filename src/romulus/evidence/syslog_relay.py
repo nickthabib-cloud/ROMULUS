@@ -64,7 +64,6 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
-import json
 import math
 import re
 from dataclasses import dataclass
@@ -390,16 +389,36 @@ EVE_OVER_SYSLOG = ALERT_HEAD_UNTYPED + "a JSON event record (EVE) sent through s
 OTHER_PROGRAM_ALERT = ALERT_HEAD_UNTYPED + "an alert-shaped line under a program whose alerts no reader types"
 
 
+EVE_WINDOW = 2048                  # characters of a body searched for the record's event_type key
+_EVE_LEAD = " \t\ufeff"
+_CEE_COOKIE = "@cee:"
+# An alert line at the head of a body: the signature id first (after the alert file's marker or a drop marker).
+_FOREIGN_HEAD = re.compile(r"(?:\[\*\*\] )?(?:\[w?Drop\] )?\[\d{1,10}:\d{1,10}:\d{1,10}\] ")
+_FOREIGN_TRAILER = re.compile(r"\{[A-Za-z0-9:-]{1,32}\} [0-9A-Fa-f.:\[\]]{2,64} -> [0-9A-Fa-f.:\[\]]{2,64}")
+
+
 def eve_shaped(body: str) -> bool:
-    """Whether a body is a JSON object naming an `event_type`: an EVE record a sensor sent through syslog. One
-    bounded parse (the body is within the line bound)."""
-    if not isinstance(body, str) or not body.startswith("{") or len(body) > MAX_BODY_CHARS:
+    """Whether a body is a sensor's JSON event record (EVE) sent through syslog: after leading spaces, tabs, a byte
+    order mark and the structured-syslog cookie Suricata can write before it (`@cee:`), it opens a JSON object and
+    names an `event_type` near its start. The object is not parsed: a record a syslog size limit cut short is one
+    too. Fixed-string tests over a bounded prefix."""
+    if not isinstance(body, str):
         return False
-    try:
-        record = json.loads(body)
-    except (ValueError, RecursionError):
+    head = body[:EVE_WINDOW + 64].lstrip(_EVE_LEAD)
+    if head.startswith(_CEE_COOKIE):
+        head = head[len(_CEE_COOKIE):].lstrip(_EVE_LEAD)
+    return head.startswith("{") and '"event_type"' in head[:EVE_WINDOW]
+
+
+def foreign_alert_shaped(body: str) -> bool:
+    """Whether a body under a program that is not the IDS's is an alert line: a signature id (`[gid:sid:rev]`) at its
+    head together with the alert trailer's words or its `{PROTO} a -> b` endpoints. A bracketed clock time at the
+    head of an ordinary line, or an alert quoted in the middle of one, is not: those stay lines of their program.
+    One anchored match and bounded searches."""
+    if not isinstance(body, str) or _FOREIGN_HEAD.match(body) is None:
         return False
-    return isinstance(record, dict) and isinstance(record.get("event_type"), str)
+    return ("[Classification:" in body or "[Priority:" in body
+            or _FOREIGN_TRAILER.search(body, max(0, len(body) - MAX_TRAILER)) is not None)
 
 
 def alert_shaped(body: str) -> bool:
