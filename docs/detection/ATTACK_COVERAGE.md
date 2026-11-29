@@ -7,7 +7,7 @@ Coverage is based only on explicit typed rule metadata. Parent mappings do not i
 Full-search rules read fields that record every occurrence they look for; the matrix describes rule
 capability, not what any hunt searched. ROMULUS reports what it finds and never claims that nothing is there.
 
-To keep the matrix readable, 341 uncovered sub-techniques are collapsed under their parent rows.
+To keep the matrix readable, 340 uncovered sub-techniques are collapsed under their parent rows.
 Every collapsed id and name remains listed and is marked not covered.
 
 ## Strength legend
@@ -41,7 +41,7 @@ A technique is covered only by a rule that explicitly declares that ATT&CK id.
 | TA0040 | Impact | 6 / 33 | 0 | 6 | 0 | 27 |
 | TA0042 | Resource Development | 3 / 51 | 3 | 0 | 0 | 48 |
 | TA0043 | Reconnaissance | 4 / 46 | 4 | 0 | 0 | 42 |
-| TA0112 | Defense Impairment | 15 / 57 | 0 | 15 | 0 | 42 |
+| TA0112 | Defense Impairment | 16 / 57 | 0 | 16 | 0 | 41 |
 
 ## Techniques by tactic
 
@@ -538,7 +538,8 @@ A technique is covered only by a rule that explicitly declares that ATT&CK id.
 |---|---|---|---|---|---|
 | [`T1112`](https://attack.mitre.org/techniques/T1112/) | Modify Registry | — | positive-only | [net.rpc_remote_admin_call](#rule-net-rpc-remote-admin-call) (positive-only)<br>[win.registry_credential_protection](#rule-win-registry-credential-protection) (positive-only)<br>[win.registry_defender](#rule-win-registry-defender) (positive-only)<br>[win.registry_lsa_packages](#rule-win-registry-lsa-packages) (positive-only)<br>[win.registry_persistence_extension](#rule-win-registry-persistence-extension) (positive-only)<br>[win.registry_rdp](#rule-win-registry-rdp) (positive-only)<br>[win.rpc_remote_admin_call](#rule-win-rpc-remote-admin-call) (positive-only)<br>[win.security_control_registry](#rule-win-security-control-registry) (positive-only) | registry_change<br>rpc_call<br>rpc_tx |
 | [`T1207`](https://attack.mitre.org/techniques/T1207/) | Rogue Domain Controller | — | positive-only | [net.rpc_replication_call](#rule-net-rpc-replication-call) (positive-only)<br>[win.rpc_replication_call](#rule-win-rpc-replication-call) (positive-only) | rpc_call<br>rpc_tx |
-| [`T1222`](https://attack.mitre.org/techniques/T1222/) | File and Directory Permissions Modification | [`T1222.001`](https://attack.mitre.org/techniques/T1222/001/) Windows Permissions — not covered<br>[`T1222.002`](https://attack.mitre.org/techniques/T1222/002/) Linux and Mac Permissions — not covered | none | — | — |
+| [`T1222`](https://attack.mitre.org/techniques/T1222/) | File and Directory Permissions Modification | [`T1222.001`](https://attack.mitre.org/techniques/T1222/001/) Windows Permissions — not covered<br>1 covered sub-technique(s) listed separately: [`T1222.002`](https://attack.mitre.org/techniques/T1222/002/) | none | — | — |
+| [`T1222.002`](https://attack.mitre.org/techniques/T1222/002/) | Linux and Mac Permissions | sub-technique of [`T1222`](https://attack.mitre.org/techniques/T1222/) | positive-only | [host.privilege_broker_credential_args](#rule-host-privilege-broker-credential-args) (positive-only) | privilege_use |
 | [`T1484`](https://attack.mitre.org/techniques/T1484/) | Domain or Tenant Policy Modification | 2 covered sub-technique(s) listed separately: [`T1484.001`](https://attack.mitre.org/techniques/T1484/001/), [`T1484.002`](https://attack.mitre.org/techniques/T1484/002/) | none | — | — |
 | [`T1484.001`](https://attack.mitre.org/techniques/T1484/001/) | Group Policy Modification | sub-technique of [`T1484`](https://attack.mitre.org/techniques/T1484/) | positive-only | [win.group_policy_directory_change](#rule-win-group-policy-directory-change) (positive-only) | directory_change |
 | [`T1484.002`](https://attack.mitre.org/techniques/T1484/002/) | Trust Modification | sub-technique of [`T1484`](https://attack.mitre.org/techniques/T1484/) | positive-only | [win.trust_directory_change](#rule-win-trust-directory-change) (positive-only) | directory_change |
@@ -1110,7 +1111,7 @@ All declared ATT&CK ids are active in the vendored Enterprise bundle.
 <a id="rule-host-interpreter-external-connection"></a>
 ### `host.interpreter_external_connection` — Shell, interpreter, relay tool or web-service process made connect() calls to addresses outside the site's internal networks
 
-- Version: `8`; status: `active`
+- Version: `9`; status: `active`
 - Kind: `aggregate`; lane: `lead`; severity: `high`
 - Coverage strength: **positive-only**
 - ATT&CK: [`T1059`](https://attack.mitre.org/techniques/T1059/), [`T1071`](https://attack.mitre.org/techniques/T1071/), [`T1095`](https://attack.mitre.org/techniques/T1095/)
@@ -1193,10 +1194,10 @@ All declared ATT&CK ids are active in the vendored Enterprise bundle.
 <a id="rule-host-privilege-broker-credential-args"></a>
 ### `host.privilege_broker_credential_args` — A privilege broker logged a command whose arguments name a credential store
 
-- Version: `1`; status: `active`
+- Version: `2`; status: `active`
 - Kind: `direct`; lane: `lead`; severity: `high`
 - Coverage strength: **positive-only**
-- ATT&CK: [`T1003.008`](https://attack.mitre.org/techniques/T1003/008/), [`T1548.003`](https://attack.mitre.org/techniques/T1548/003/), [`T1552.001`](https://attack.mitre.org/techniques/T1552/001/), [`T1552.004`](https://attack.mitre.org/techniques/T1552/004/), [`T1555.003`](https://attack.mitre.org/techniques/T1555/003/), [`T1555.005`](https://attack.mitre.org/techniques/T1555/005/)
+- ATT&CK: [`T1003.008`](https://attack.mitre.org/techniques/T1003/008/), [`T1222.002`](https://attack.mitre.org/techniques/T1222/002/), [`T1548.003`](https://attack.mitre.org/techniques/T1548/003/), [`T1552.001`](https://attack.mitre.org/techniques/T1552/001/), [`T1552.004`](https://attack.mitre.org/techniques/T1552/004/), [`T1555.003`](https://attack.mitre.org/techniques/T1555/003/), [`T1555.005`](https://attack.mitre.org/techniques/T1555/005/)
 - Telemetry families: privilege_use
 - Required typed fields: auth.service
 - Behavior: sudo or pkexec logged a command for a caller whose arguments name a credential store: the password-hash files (/etc/shadow, /etc/gshadow and their backups), sudoers, SSH and TLS private keys, Kerberos keytabs and caches, cloud SDK and CI credentials, password-manager vaults and browser saved-login stores
@@ -1465,7 +1466,7 @@ All declared ATT&CK ids are active in the vendored Enterprise bundle.
 <a id="rule-ioc-indicator-match"></a>
 ### `ioc.indicator_match` — Indicator list match in the field that gives it meaning
 
-- Version: `9+a0e905dcee18`; status: `active`
+- Version: `10+a0e905dcee18`; status: `active`
 - Kind: `aggregate`; lane: `lead`; severity: `medium`
 - Coverage strength: **positive-only**
 - ATT&CK: —

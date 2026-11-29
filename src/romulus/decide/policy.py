@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from romulus.detect.base import Match
 from romulus.evidence.typed import Outcome
 
-POLICY_VERSION = "decide@2"
+POLICY_VERSION = "decide@3"
 LANE_ORDER = {"urgent": 0, "high": 1, "lead": 2, "context": 3, "suppressed": 4}
 SEV_WEIGHT = {"critical": 40, "high": 30, "medium": 20, "low": 10, "info": 0}
 CONF_WEIGHT = {"high": 20, "medium": 10, "low": 0}
@@ -70,15 +70,31 @@ def decide(m: Match, hunt_id: str) -> Decision:
             severity = "medium"
             notes.append("severity capped at medium: a mention is not an action")
     confidence = m.confidence
-    # Outcome semantics: a direct action claim whose exec outcome is unknown/failed is downgraded.
+    # Outcome semantics: a direct action claim's lane is judged on the operation it is about, never on a record it
+    # cites only in support. Its subject records are its own records (`Match.context_ids` excluded): the claim's
+    # operation succeeded when any of them succeeded, so an earlier refusal or retry it cites never lowers its lane.
+    # The lane is lowered only when none succeeded and one failed (an attempt), and from urgent when none succeeded and
+    # the outcome is unknown. A rule that has already judged the outcome over every record it counted
+    # (`Match.outcome_judged`) keeps its lane: its cited records may be a sample of what it counted. Confidence is
+    # lowered whenever any cited record failed, whatever the lane: only the lane follows the claimed operation, so a
+    # finding whose lane does not change keeps the same confidence and priority.
     if m.claim_type == "observed_action":
-        outcomes = {e.outcome for e in m.events}
-        if Outcome.failure in outcomes:
+        subject = [e for e in m.events if e.id not in m.context_ids] or m.events
+        outcomes = {e.outcome for e in subject}
+        if any(e.outcome == Outcome.failure for e in m.events):
+            confidence = "medium" if confidence == "high" else confidence
+        if Outcome.success in outcomes:
+            gates["outcome"] = "pass"
+            if Outcome.failure in {e.outcome for e in m.events}:
+                notes.append("Some cited records record a failed operation (an earlier attempt, refusal or "
+                             "supporting record); the operation this finding is about succeeded.")
+        elif m.outcome_judged:
+            gates["outcome"] = "pass:outcome judged by the rule over every record it counted"
+        elif Outcome.failure in outcomes:
             gates["outcome"] = "pass:failed operation (worded as attempt)"
             if lane in ("urgent", "high"):
                 lane = "lead"
                 notes.append("lane lowered: the recorded operation failed")
-            confidence = "medium" if confidence == "high" else confidence
         elif Outcome.unknown in outcomes:
             gates["outcome"] = "pass:outcome unknown (stated in claim)"
             if lane == "urgent":

@@ -23,7 +23,12 @@ from typing import ClassVar
 from romulus.detect.base import Match, basename, pf
 from romulus.detect.bounded import KeyedStore
 from romulus.detect.host import INTERPRETERS, WEB_SERVICE_USERS
-from romulus.detect.linux_argv import PATTERN_READERS, PLAIN_READERS, normalize_path, read_operand_paths
+from romulus.detect.linux_argv import (
+    PATTERN_READERS,
+    PLAIN_READERS,
+    normalize_path,
+    read_operand_paths,
+)
 from romulus.detect.linux_direct import FoldedLinuxDirect, observed
 from romulus.detect.linux_semantics import classify_credential
 from romulus.detect.log_writer import line_subject, writer_sentence, writer_state
@@ -766,15 +771,44 @@ _WRAPPER_VALUES = {
 }
 
 
-def _unwrap(words: list[str]) -> list[str]:
-    """The command a wrapper runs: its options, their values and its own operands stepped over."""
+_XARGS_VALUED = "adEILnPseil"        # xargs's short options that take a value (attached or the next word)
+_XARGS_ATTACHED_ONLY = "eil"         # GNU xargs -e, -i and -l take an optional value only when it is attached
+
+
+def _xargs_option(rest: list[str]) -> tuple[list[str], str]:
+    """Steps over the xargs option at rest[0] (a cluster such as `-0a FILE`, or `--arg-file=FILE`) and its value;
+    returns the words after it and the file it reads its input from ('' when the option is not -a/--arg-file)."""
+    word = rest[0]
+    if word.startswith("--"):
+        key, sep, value = word.partition("=")
+        if key == "--arg-file":
+            return (rest[1:], value) if sep else (rest[2:], rest[1] if len(rest) > 1 else "")
+        return rest[1:], ""
+    for k, flag in enumerate(word[1:], start=1):
+        if flag in _XARGS_ATTACHED_ONLY:
+            return rest[1:], ""
+        if flag in _XARGS_VALUED:
+            attached = word[k + 1:]
+            value = attached or (rest[1] if len(rest) > 1 else "")
+            return (rest[1:] if attached else rest[2:]), (value if flag == "a" else "")
+    return rest[1:], ""
+
+
+def _unwrap(words: list[str], reads: list[str] | None = None) -> list[str]:
+    """The command a wrapper runs: its options, their values and its own operands stepped over. The files a wrapper
+    reads its own input from (`xargs -a FILE`, which hands the file's words to the command it runs) are added to
+    `reads`."""
     while words and basename(words[0]) in _WRAPPER_VALUES:
         name = basename(words[0])
         valued, operands = _WRAPPER_VALUES[name]
         rest = words[1:]
         while rest:
             word = rest[0]
-            if name == "env" and "=" in word and not word.startswith("-"):
+            if name == "xargs" and word.startswith("-") and word != "-":
+                rest, read = _xargs_option(rest)
+                if read and reads is not None:
+                    reads.append(read)
+            elif name == "env" and "=" in word and not word.startswith("-"):
                 rest = rest[1:]
             elif word.startswith("-") and word != "-":
                 rest = rest[2:] if word in valued else rest[1:]
@@ -790,11 +824,17 @@ def _statements(words: list[str]) -> list[list[str]]:
     """A logged command as statements. A shell's `-c` script (sudo logs the words joined by spaces, so its quoting
     is gone) is parsed with the shell grammar (`romulus.evidence.shellparse`), so unspaced pipes, separators and
     redirects (`cat</etc/shadow|base64`) are read; a script the grammar cannot model is split on spaced separators.
-    Each command's input redirects are kept as `<` operands; wrappers are stepped over."""
-    words = _unwrap(words)
+    Each command's input redirects are kept as `<` operands; wrappers are stepped over, and a file a wrapper reads
+    (`xargs -a FILE`) is a statement of its own that reads it; the command after the wrapper is read on its own, so one
+    statement never changes how another is read."""
+    reads: list[str] = []
+    words = _unwrap(words, reads)
+    out_reads = [["xargs", "<", read] for read in reads]
     if not words:
-        return []
+        return out_reads
     name = basename(words[0])
+    if out_reads:
+        return [*out_reads, *_statements(words)]
     if name in SHELLS and "-c" in words[1:]:
         script = " ".join(words[words.index("-c", 1) + 1:])
         if len(script) > 1 and script[0] == script[-1] and script[0] in "'\"":
@@ -830,6 +870,7 @@ def _hit_strength(hit: tuple[str, str, str]) -> int:
     exposes them, then a read of other credential material, then a hash file or key only named, then the rest
     (sudoers last among equals)."""
     _program, path, how = hit
+    how = how.split(":", 1)[0]
     technique = broker_credential_class(path)[0]
     strong = technique in _HASH_AND_KEY
     rank = {("read", True): 5, ("widened", True): 4, ("read", False): 3, ("named", True): 2}.get((how, strong), 1)
@@ -839,30 +880,282 @@ def _hit_strength(hit: tuple[str, str, str]) -> int:
 _OCTAL_MODE = re.compile(r"[0-7]{3,4}")
 
 
-def _world_readable(mode: str) -> bool:
-    """Whether a chmod mode gives every account read access: an octal mode whose 'other' digit has the read bit, or a
-    symbolic clause adding or setting read for others or for all (`o+r`, `a+rw`, `+r`, `go=r`)."""
+def _world_readable(mode: str, bit: str = "r") -> bool:
+    """Whether a chmod mode gives every account read access (or, with bit 'w', write access): an octal mode whose
+    'other' digit has the bit, or a symbolic clause adding or setting it for others or for all (`o+r`, `a+rw`, `+r`,
+    `go=r`)."""
     if _OCTAL_MODE.fullmatch(mode):
-        return bool(int(mode[-1]) & 4)
+        return bool(int(mode[-1]) & {"r": 4, "w": 2}[bit])
     for clause in mode.split(","):
         found = re.fullmatch(r"([ugoa]*)([-+=])([rwxXst]*)", clause)
-        if found and found[2] in "+=" and "r" in found[3] and (not found[1] or "o" in found[1] or "a" in found[1]):
+        if found and found[2] in "+=" and bit in found[3] and (not found[1] or "o" in found[1] or "a" in found[1]):
             return True
     return False
 
 
 def _widened(args: list[str], cwd) -> list[tuple[str, str, str]]:
-    """chmod operands that are the hash files or a private key, when the mode makes them readable by every account
-    (a tightening such as `chmod 600 id_rsa` is routine)."""
+    """chmod operands that are the hash files or a private key (or, recursively, a tree holding them: `chmod -R o+r
+    /root`), when the mode makes them readable by every account (a tightening such as `chmod 600 id_rsa` is
+    routine)."""
     operands = [arg for arg in args if not arg.startswith("-") or _OCTAL_MODE.fullmatch(arg.lstrip("-"))]
-    if len(operands) < 2 or not _world_readable(operands[0]):
+    recursive = any(arg == "--recursive" or arg.startswith("-") and not arg.startswith("--")
+                    and not _OCTAL_MODE.fullmatch(arg.lstrip("-")) and "R" in arg[1:] for arg in args)
+    if len(operands) < 2:
         return []
+    readable, writable = _world_readable(operands[0]), _world_readable(operands[0], "w")
     found = []
     for item in operands[1:]:
         path = normalize_path(item, cwd)
         cls = broker_credential_class(path) if path else None
-        if cls and cls[0] in _HASH_AND_KEY:
+        reached = _reached(item, True, cwd) if recursive and not cls else None
+        if reached and (readable or writable and reached[0] in _HASH_FILES):
+            access = "readable" if readable else "writable"
+            found.append(("chmod", reached[0], (f"widened:Its mode makes {reached[1]} {access} by every account on "
+                                               "the host.")))
+        elif readable and cls and cls[0] in _HASH_AND_KEY:
             found.append(("chmod", path, "widened"))
+        elif writable and path in _HASH_FILES:
+            # every account may then rewrite the stored hashes (root's among them)
+            found.append(("chmod", path, ("widened:Its mode makes {description} writable by every account on "
+                                          "the host.")))
+    return found
+
+
+# ---- ownership and ACL changes that open a credential file to another account ----------------------------------
+_HASH_FILES = frozenset({"/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-", "/etc/security/opasswd"})
+_ROOT = frozenset({"root", "0"})
+_HOME_SSH = re.compile(r"^/home/([^/]+)/\.ssh(?:/|$)")
+# a recursive change of these trees reaches the credential file that stands for them in the claim
+_RECURSIVE_REACH = {"/": "/etc/shadow", "/etc": "/etc/shadow", "/root": "/root/.ssh"}
+
+
+def _expected_accounts(path: str) -> tuple[frozenset, frozenset] | None:
+    """(owners, groups) a credential file is expected to have, or None when its ownership is not judged. The hash
+    files belong to root with group root or shadow (Debian's fixed gid 42); sudoers to root:root; the SSH host keys
+    to root with group root or ssh_keys (Red Hat); a key under a home directory to that home's account or root.
+    Keys elsewhere (TLS keys, Kerberos keytabs) are routinely given to service accounts and are not judged."""
+    if path in _HASH_FILES:
+        return _ROOT, _ROOT | {"shadow", "42"}
+    if path == "/etc/sudoers" or path.startswith("/etc/sudoers.d/"):
+        return _ROOT, _ROOT
+    if path == "/etc/ssh" or path.startswith("/etc/ssh/ssh_host_") and path.endswith("_key"):
+        return _ROOT, _ROOT | {"ssh_keys"}
+    cls = broker_credential_class(path)
+    if not cls or cls[0] != "T1552.004":
+        return None
+    home = _HOME_SSH.match(path)
+    if home:
+        return _ROOT | {home[1]}, _ROOT | {home[1]}
+    if path == "/root/.ssh" or path.startswith("/root/.ssh/"):
+        return _ROOT, _ROOT
+    return None
+
+
+def _reached(operand: str, recursive: bool, cwd) -> tuple[str, str] | None:
+    """(credential path, how the claim names it) for an operand of an ownership or ACL change, or None."""
+    path = normalize_path(operand, cwd)
+    if not path:
+        return None
+    if _expected_accounts(path):
+        return path, "{description}"
+    if recursive:
+        reach = _RECURSIVE_REACH.get(path) or (f"{path}/.ssh" if re.fullmatch(r"/home/[^/]+", path) else None)
+        if reach:
+            return reach, f"the {path} tree (recursively), which holds {{description}},"
+    return None
+
+
+def _split_owner(spec: str) -> tuple[str, str]:
+    """chown's OWNER[:[GROUP]], :GROUP or the older OWNER.GROUP; an owner with a bare ':' takes its login group."""
+    if ":" in spec:
+        owner, group = spec.split(":", 1)
+        return owner, group or owner
+    if "." in spec:
+        owner, group = spec.split(".", 1)
+        return owner, group
+    return spec, ""
+
+
+def _ownership_changed(name: str, args: list[str], cwd) -> list[tuple[str, str, str]]:
+    """chown and chgrp operands that are a judged credential file (or a tree holding one, recursively) given to an
+    owner or group other than the file's expected ones. `--reference` copies another file's owner and group: from a
+    judged credential file that is routine (restoring a backup's ownership), from any other file it is reported."""
+    recursive, reference, operands, ended = False, None, [], False
+    words = iter(args)
+    for arg in words:
+        if not ended and arg == "--":
+            ended = True
+        elif not ended and arg.startswith("--"):
+            key, _sep, value = arg.partition("=")
+            if key == "--recursive":
+                recursive = True
+            elif key == "--reference":
+                reference = value or next(words, "")
+            elif key == "--from" and not value:
+                next(words, None)
+        elif not ended and arg.startswith("-") and arg != "-":
+            recursive = recursive or "R" in arg[1:]
+        else:
+            operands.append(arg)
+    if reference is not None:
+        source = normalize_path(reference, cwd)
+        if source and _expected_accounts(source):
+            return []
+        spec, owner, group, files = "", "", "", operands
+    elif len(operands) < 2:
+        return []
+    else:
+        spec, files = operands[0], operands[1:]
+        owner, group = ("", spec) if name == "chgrp" else _split_owner(spec)
+    found = []
+    for operand in files:
+        reached = _reached(operand, recursive, cwd)
+        if not reached:
+            continue
+        path, named = reached
+        owners, groups = _expected_accounts(path)
+        if reference is not None:
+            found.append((name, path, f"widened:It gives {named} the owner and group of {show(reference)}."))
+            continue
+        changes = []
+        if spec in owners:
+            continue                        # an account name with a dot ('john.doe') is that account
+        if owner and owner not in owners:
+            changes.append(f"ownership to {_quote(owner)}")
+        if group and group not in groups:
+            changes.append(f"group ownership to {_quote(group)}")
+        if changes:
+            found.append((name, path, f"widened:It gives {named} " + " and ".join(changes)
+                          + ", not the account or group it is expected to belong to."))
+    return found
+
+
+_SETFACL_SHORT_VALUED = frozenset("mMxXsS")      # -s/-S: --set and --set-file where the build accepts them
+_SETFACL_LONG_VALUED = frozenset({"--modify", "--modify-file", "--remove", "--remove-file", "--set", "--set-file",
+                                  "--restore"})
+
+
+def _acl_access(perms: str) -> str:
+    """'read', 'write', 'read and write' or '' for an ACL entry's permissions (rwx letters or an octal digit)."""
+    if perms.isdigit():
+        bits = int(perms[-1])
+        can_read, can_write = bool(bits & 4), bool(bits & 2)
+    else:
+        can_read, can_write = "r" in perms.lower(), "w" in perms.lower()
+    return " and ".join(word for word, on in (("read", can_read), ("write", can_write)) if on)
+
+
+def _acl_granted(name: str, args: list[str], cwd) -> list[tuple[str, str, str]]:
+    """setfacl operands that are a judged credential file (or a tree holding one, recursively) given an ACL entry
+    that lets another account read or write it: a named user or group other than the file's expected ones, or every
+    account (`o::r`). Entries from a file (-M, --set-file) are not in the record and are reported as such; removals
+    (-x, -X, -b, -k) and --test change nothing that opens the file."""
+    entries, from_files, operands, recursive, ended = [], [], [], False, False
+    words = iter(args)
+    for arg in words:
+        if not ended and arg == "--":
+            ended = True
+        elif not ended and arg.startswith("--"):
+            key, _sep, value = arg.partition("=")
+            if key in _SETFACL_LONG_VALUED:
+                value = value or next(words, "")
+                if key in ("--modify", "--set"):
+                    entries += value.split(",")
+                elif key in ("--modify-file", "--set-file"):
+                    from_files.append(value)
+            elif key == "--recursive":
+                recursive = True
+            elif key == "--test":
+                return []
+        elif not ended and arg.startswith("-") and arg != "-":
+            for k, flag in enumerate(arg[1:], start=1):
+                if flag == "R":
+                    recursive = True
+                elif flag in _SETFACL_SHORT_VALUED:
+                    value = arg[k + 1:] or next(words, "")
+                    if flag in "ms":
+                        entries += value.split(",")
+                    elif flag in "MS":
+                        from_files.append(value)
+                    break
+        else:
+            operands.append(arg)
+    # the entries are read once (named accounts and groups -> the access first granted), so each operand is judged
+    # in constant work however many entries and operands a long command carries
+    users: dict[str, str] = {}
+    groups_granted: dict[str, str] = {}
+    other = ""
+    for entry in entries:
+        parts = [part.strip() for part in entry.split(":")]
+        if parts and parts[0] in ("d", "default"):
+            parts = parts[1:]
+        if len(parts) < 2:
+            continue
+        kind, qualifier, access = parts[0], (parts[1] if len(parts) > 2 else ""), _acl_access(parts[-1])
+        if not access:
+            continue
+        if kind in ("u", "user") and qualifier:
+            users.setdefault(qualifier, access)
+        elif kind in ("g", "group") and qualifier:
+            groups_granted.setdefault(qualifier, access)
+        elif kind in ("o", "other") and not other:
+            other = access
+    sources = list(dict.fromkeys(from_files))
+    found, seen = [], set()
+    for operand in operands:
+        reached = _reached(operand, recursive, cwd)
+        if not reached or reached[0] in seen:
+            continue
+        path, named = reached
+        seen.add(path)
+        owners, groups = _expected_accounts(path)
+        grants = [*_granted_beyond(users, owners, "account"), *_granted_beyond(groups_granted, groups, "group")]
+        if other and ("read" in other or path in _HASH_FILES):
+            grants.append(f"{other} access for every account")
+        if grants:
+            found.append((name, path, f"widened:Its ACL entries give {named} " + "; ".join(grants) + "."))
+        if sources:
+            shown = ", ".join(show(source) for source in sources[:3]) + (
+                f" and {len(sources) - 3} more" if len(sources) > 3 else "")
+            found.append((name, path, (f"widened:It applies ACL entries to {named} from {shown}, which the record "
+                                      "does not show.")))
+    return found
+
+
+def _granted_beyond(granted: dict[str, str], expected: frozenset, word: str, shown: int = 5) -> list[str]:
+    """The named grants to accounts (or groups) other than the expected ones, the first `shown` of them worded and
+    the rest counted. Constant work for any number of grants: only the expected names are looked up."""
+    beyond = len(granted) - sum(1 for name in expected if name in granted)
+    out = []
+    for qualifier, access in granted.items():
+        if len(out) == min(shown, beyond):
+            break
+        if qualifier not in expected:
+            out.append(f"{access} access for the {word} {_quote(qualifier)}")
+    if beyond > len(out):
+        out.append(f"and {beyond - len(out)} more {word}(s)")
+    return out
+
+
+def _names_from_file(args: list[str], cwd) -> list[tuple[str, str, str]]:
+    """`file -f FILE` reads the names to examine from FILE and prints each line it cannot open as an error, so the
+    file's contents are shown (GTFOBins file, file read)."""
+    found, words = [], iter(args)
+    for arg in words:
+        value = None
+        if arg == "--files-from":
+            value = next(words, "")
+        elif arg.startswith("--files-from="):
+            value = arg.split("=", 1)[1]
+        elif arg.startswith("-") and not arg.startswith("--") and "f" in arg[1:]:
+            # a cluster (`-bf FILE`); file's other short options that take a value (-e, -F, -m, -P) end it first
+            cluster = arg[1:]
+            stop = min((cluster.index(flag) for flag in "eFmP" if flag in cluster), default=len(cluster))
+            if cluster.index("f") < stop:
+                value = cluster[cluster.index("f") + 1:] or next(words, "")
+        path = normalize_path(value, cwd) if value else ""
+        if path and broker_credential_class(path):
+            found.append(("file", path, "read"))
     return found
 
 
@@ -875,6 +1168,12 @@ def _named_paths(words: list[str], cwd) -> list[tuple[str, str, str]]:
     args = [word[1:-1] if len(word) > 1 and word[0] == word[-1] and word[0] in "'\"" else word for word in words[1:]]
     if name == "chmod":
         return _widened(args, cwd)
+    if name in ("chown", "chgrp"):
+        return _ownership_changed(name, args, cwd)
+    if name == "setfacl":
+        return _acl_granted(name, args, cwd)
+    if name == "file":
+        return _names_from_file(args, cwd)
     if name in BROKER_CREDENTIAL_ROUTINE:
         return []
     found: list[tuple[str, str, str]] = []
@@ -886,10 +1185,10 @@ def _named_paths(words: list[str], cwd) -> list[tuple[str, str, str]]:
             found.append((name, path, "read"))
     plain = [arg for i, arg in enumerate(args) if arg not in ("<", "0<") and not (i and args[i - 1] in ("<", "0<"))
              and not arg.startswith("<")]
-    candidates: list[tuple[str, str]] = []
+    candidates: dict[str, str] = {}     # path -> how; one entry per path, looked up in constant time
     if name in _PLACED_READERS:
         placed, _unplaced = read_operand_paths(name, plain, cwd)
-        candidates = [(path, "read") for path in placed]
+        candidates = dict.fromkeys(placed, "read")
     # a placed reader's other words are patterns, options and destinations the parser has already set aside
     for arg in [] if name in _PLACED_READERS else plain:
         if arg.startswith("-") and "=" not in arg:
@@ -902,8 +1201,8 @@ def _named_paths(words: list[str], cwd) -> list[tuple[str, str, str]]:
             if not value or value.startswith(("-", "@")):
                 continue
             path = normalize_path(value, cwd)
-            if path and not any(path == known for known, _how in candidates):
-                candidates.append((path, "read" if sent or name in _OPERAND_READERS else "named"))
+            if path:
+                candidates.setdefault(path, "read" if sent or name in _OPERAND_READERS else "named")
     # The broker joins the words with spaces and records no quoting, so a path with a space in its last component
     # ('Login Data') arrives as two words: a word with no '/' is joined back onto the one before it.
     words = [arg for arg in plain if not arg.startswith("-")]
@@ -911,10 +1210,10 @@ def _named_paths(words: list[str], cwd) -> list[tuple[str, str, str]]:
         if "/" in right:
             continue
         path = normalize_path(f"{left} {right}", cwd)
-        if path and not any(path == known for known, _how in candidates):
+        if path:
             reads = name in _PLACED_READERS or name in _OPERAND_READERS
-            candidates.append((path, "read" if reads else "named"))
-    found += [(name, path, how) for path, how in candidates if broker_credential_class(path)]
+            candidates.setdefault(path, "read" if reads else "named")
+    found += [(name, path, how) for path, how in candidates.items() if broker_credential_class(path)]
     return found
 
 
@@ -925,18 +1224,21 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
     auditing it is the record of a privileged read of the password-hash files, private keys, cloud and password-manager
     credentials. The command is the caller's text: the record shows the broker's decision, never that the program
     ran to completion or read the file."""
-    version = "1"
+    version = "2"
     id = "host.privilege_broker_credential_args"
     title = "A privilege broker logged a command whose arguments name a credential store"
     families = ("privilege_use",)
     required_fields = ("auth.service",)
     anchor_class = "credential_access"
     severity, lane = "high", "lead"
-    attack = ("T1003.008", "T1552.001", "T1552.004", "T1555.003", "T1555.005", "T1548.003")
+    attack = ("T1003.008", "T1552.001", "T1552.004", "T1555.003", "T1555.005", "T1548.003", "T1222.002")
     benign = (("an administrator reading the hash files or a key from a terminal while troubleshooting (named in the "
               "claim with the terminal)"),
               "backup or compare jobs run through sudo that name the hash files or key directories",
-              "account, package, permission, audit and key-management tools are not reported: "
+              ("an administrator restoring the expected ownership or ACL of a credential file (root, the shadow or "
+               "ssh_keys group, a key's home account; removing ACL entries) is not reported"),
+              "account, package, permission, audit and key-management tools are not reported, except chmod, chown, "
+              "chgrp and setfacl that open a credential file to another account, and file -f: "
               + ", ".join(sorted(BROKER_CREDENTIAL_ROUTINE)))
     next_checks = (("what the caller's session did next: copies, archives or transfers of the file, and outbound "
                    "connections from the host"),
@@ -954,22 +1256,36 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
         "fidelity": "the broker's decision record and the command text it logged: a read by a known file reader is "
                     "stated as the command the broker allowed, never as a completed read",
         "benign_and_cost": "administrators troubleshooting from a terminal, backup and compare jobs; account, "
-                           "package, permission, audit and key-management tools are not reported, except a chmod that "
-                           "makes the hash files or a private key readable by every account (lead). One folded lead "
-                           "per (host, broker, account, target, program, path, outcome, terminal)",
+                           "package, permission, audit and key-management tools are not reported, except (lead) a "
+                           "chmod that makes the hash files or a private key readable by every account or the hash "
+                           "files writable by every account, a chown or chgrp that gives the hash files, sudoers, the "
+                           "SSH host keys or a home's SSH keys to an owner or group other than the expected ones "
+                           "(root, shadow or gid 42, ssh_keys, the home's account), and a setfacl entry that gives "
+                           "another named account or group, or every account, read or write access to them. Restoring "
+                           "the expected owner, --reference from another credential file, ACL removals and --test are "
+                           "routine. TLS keys and keytabs given to a service account are not judged. One folded lead per "
+                           "(host, broker, account, target, program, path, change, outcome, terminal)",
         "query_cost": "none beyond the sweep",
         "next_pivot": "the caller's session after the record: copies, archives, transfers and outbound connections",
         "adds": "hosts without process auditing: host.credential_store_read and host.credential_material_access "
-                "read exec and file-access records, which such hosts do not have",
-        "research_basis": _RESEARCH + "sudoers(5) COMMAND field; ATT&CK Enterprise 20.0 T1003.008, T1552.001, "
-                          "T1552.004, T1555.003, T1555.005, T1548.003; the register's credential-store path classes "
+                "read exec and file-access records, which such hosts do not have. xargs -a and file -f read their "
+                "file; chmod, chown, chgrp and setfacl -R reach the credential files of the tree they change. find "
+                "is read as one routine program: the commands its -exec actions run are not judged here",
+        "research_basis": _RESEARCH + "sudoers(5) COMMAND field; GTFOBins file and xargs (file read through "
+                          "sudo), chown, chgrp, setfacl and chmod (file permissions); coreutils chown(1)/chgrp(1); acl setfacl(1) ACL entry syntax; "
+                          "ATT&CK Enterprise 20.0 T1003.008, T1552.001, T1552.004, T1555.003, T1555.005, T1548.003, "
+                          "T1222.002; the register's credential-store path classes "
                           "(romulus.detect.linux_semantics.classify_credential)",
         "retrieval": "the sweep retrieves every record of the host datasets in each partition (dataset filter "
                      "only), a superset of what this evaluator reads",
         "lanes": "high when the broker allowed a known file reader on the hash files or a private key from an "
                  "interactive terminal, or for a web-service, system or daemon account (which never reads them "
                  "legitimately); lead otherwise, including refusals, an unknown outcome, other credential classes "
-                 "and programs not known to read their arguments. Severity high: the material gives other accounts",
+                 "and programs not known to read their arguments; an ownership, ACL or mode change that opens a "
+                 "credential file to another account is lead (the record shows the decision, and the change is a step "
+                 "toward a read by that account; a web, system or daemon caller is high under "
+                 "host.privilege_broker_suspicious_success). Severity high: the material gives other accounts "
+                 "(sudoers medium)",
     }
 
     def match(self, e):
@@ -1015,6 +1331,8 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
             claim += f"'{program}' reads the files it is given, and its arguments name {description}."
         elif how == "widened":
             claim += f"Its mode makes {description} readable by every account on the host."
+        elif how.startswith("widened:"):
+            claim += how.split(":", 1)[1].replace("{description}", description)
         else:
             claim += (f"An argument of '{program}', a program not known here to read its arguments, names "
                       f"{description}.")
@@ -1034,8 +1352,9 @@ class PrivilegeBrokerCredentialArgs(FoldedLinuxDirect):
         # impact if adverse: the hash files, keys and stored credentials give other accounts; the sudoers policy shows
         # who may become whom
         match.severity = "medium" if technique == "T1548.003" else self.severity
-        match.attack = tuple(dict.fromkeys(technique for technique in (
-            broker_credential_class(hit[1])[0] for hit in hits)))
+        match.attack = tuple(dict.fromkeys([*(broker_credential_class(hit[1])[0] for hit in hits),
+                                            *(("T1222.002",) if any(hit[2].startswith("widened") for hit in hits)
+                                              else ())]))
         return [match]
 
 

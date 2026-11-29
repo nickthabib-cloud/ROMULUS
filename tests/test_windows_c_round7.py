@@ -264,8 +264,9 @@ def test_native_scale4_releases_use_global_room_without_poisoning_later_findings
     assert fixture.deterministic_golden_digests(previous)["candidates"] == (
         "5f85db10b783860b1c48e42b201b30bef210a011da866beda0dbf4d465ae7095")
     # host.account_or_group_change 7->8 moves only the current digest; the prior-version digest above is unchanged.
+    # host.interpreter_external_connection 8->9 likewise moves only the current digest.
     assert fixture.deterministic_golden_digests(snapshot)["candidates"] == (
-        "de02dc55d1252fac144f2e6c2842c0d0e6bf577905233d9c0f13a9671d0af67f")
+        "32ccfcd45f3b03db1f2fcc450a356d1bc54aa19e7c0f79c3de86a1809abead6d")
     assert any(row["rule_id"] == "host.shell_spawned_by_connected_process" and row["event_ids"]
                for row in snapshot["candidates"])
 

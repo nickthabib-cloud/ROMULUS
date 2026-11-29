@@ -242,7 +242,7 @@ def test_unrelated_observation_refusal_does_not_hide_web_lineage(tmp_path):
 
 
 def test_process_lineage_consumers_bump_versions_for_ambiguous_tie_semantics():
-    assert InterpreterExternalConnection.version == "8"
+    assert InterpreterExternalConnection.version == "9"   # its lane is marked as judged over every call
     assert ProcessNetworkLink.version == "11"      # its claims also name Zeek alert rows by kind
 
 

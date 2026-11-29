@@ -753,6 +753,7 @@ PRIOR_RULE_VERSIONS = {
     "host.account_or_group_change": "6",
     "net.dns_zone_transfer_or_any_request": "7",
     "net.tool_user_agent_http": "4",
+    "host.interpreter_external_connection": "8",
 }
 
 

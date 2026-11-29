@@ -67,6 +67,7 @@ CONTENT_FAMILIES = {
     'x509_sha256': frozenset({'tls_session', 'net_session', 'x509_certificate'}),
 }
 EXAMPLE_LIMIT = 20
+_LANE_RANK = {"high": 0, "lead": 1, "context": 2}
 ADDRESS_FIELDS = (("source.ip", "source"), ("destination.ip", "destination"))
 DOMAIN_FIELDS = ("dns.question.name", "dns.question.names", "http.hostname", "url.domain")
 SNI_FIELD = "tls.client.server_name"
@@ -224,7 +225,7 @@ class IndicatorMatch(Playbook):
     state_slice = "strong"           # a strong-indicator rule (see Playbook.state_slice)
     id = "ioc.indicator_match"
     anchor_class = "indicator"
-    version = f"9+{_SET.digest}"
+    version = f"10+{_SET.digest}"
     title = "Indicator list match in the field that gives it meaning"
     kind = "aggregate"
     claim_type = "observed_action"
@@ -242,23 +243,32 @@ class IndicatorMatch(Playbook):
     def __init__(self, indicators: IndicatorSet | None = None):
         super().__init__()
         self.set = indicators if indicators is not None else default_indicators()
-        self.names: dict[str, Indicator] = {}
-        self.ips: dict[str, Indicator] = {}
+        # Every entry for a value is kept, from every list that names it: two lists may name the same value at
+        # different lanes (a threat list at high, a site inventory at context), and each is matched and reported
+        # under its own indicator, so a weaker entry never hides a stronger one whatever order the files load in.
+        self.names: dict[str, list[Indicator]] = {}
+        self.ips: dict[str, list[Indicator]] = {}
         self.nets: list[tuple[ipaddress._BaseNetwork, Indicator]] = []
-        self.domains: dict[str, Indicator] = {}
-        self.prints: dict[tuple[str, str], Indicator] = {}
+        self.domains: dict[str, list[Indicator]] = {}
+        self.prints: dict[tuple[str, str], list[Indicator]] = {}
+
+        def add(store, key, ind):
+            entries = store.setdefault(key, [])
+            if ind not in entries:
+                entries.append(ind)
         for ind in self.set.indicators:
             for v in ind.values:
                 if ind.kind == "program_name":
-                    self.names[v.lower()] = ind
+                    add(self.names, v.lower(), ind)
                 elif ind.kind == "ip":
-                    self.ips[str(ipaddress.ip_address(v))] = ind
+                    add(self.ips, str(ipaddress.ip_address(v)), ind)
                 elif ind.kind == "cidr":
                     self.nets.append((ipaddress.ip_network(v, strict=False), ind))
                 elif ind.kind == "domain":
-                    self.domains[v.lower().rstrip(".")] = ind
+                    add(self.domains, v.lower().rstrip("."), ind)
                 else:
-                    self.prints[(ind.kind, normalize_value(ind.kind, v) if ind.kind in CONTENT_KINDS else v.lower())] = ind
+                    add(self.prints, (ind.kind, normalize_value(ind.kind, v) if ind.kind in CONTENT_KINDS
+                                      else v.lower()), ind)
         self.by_id = {ind.id: ind for ind in self.set.indicators}
         self._overlay = None
         self._kind_seen = set()
@@ -314,11 +324,7 @@ class IndicatorMatch(Playbook):
 
     def _matching(self, kind, value, *, local=True):
         if local:
-            source = self.names if kind == 'program_name' else self.ips if kind == 'ip' else None
-            ind = source.get(value.lower()) if source is not None else self.prints.get(
-                (kind, value if kind in CONTENT_KINDS else value.lower()))
-            if ind is not None:
-                yield ind
+            yield from self._local(kind, value)
         if self._overlay and kind in self._overlay.kinds:
             try:
                 value = normalize_value(kind, value)
@@ -326,6 +332,40 @@ class IndicatorMatch(Playbook):
                 return
             for row in self._overlay.find(kind, value):
                 yield self._from_row(row)
+
+    def _local(self, kind, value) -> list[Indicator]:
+        """Every local list entry naming this exact value (an address: its own entries, then each containing
+        network's; a domain: the entries for it and for each parent domain at a label boundary)."""
+        if kind == 'program_name':
+            return list(self.names.get(value.lower(), ()))
+        if kind == 'ip':
+            try:
+                ip = ipaddress.ip_address(value)
+            except ValueError:
+                return []
+            return [*self.ips.get(str(ip), ()), *(ind for net, ind in self.nets if ip.version == net.version
+                                                    and ip in net)]
+        if kind == 'domain':
+            labels = value.lower().rstrip('.').split('.')
+            return [ind for i in range(len(labels)) for ind in self.domains.get('.'.join(labels[i:]), ())]
+        return list(self.prints.get((kind, value if kind in CONTENT_KINDS else value.lower()), ()))
+
+    def _also_listed(self, ind: Indicator, role: str, value: str) -> str:
+        """A sentence naming the other local list entries that match the same value in the same role, or ''."""
+        kind = ('program_name' if ind.kind == 'program_name' else 'ip' if ind.kind in ('ip', 'cidr') else
+                'domain' if ind.kind == 'domain' else ind.kind)
+        if kind in CONTENT_KINDS:
+            try:
+                value = normalize_value(kind, value)
+            except ValueError:
+                return ''
+        others = [other for other in dict.fromkeys(self._local(kind, value)) if other.id != ind.id]
+        if not others:
+            return ''
+        others.sort(key=lambda other: (_LANE_RANK.get(other.lane, 9), other.id))
+        named = '; '.join(f'{other.id} ({other.label}, list {other.source}, lane {other.lane})' for other in others)
+        return (f' The same value is also matched by {len(others)} other listed indicator(s), each reported as its '
+                f'own finding: {named}.')
 
     def _unsearchable(self, counts):
         return [f'Indicator kind {kind} cannot be searched in {count} delivered record(s): no complete typed '
@@ -531,8 +571,7 @@ class IndicatorMatch(Playbook):
                 ip = ipaddress.ip_address(str(value))
             except ValueError:
                 continue
-            ind = self.ips.get(str(ip)) or next((i for net, i in self.nets if ip in net), None)
-            if ind is not None:
+            for ind in self._local('ip', str(ip)):
                 self._keep((ind.id, f"address:{side}", e.host, str(ip)), e, {"ind": ind, "field": fname})
             for ind in self._matching('ip', str(ip), local=False):
                 self._keep((ind.id, f'address:{side}', e.host, str(ip)), e, {'field': fname})
@@ -542,15 +581,6 @@ class IndicatorMatch(Playbook):
                     network = str(ipaddress.ip_network(f'{ip}/{prefix}', strict=False))
                     for ind in self._matching('cidr', network, local=False):
                         self._keep((ind.id, f'address:{side}', e.host, str(ip)), e, {'field': fname})
-
-    def _listed_domain(self, value: str) -> tuple[str, Indicator] | None:
-        name = value.lower().rstrip(".")
-        labels = name.split(".")
-        for i in range(len(labels)):
-            ind = self.domains.get(".".join(labels[i:]))
-            if ind is not None:
-                return name, ind
-        return None
 
     def _domains(self, e: TypedEvent) -> None:
         candidates: list[tuple[str, str, str]] = []          # (role, field, value)
@@ -576,11 +606,9 @@ class IndicatorMatch(Playbook):
                 candidates.append(("dns_answer", ANSWER_FIELD, answer["data"]))
         seen = set()            # one record counts once per (indicator, role, name), whichever fields carry it
         for role, fname, value in candidates:
-            hit = self._listed_domain(value)
             name = value.lower().rstrip('.')
-            def matches(hit=hit, name=name):
-                if hit is not None:
-                    yield hit[1]
+            def matches(name=name):
+                yield from self._local('domain', name)
                 labels = name.split('.')
                 for index in range(len(labels)):
                     yield from self._matching('domain', '.'.join(labels[index:]), local=False)
@@ -783,6 +811,8 @@ class IndicatorMatch(Playbook):
         if ind.attack:
             m.notes.append(f"indicator ATT&CK context: {list(ind.attack)}")
         m.claim += cited_phrase(len(evs), n, not missing) + (bound_note(missing, ends) if ends is not None else "")
+        if values is None:
+            m.claim += self._also_listed(ind, role, value)
         if values is not None:
             others = values[1:]
             m.claim += (f" These {n} record(s) are every match of {ind.id} by {host} in this role once the "
