@@ -16,9 +16,11 @@ from tests import throughput_fixture as tf
 # candidate left out and the prior versions restored the digest is the earlier one.
 # host.interpreter_external_connection 8->9 (its lane is marked as judged over every connect() call) moves only
 # that rule's version here: with the prior versions restored the digest is unchanged.
-CANDIDATE_GOLDENS = {4: (41, 'd8199e3d4b7ce0693d308c8d96b1ab1ed2f37ea1c6216b7c68efe4adac3b78bf'),
- 8: (41, 'd8199e3d4b7ce0693d308c8d96b1ab1ed2f37ea1c6216b7c68efe4adac3b78bf'),
- 16: (41, 'd8199e3d4b7ce0693d308c8d96b1ab1ed2f37ea1c6216b7c68efe4adac3b78bf')}
+# net.suricata_alert_stack 5->6 (a group of unattested relayed alert lines stays a lead) moves only the digests
+# holding the rule's version field; with the version set back to 5 they are the earlier ones.
+CANDIDATE_GOLDENS = {4: (41, '0468c0e2d5a8bee49d69821ae22ee5b61d34adaf33c4fdc53d5388e7c6ec75a9'),
+ 8: (41, '0468c0e2d5a8bee49d69821ae22ee5b61d34adaf33c4fdc53d5388e7c6ec75a9'),
+ 16: (41, '0468c0e2d5a8bee49d69821ae22ee5b61d34adaf33c4fdc53d5388e7c6ec75a9')}
 
 
 @pytest.mark.parametrize("mib", CANDIDATE_GOLDENS)

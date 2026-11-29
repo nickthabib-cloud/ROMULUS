@@ -52,11 +52,13 @@ from romulus.evidence.linux_catalog import (
 from romulus.evidence.normalize import (
     BOOT_FILL_FAMILIES,
     BOOT_INTERVAL_ORIGIN,
+    RELAY_ALERT_DUPLICATE,
     RPC_REMOTE_SCOPE_SKIP,
     BootIntervals,
     normalize_hits,
 )
 from romulus.evidence.suricata_protocols import SURICATA_PROTOCOL_FAMILIES
+from romulus.evidence.syslog_relay import ALERT_HEAD_UNTYPED, RELAY_ALERT_NORMALIZER
 from romulus.evidence.typed import TypedEvent
 from romulus.evidence.windows import (
     NXLOG_CHANNEL_SKIP,
@@ -712,6 +714,13 @@ class Sweep:
                     self._note_linux_shapes(target, ("linux.text",), [], contract)
                 return []
             datasets = LINUX_HOST_DATASETS
+            if contract.relay_syslog and all(contract.spec(name) is None
+                                             for name in ("event.dataset", "data_stream.dataset")):
+                # relayed syslog lines on a target that names no dataset anywhere: no query can select by dataset,
+                # so every record is read and each is recognized by its own shape (one that is not is counted as
+                # not normalized, never left out)
+                self._note_linux_shapes(target, ("linux.text",), [], contract)
+                return []
             plain, with_module, undated, unsearchable = dataset_selection(
                 datasets, module_searchable=contract.supports("event.module", "eq"),
                 input_type_searchable=contract.supports("input.type", "eq"))
@@ -770,6 +779,10 @@ class Sweep:
                         self.stats.setdefault("linux_text_not_retrieved", {}).setdefault(target, {})[name] = reason
             else:
                 unsearchable = [*unsearchable, "linux.text"]
+            if contract is not None and contract.relay_syslog:
+                # relayed syslog lines, as the preflight counted them (they name no dataset to be listed under)
+                count = ((profile.get("linux_text") or {}).get("relay") or {}).get("records")
+                present.setdefault("linux.text", {})["syslog relay"] = count if count is not None else "not counted"
         for logical in datasets:
             for shape in LINUX_SHIPPER_DATASETS.get(logical, ()):
                 if shape.dataset is not None and shape.dataset in inventory:
@@ -1908,7 +1921,8 @@ class Sweep:
             # an NXLog record of a catalogued provider and event id under a channel naming none of its classes
             # could be any of them: counted against their families (normalize_hits names them)
             if reason.startswith(("dataset:", "suricata event_type", NXLOG_CHANNEL_SKIP,
-                                  "text line in no recognized format:", "text line too long:", "eCAR "))
+                                  "text line in no recognized format:", "text line too long:", "eCAR ",
+                                  ALERT_HEAD_UNTYPED))
         }
 
     @staticmethod
@@ -2579,6 +2593,45 @@ class Sweep:
             duplicate_events.extend(zeek_duplicates)
             if zeek_superseded:
                 skips[ZEEK_INTERIM_SUPERSEDED] = skips.get(ZEEK_INTERIM_SUPERSEDED, 0) + zeek_superseded
+        relay_copies: list[TypedEvent] = []
+        if any(event.normalizer == RELAY_ALERT_NORMALIZER for event in events):
+            # A relayed alert's event id names its document, so a record read again is the event an earlier
+            # partition made. The same line read from another target (a site that indexes its sensors' lines
+            # twice) is a copy of the alert first read: recognized by what the line says, counted under its own
+            # reason, and never evaluated a second time.
+            stage = self._event_stage()
+            events, relay_duplicates = stage.unique_windows(events, producers=(RELAY_ALERT_NORMALIZER,))
+            duplicate_events.extend(relay_duplicates)
+            refused, why = stage.windows_refused, stage.windows_refusal_reason
+            relayed = [event for event in events if event.normalizer == RELAY_ALERT_NORMALIZER
+                       and isinstance(event.get("alert.line_identity"), str)]
+            # "another target" is another index: one sweep target can be a pattern over several indices, and a
+            # line two of them hold is a copy too
+            found, unkept, unkept_why = stage.relay_alert_copies(
+                [(event.get("alert.line_identity"), event.raw[0].target if event.raw else target, event.id)
+                 for event in relayed])
+            if found:
+                copied = {id(relayed[position]): first for position, first in found.items()}
+                # the copy as the alert first read, so its document joins that alert's citation when it is stored
+                relay_copies = [event.model_copy(update={"id": copied[id(event)]}) for event in relayed
+                                if id(event) in copied]
+                events = [event for event in events if id(event) not in copied]
+                skips[RELAY_ALERT_DUPLICATE] = skips.get(RELAY_ALERT_DUPLICATE, 0) + len(relay_copies)
+                self.repo.merge_evidence_raw(self.hunt_id, relay_copies, raw_sources)
+                for pb in self.pack:
+                    # a copy read from a sender known as an alert feed shows the alert already counted is the
+                    # sensor's own, whichever index was read first
+                    attest = getattr(pb, "attest_copies", None)
+                    if attest is not None and pb.id not in self.failed_rules:
+                        try:
+                            attest(relay_copies)
+                        except Exception as exc:  # noqa: BLE001 - a rule's defect fails that rule, never the sweep
+                            self._rule_failed(pb, exc, f"{target} relayed alert copies")
+            if refused or unkept:
+                reason = (f"relayed alert dedup state refused {refused + unkept} id(s): {why or unkept_why}; those "
+                          f"alerts were evaluated, but a copy of one in a later partition or target is evaluated "
+                          f"again, so counts over them may include duplicates")
+                zeek_state_reasons.append((reason, frozenset({"net_alert"})))
         if duplicate_events:
             skips["duplicate typed event across source partitions"] = len(duplicate_events)
             self.repo.merge_evidence_raw(self.hunt_id, duplicate_events, raw_sources)
@@ -2942,7 +2995,12 @@ class Sweep:
                 # records skipped or judged for a direction the default internal-network definition only assumes
                 assumed = pb.direction_assumed - before_assumed
                 incomplete = rule_partial or bool(missing) or bool(capped) or bool(assumed) or bool(consume_failure)
-                if not target_applicable:
+                copies_only = bool(relay_copies) and "net_alert" in evaluated_families and evaluated == 0
+                if copies_only:
+                    # the partition's alert lines were copies of alerts evaluated where they were first read: the
+                    # rule's records were here and were accounted for, which is not "no events"
+                    state = "evaluated_partial" if incomplete else "evaluated_complete"
+                elif not target_applicable:
                     state = "not_applicable_no_events"
                 elif not (evaluated_families & families) and evaluated == 0:
                     state = "not_applicable_no_events" if not rule_partial else "evaluated_partial"
@@ -2971,6 +3029,8 @@ class Sweep:
                 if missing:
                     reasons.append(f"missing_required={missing}: records lacked a field this rule needs")
                 detail = {"missing_required": missing, "reasons": reasons, "timing": timing}
+                if copies_only:
+                    detail["relayed_alert_copies"] = len(relay_copies)
                 if 'ics_tx' in pb.families and (selection := getattr(self, '_ics_selection', {}).get(target)):
                     reasons.extend(selection.reasons)
                     detail['ics_retrieval_filtered'] = selection.selected

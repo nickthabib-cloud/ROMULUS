@@ -224,8 +224,13 @@ class SuricataAlertStack(_Grouped):
     next_checks = ("ip_sessions for the source", "http_requests to the destination in the same minutes",
                    "entity_timeline of the destination host after the first alert")
 
-    version = "5"
+    version = "6"
     SIGNATURES_NAMED = 10
+    # Attestation is information: it never changes the lane the alerts' priority and classification give.
+    UNATTESTED_TEXT = (" These alerts are syslog lines relayed from a sender the source inventory does not show to "
+                       "be an alert feed: the records do not show that the IDS engine wrote them")
+    REASONS_HELD = 4
+    COPIES_HELD = 2000          # lines per group remembered as also read from a sensor's own feed
     SIGNATURES_HELD = 2000      # distinct signatures held per group; beyond it the count is "at least"
 
     def scope_partition(self, events: list[TypedEvent]) -> list[TypedEvent]:
@@ -242,6 +247,15 @@ class SuricataAlertStack(_Grouped):
             state = self.keep(key, e)
             if state is None:
                 continue
+            if e.get("alert.sender_attested") is not False:
+                # an alert the sensor's own record carries, or a relayed line from a sender known as an alert feed
+                state.extra["attested"] = True
+            else:
+                why = state.bag("unattested")
+                reason = e.get("alert.sender_attestation")
+                if isinstance(reason, str) and (reason in why or len(why) < self.REASONS_HELD):
+                    why.add(reason)
+                state.extra["relayed_unattested"] = True
             sigs = state.bag("sigs")
             sig = (e.get("alert.signature_id"), e.get("alert.signature"))
             if sig not in sigs:
@@ -261,6 +275,34 @@ class SuricataAlertStack(_Grouped):
                 self.name(state, "tagged", sig, e, 1)
         return []
 
+    def attest_copies(self, events) -> None:
+        """Copies of alerts this rule already counted, read from another target. A copy whose sender that target's
+        inventory shows to be an alert feed attests the alert it repeats (the same line cannot be in the sensor's
+        own feed unless the sensor wrote it); nothing is counted or cited again."""
+        for e in events:
+            if e.family == "net_alert" and e.get("alert.sender_attested") is True:
+                key = (e.get("source.ip"), e.get("destination.ip"), e.get("alert.category"), e.get("alert.severity"))
+                state = self.groups.get(key)
+                line = e.get("alert.line_identity")
+                if state is not None and isinstance(line, str):
+                    lines = state.bag("copy_lines")
+                    if line in lines or len(lines) < self.COPIES_HELD:
+                        lines.add(line)
+                    else:
+                        state.extra["copies_capped"] = True
+                    # written back, so the mark is kept wherever the group's state is held
+                    if not self.groups.put(key, state):
+                        self.note_limit("attestation", "a copy in a sensor's own alert feed could not be noted on "
+                                                       "the group of the alert it repeats (the groups' disk budget "
+                                                       "is spent); that group's claim may say a line's sender is "
+                                                       "not attested when it is")
+                elif state is None:
+                    # the group the copy repeats cannot be read back (its state was refused or is past the disk
+                    # budget): the attestation is not recorded, and the rule says so on its coverage
+                    self.note_limit("attestation", "a copy in a sensor's own alert feed could not be noted on the "
+                                                   "group of the alert it repeats; that group's claim may say its "
+                                                   "sender is not attested when it is")
+
     def finalize(self):
         out = []
         for key, state in self.reported():
@@ -271,6 +313,30 @@ class SuricataAlertStack(_Grouped):
                 sigs = sorted(state.bag("sigs"), key=lambda s: (str(s[1]), str(s[0])))
                 named = sorted(state.names("sigs", self.SIGNATURES_NAMED).values(), key=lambda s: (str(s[1]), str(s[0])))
                 lane, severity = alert_stack_lane(cat, sev, bool(state.extra.get("tagged")))
+                # who relayed the alerts is stated, never weighed: the lane is the priority's and classification's.
+                # The statement is about the lines the claim cites, each on its own: a cited line is attested by
+                # a copy only when that very line was also read from a sensor's own feed.
+                attestation = ""
+                if state.extra.get("relayed_unattested"):
+                    copied = state.bag("copy_lines")
+                    relayed = [e for e in evs if e.get("alert.sender_attested") is False]
+                    also = sum(1 for e in relayed if e.get("alert.line_identity") in copied)
+                    reasons = sorted(str(reason) for reason in state.bag("unattested"))
+                    why = " (" + "; ".join(reasons) + ")" if reasons else ""
+                    if relayed and also:
+                        attestation = (f" {also} of the {len(relayed)} cited line(s) relayed from a general syslog "
+                                       f"sender are also in a sensor's own alert feed, which attests those.")
+                        if also < len(relayed):
+                            rest = len(relayed) - also
+                            attestation += (f" For the other {rest}, the records do not show that the IDS engine "
+                                            f"wrote them{why}"
+                                            + ("; the feed's copies were remembered only up to a bound, so more of "
+                                               "them may be attested" if state.extra.get("copies_capped") else "")
+                                            + ".")
+                    else:
+                        attestation = (self.UNATTESTED_TEXT + why + "."
+                                       + (" Other alerts of this group are from an attested source."
+                                          if state.extra.get("attested") else ""))
                 names = "; ".join(f"'{s[1]}' (sid {s[0]})" for s in named[:3])
                 # the signatures of the cited alerts, ordered as the claim names signatures: by name, then id
                 cited_sigs = [sid for sid, _name in sorted(
@@ -287,12 +353,15 @@ class SuricataAlertStack(_Grouped):
                          f"{listed + ' or more' if capped and listed else listed}."
                          + (in_cited if len(sigs) > 1 else "")
                          + self.told(evs, state, missing, "alerts", "alert")
+                         + attestation
                          + " IDS alerts are signature matches, not proof of successful exploitation.")
                 e0 = evs[0]
                 m = Match(self.id, claim, self.claim_type, evs, [pf(e0, "alert.signature"), pf(e0, "alert.severity"),
                                                                 pf(e0, "source.ip"), pf(e0, "destination.ip")],
                           e0.ts, severity, lane, "medium", e0.entities(), group_key=f"{src}|{dst}|{cat}|{sev}",
                           context_ids=context)
+                if attestation:
+                    m.notes.append("sender attestation:" + attestation)
                 if isinstance(sev, int) and sev >= 3 and lane == "lead":
                     m.notes.append(f"priority {sev}, kept as a lead: " + (
                         f"the '{cat}' classtype is not one of the benign low-priority classtypes"

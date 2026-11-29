@@ -239,6 +239,92 @@ reconciliation is reported as not performed, with its reason, and the hunt is pa
 doc values are switched off carries that in its profiled type: no predicate searches a field that is not indexed,
 and no aggregation reads one without doc values.
 
+### Relayed syslog
+
+A relay that parses the syslog header itself (Logstash's syslog input, or a grok of the line followed by the
+syslog_pri filter) indexes one flat document per line and names no dataset: `logsource` (the header's host),
+`program` and `pid` (its tag), the header's priority as numbers (`priority`, or `facility` and `severity`; the
+filter's `syslog_pri` or its two codes), a string `host` (the address the relay received the line from), and the
+body alone in `message`. `evidence.syslog_relay` recognizes such a document by that shape only, after every other
+shape has declined it; a site-chosen `type` or tag is never read, and a document that carries another shipper's
+structure (an ECS `host`, `event`, `log`, `process` or `agent` object, a Windows event marker, an Arkime session's
+packet times) is not this shape. The recognition does not depend on the target's role.
+
+The envelope maps as follows. The host is the header's name in `logsource`, read as the other text headers are
+(lower case, no trailing dot, first label). A name that names no one machine (`localhost`, `-`, `(none)`, an empty
+name, a loopback address) is never a host identity, because every machine that says `localhost` would become one
+host and a sequence across them would read as one host's: such a line's host is the address the relay received it
+from (the string `host`), the event says so (that address is the sending machine's, or a relay forwarding several
+machines), and with no usable address the event has no host. The string `host` is always typed as the line's source
+address (`log.source.address`). It is the host's own address (`host.ip`) only when the preflight read every pair of
+peer address and header name (a page at a time, the names compared as events carry them) and this peer sends under
+one name; behind a peer that forwards for several machines, or without that pairing, no host takes it and the event
+says why. When the pairing is unknown the source profile says so, and the rule that joins inbound alerts to host
+execution is partial for the hosts it could not match (never on a sensor's alert, whose
+envelope address is the observer's). `@timestamp` is the event time as an ISO string or an epoch-millisecond number, and the facility and severity stay
+typed (`log.syslog.*`). Typed host events of relayed lines carry the shared readers' normalizer and an event id
+under the envelope reader's own version (`syslog-relay`), which the hunt manifest records. The body is `message`
+without its line end and leading spaces, with the sender's control-character escape `#011` read as a tab; nothing
+is stripped as a header. Program, pid, host and body are handed to the readers every other syslog shape uses, so a
+relayed line types exactly as the same line from the System integration does; origins name the relay's own fields
+and the citation is the document as indexed. A line of a program no reader types is a skip counted by program
+(`relayed syslog program '<name>' is not normalized`), offered to the mention scan, and does not make a rule
+partial. A body past the 64 KiB line bound is counted as too long and leaves the text families unresolved.
+
+A sensor's alert line under the program `suricata` (Suricata's syslog alert output: `[gid:sid:rev] <signature>
+[Classification: <text>] [Priority: n] {PROTO} source:port -> destination:port`, with no time of its own) is a
+`net_alert` record with the fields an EVE alert carries on that line, the sensor and time of the envelope, and a
+community ID computed from its 5-tuple; it has no flow id, application protocol, payload or signature metadata, and
+says so. The signature text is everything up to the last classification block. For an ICMP alert the sensor prints
+the packet's port slots, which hold neither ports nor a portable type and code, so none are typed; a line without
+those slots or without a classification is read too, and so is the alert file's line (a time and `[**]` markers)
+when a site relays that instead. Any other line under that program that names a signature (`[gid:sid:rev]`) or
+carries an alert trailer is an alert no reader typed, never an engine notice: a decoder event without addresses, a
+malformed trailer or an unknown form is counted under its reason and leaves the rules reading alerts partial on that
+partition (never "no events"). The same holds for another IDS's alert line under its own program: a signature id at
+the head of the body together with the trailer's words or its `{PROTO} a -> b` endpoints. A bracketed clock time or
+an alert quoted in the middle of an ordinary line is not one, and stays counted under its program. A sensor's JSON
+event log sent through syslog could hold any of its record types, so the rules reading any family an EVE record feeds
+are partial on that partition. It is known under any program name, after leading spaces, tabs, a byte order mark and
+the `@cee:` cookie, by an object that names an `event_type` near its start; it is not parsed, so a record a syslog
+size limit cut short is one too.
+
+One alert is one event. A relayed alert's event id, under the producer `suricata-syslog`, is what its line says and
+the document that holds it, so identical lines of one index (one signature firing twice on one flow in a
+millisecond) are separate alerts however they are read: in one batch, in several, or by a later query. What two
+documents holding the same line share is the line's key (`alert.line_identity`: sensor, time to the millisecond,
+`gid:sid:rev` and action, protocol, endpoints). A line a site indexes in two targets is evaluated once: copies in
+one batch are paired into one event citing both documents, and across partitions and targets the stage remembers
+each line's key with the target and event that first held it (one short row per line on the stage volume, charged
+to the hunt's state budget). A line whose key was first seen under another target is a copy: it is counted under
+its own reason, its document joins the first alert's citation when that alert is already stored, and the
+partition's alert cells read as evaluated, with the number of copies. If the store is refused, nothing is withheld:
+later copies are evaluated again, and every rule reading alerts is partial on those partitions with the reason.
+
+Who sent an alert line is not in the line. Any host that reaches the relay can write one under the IDS's program
+name, so a relayed alert counts as the sensor's only when its sender is known as an alert feed: the target holds
+only alert lines, or the preflight counted that sender sending alert lines and no other program (complete counts
+only). Every other relayed alert is typed with `alert.sender_attested` false, the reason attestation was not
+available (`alert.sender_attestation`: no inventory, an incomplete one, a header that names no machine, or a sender
+that also sends other programs) and a caveat that the record does not show the IDS engine wrote it. Attestation is
+information only: the alert rule gives the group the lane its priority and classification give, and states in the
+claim and its notes that the alerts were relayed by a sender not shown to be an alert feed, with the reasons. A
+cited line is attested by a copy only when that very line was also read from a sensor's own feed: the claim says how
+many of the cited relayed lines are, and keeps the reasons for the rest, so it agrees with the records it cites.
+
+The source profile counts a relay target's documents, programs and source hosts (the header names as events carry
+them; records whose header names no one machine are counted apart) and reads one bounded sample through the normalizer to say which programs' lines became typed events and which no reader
+types; doctor prints both. A target holding only alert lines, by a complete program inventory, is network alert
+telemetry; any other is a Linux host source, and it delivers the host families and `net_alert` together. A Windows
+or eCAR host source is never a relay target, in its contract or in its inventory. On a
+target that names no dataset anywhere every record is read and recognized by its own shape (a document of another
+shape is counted as not normalized); on a target that also holds other shippers' documents the dataset selection
+gains the envelope's own clause (a program and a source host are present). The field contract names the envelope's
+host and address by their exact fields under `host.name` and `host.ip`, which is what host queries and the
+site-network check read. An address the relay indexed as a string is counted and listed as written and is never
+matched by equality (another spelling of the same address would be missed), so a lookup of a host by its address
+does not count such a target as searched.
+
 ## Windows host source shapes
 
 Windows event logs can arrive as Winlogbeat or Elastic Agent records, flat NXLog records, or native EVTX JSON.

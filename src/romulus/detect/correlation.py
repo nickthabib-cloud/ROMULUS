@@ -1020,7 +1020,9 @@ def _alert_words(counts: dict[str, int]) -> str:
 def alert_lane(n: Net) -> str | None:
     """The lane SuricataAlertStack gives an alert of this category and priority on its own, judged from this alert's
     own metadata (the stack judges its whole group, so a group another tagged alert raised can be a lead there while
-    this record stays context here); None when the alert lacks the severity that stack requires."""
+    this record stays context here); None when the alert lacks the severity that stack requires. Who relayed an
+    alert (a syslog line's sender attestation) is stated in the stack's claim and on the event's caveats; it is no
+    input to this lane or to the stack's."""
     if n.alert_sev is None and n.alert_cat != "Not Suspicious Traffic":
         return None
     return alert_stack_lane(n.alert_cat, n.alert_sev, n.alert_tech)[0]

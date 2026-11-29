@@ -14,7 +14,7 @@ from romulus.evidence.linux_catalog import (
 )
 from romulus.evidence.normalize import ELASTIC_DATASET, ELASTIC_EVENT_TYPES
 from romulus.sources.models import CompiledQuery, Predicate, SearchIntent
-from romulus.sources.profile import FieldContract, mixed_text_query
+from romulus.sources.profile import FieldContract, mixed_text_query, relay_query
 from romulus.store.db import digest
 
 
@@ -125,6 +125,10 @@ def _linux_datasets(p: Predicate, contract: FieldContract, natives: tuple[str, .
     clauses = [{"terms": {field: plain}} for field in fields] if plain else []
     if "linux.text" in values and (text_clause := _linux_text_clause(contract, fields)) is not None:
         clauses.append(text_clause)
+    if "linux.text" in values and contract.relay_syslog and (
+            relay_clause := relay_query(contract.linux_fields or contract.fields)) is not None:
+        # relayed syslog lines name no dataset and no input: selected by their envelope's own fields
+        clauses.append(relay_clause)
     module = contract.spec("event.module", os_family="linux")
     for dataset, name in with_module:
         clauses.append({"bool": {"filter": [

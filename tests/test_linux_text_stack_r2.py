@@ -14,6 +14,8 @@ from romulus.hunt import sweep as sw
 from romulus.site import COLLECTION_SCHEMA, validate_site_content
 from tests import throughput_fixture as tf
 
+# net.suricata_alert_stack 5->6 (a group of unattested relayed alert lines stays a lead) moves only the digests
+# holding the rule's version field; with the version set back to 5 they are the earlier ones.
 TEXT_TYPES = {**tf.HOST_TYPES, "message": "text", "event.original": "text",
               "data_stream.dataset": "keyword", "input.type": "keyword", "log.file.path": "keyword"}
 FINDING_RULES = {"auth.password_guessing", "auth.success_new_source_after_failures", "mail.outbound_burst",
@@ -79,7 +81,7 @@ GOLDEN_TEXT_STACK = {'anchors': 'e23919dbbe190daf61b3494b7b21e344022b803a564803a
  'manifest': '360b957ab8c75bcfa8284d3537c5e23298c7d2576613002bd758c376203e7bcd',
  'raw': '64be31e697a32f93b1a71657560af514b2d430469cb3be19f44b8827985a7775',
  # host.account_or_group_change 7->8 moves only the rule cells (its version); every other digest is unchanged.
- 'rule_cells': 'ea17134087293de54649e7b5e3e0efdaf33404a9ca95053bc1a98237c21aa451',
+ 'rule_cells': '302bd69489b91b3473944c1fdc0631304c11d2b7f0299d214e5cf663a7034d4d',
  'stats': '64faa1b65d116f9fcc177c6defc3028cdf13a8db34724ccdc2db10f58214eabc',
  'tasks': '31db5bad23dca3ba0a6c4114135053177ece1b46af44576b3198b8967c6762bb'}
 
