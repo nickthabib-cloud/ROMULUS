@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -12,7 +11,8 @@ import pytest
 from romulus.detect.powershell_tokens import read_event_script
 from romulus.detect.windows_proxy import PowerShellEncodedOrCradle
 from romulus.detect.windows_scripts import runs_code
-from tests.test_windows_script_round3 import native
+from tests.cost_support import LINEAR_16X, growth
+from tests.test_windows_script_round3 import fresh, native
 from tests.test_windows_script_round5 import DOWNLOAD
 from tests.test_windows_script_rules import RULES
 from tests.windows_process_support import run, sysmon1
@@ -158,24 +158,25 @@ def test_native_receiver_rebinding_and_other_name_writes_keep_exact_facts(source
 
 
 def test_native_nested_wmi_create_reading_has_linear_cost():
-    # the child runs this file as a script, so it needs the repository root to import the `tests` package
+    # the child runs this file as a script, so it needs the repository root to import the `tests` package; its timeout
+    # only guards against a reading that never returns, far above any linear one even on a busy host
     root = str(Path(__file__).resolve().parents[1])
     env = {**os.environ, 'PYTHONPATH': os.pathsep.join(p for p in (root, os.environ.get('PYTHONPATH')) if p)}
     child = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--wmi-cost-probe'],
-                           capture_output=True, text=True, timeout=20, check=False, env=env)
+                           capture_output=True, text=True, timeout=300, check=False, env=env)
     assert child.returncode == 0, child.stdout + child.stderr
-    timings = json.loads(child.stdout)
-    assert timings[-1]['seconds'] < 2
-    assert timings[-1]['seconds'] <= 8 * max(timings[0]['seconds'], .03)
+    result = json.loads(child.stdout)
+    # sixteen times the nesting, read in the same process: quadratic reading would grow 256-fold
+    assert result['growth'] <= LINEAR_16X, result
 
 
 if __name__ == '__main__' and '--wmi-cost-probe' in sys.argv:
-    timings = []
-    for count in (2000, 8000):
-        source = DOWNLOAD + '(' * count + "[wmiclass]'win32_process'" + ').Create($f)' * count
-        event = native(source)
-        started = time.perf_counter()
-        [match] = RULES['download']().consume([event])
-        assert match.proposed_lane == 'lead'
-        timings.append({'count': count, 'seconds': time.perf_counter() - started})
-    print(json.dumps(timings))
+    def nested(count):
+        event = native(DOWNLOAD + '(' * count + "[wmiclass]'win32_process'" + ').Create($f)' * count)
+
+        def read():
+            [match] = RULES['download']().consume([fresh(event)])
+            assert match.proposed_lane == 'lead'
+        return read
+
+    print(json.dumps({'growth': growth(nested(500), nested(8000), limit=LINEAR_16X)}))

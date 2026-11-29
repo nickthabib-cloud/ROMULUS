@@ -11,7 +11,7 @@
 {%- endmacro %}
 
 {% macro finding_claim(c, h, limit=220) -%}
-<a href="/findings/{{ c.id }}" data-finding-id="{{ c.id }}">{{ c.claim | truncate(limit) }}</a>{% if c.provenance == "agent" %} <b class="agent-provenance">AI agent · unconfirmed</b>{% if c.agent_hypothesis_id %} · <a href="/hunts/{{ h.id | urlencode }}/hypotheses/{{ c.agent_hypothesis_id | urlencode }}">Hypothesis</a>{% endif %}{% endif %}
+{% if c.claim_type == "mention" %}<b class="mention-label">Mention (text a record contains, not an action)</b> {% endif %}<a href="/findings/{{ c.id }}" data-finding-id="{{ c.id }}">{{ c.claim | truncate(limit) }}</a>{% if c.provenance == "agent" %} <b class="agent-provenance">AI agent · unconfirmed</b>{% if c.agent_hypothesis_id %} · <a href="/hunts/{{ h.id | urlencode }}/hypotheses/{{ c.agent_hypothesis_id | urlencode }}">Hypothesis</a>{% endif %}{% endif %}
 {%- endmacro %}
 
 {# A long text as a one-line summary that opens to the full text. `item` has summary, more and full. #}

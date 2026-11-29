@@ -20,8 +20,8 @@ import ntpath
 import re
 from datetime import UTC, datetime
 from functools import lru_cache
-from pathlib import Path
 
+from romulus.content.shipped import shipped_dir
 from romulus.detect.base import Match, Playbook, pf
 from romulus.detect.bounded import StateExhausted
 from romulus.detect.network_producers import protocol_record
@@ -50,7 +50,7 @@ _ACTIONS = frozenset({'FILE_RENAME', 'FILE_DELETE', 'FILE_CREATE', 'FILE_OPEN'})
 
 @lru_cache(maxsize=1)
 def note_names():
-    path = Path(__file__).resolve().parents[3] / 'content/network/ransom_notes.json'
+    path = shipped_dir('network') / 'ransom_notes.json'
     content = json.loads(path.read_text(encoding='utf-8'))
     return (frozenset(item['name'].casefold() for item in content['entries'] if 'pattern' not in item),
             tuple((item['suffix'], re.compile(item['pattern'])) for item in content['entries'] if 'pattern' in item))

@@ -86,7 +86,7 @@ def _quiet_with(monkeypatch, scope_targets, arkime, tshark):
     for function in ("check_es", "check_linux_text_sources", "check_site_networks", "check_ollama", "check_agent",
                      "check_triage_model", "check_secret_lengths", "check_secret_strength", "check_site",
                      "check_db_space", "check_mention_patterns", "check_web_tls", "check_session_secret",
-                     "check_index_patterns"):
+                     "check_index_patterns", "check_shipped_content"):
         monkeypatch.setattr(doctor, function, lambda *_a, _n=function, **_k: Check(_n, "ok"))
     monkeypatch.setattr(doctor, "check_arkime_auth", lambda _s: None)
     monkeypatch.setattr(doctor, "check_paths", lambda *_a: [Check("disk.free", "ok")])
@@ -183,9 +183,10 @@ def test_web_refuses_a_bad_key_with_a_message(tmp_path, monkeypatch, capsys, key
     for name in ("ROMULUS_SECRET_KEY", "ROMULUS_WEB_BIND", "ROMULUS_WEB_TLS_CERT", "ROMULUS_WEB_TLS_KEY",
                  "ROMULUS_WEB_ALLOW_PLAINTEXT", "ROMULUS_WEB_TRUSTED_PROXIES"):
         monkeypatch.delenv(name, raising=False)
-    import uvicorn
+    from romulus import web_exposure
     started = []
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: started.append(kw))
+    monkeypatch.setattr(web_exposure, "server_config", lambda app, s, **kw: started.append(kw))
+    monkeypatch.setattr(web_exposure, "run", lambda config: True)
     monkeypatch.setattr(web, "create_app", lambda s, env=None: object())
     assert cli.main(["--env-file", str(env), "web"]) == cli.EXIT_FAIL and not started
     err = capsys.readouterr().err

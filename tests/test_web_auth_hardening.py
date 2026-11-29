@@ -359,9 +359,10 @@ def _run_web(tmp_path, monkeypatch, lines):
     for name in ("ROMULUS_WEB_BIND", "ROMULUS_WEB_TLS_CERT", "ROMULUS_WEB_TLS_KEY", "ROMULUS_WEB_ALLOW_PLAINTEXT",
                  "ROMULUS_WEB_TRUSTED_PROXIES", "ROMULUS_COOKIE_SECURE"):
         monkeypatch.delenv(name, raising=False)
-    import uvicorn
     started = []
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: started.append(kw))
+    # the server is not run: what it would be started with is recorded instead
+    monkeypatch.setattr(serve, "server_config", lambda app, s, **kw: started.append(serve.uvicorn_options(s)))
+    monkeypatch.setattr(serve, "run", lambda config: True)
     monkeypatch.setattr(web, "create_app", lambda s, env=None: object())
     return cli.main(["--env-file", str(env), "web"]), started
 
@@ -383,18 +384,21 @@ def test_web_serves_plain_http_off_loopback_only_with_the_override(tmp_path, mon
 def test_web_serves_loopback_and_tls_without_the_override(tmp_path, monkeypatch):
     code, started = _run_web(tmp_path, monkeypatch, ["ROMULUS_WEB_BIND=127.0.0.1:8443"])
     assert code == cli.EXIT_OK and started[0]["ssl_certfile"] is None
+    cert, key = _tls_files(tmp_path)
+    os.chmod(key, 0o600)
     code, started = _run_web(tmp_path, monkeypatch, ["ROMULUS_WEB_BIND=0.0.0.0:8443",
-                                                     "ROMULUS_WEB_TLS_CERT=/x/cert.pem",
-                                                     "ROMULUS_WEB_TLS_KEY=/x/key.pem",
+                                                     f"ROMULUS_WEB_TLS_CERT={cert.as_posix()}",
+                                                     f"ROMULUS_WEB_TLS_KEY={key.as_posix()}",
                                                      "ROMULUS_WEB_TRUSTED_PROXIES=10.0.0.1"])
-    assert code == cli.EXIT_OK and started[0]["ssl_keyfile"] == "/x/key.pem"
+    assert code == cli.EXIT_OK and started[0]["ssl_keyfile"] == key.as_posix()
     assert started[0]["forwarded_allow_ips"] == ["10.0.0.1"]
 
 
 def test_doctor_judges_a_stage_directory_outside_the_home(tmp_path):
     stage = tmp_path / "elsewhere" / "stage"
     s = _settings(tmp_path / "home", stage_dir=stage)
-    modes = {s.home: 0o700, s.db_path.parent: 0o700, s.reports_dir: 0o700, s.logs_dir: 0o700, stage: 0o755}
+    modes = {s.home: 0o700, s.db_path.parent: 0o700, s.reports_dir: 0o700, s.logs_dir: 0o700, stage: 0o755,
+             s.db_path: 0o600}
     result = doctor.check_home_modes(s, posix=True, mode_of=lambda path: modes[path])
     assert result.status == "warn" and str(stage) in result.detail
 
@@ -464,7 +468,8 @@ def test_doctor_home_mode_rule(tmp_path):
                                                  (0o755, 0o755, "warn"), (0o700, 0o700, "ok")])
 def test_doctor_judges_subdirectories_only_under_an_open_home(tmp_path, home, child, status):
     s = _settings(tmp_path)
-    modes = {s.home: home, s.db_path.parent: child, s.reports_dir: child, s.logs_dir: child, s.stage_path: child}
+    modes = {s.home: home, s.db_path.parent: child, s.reports_dir: child, s.logs_dir: child, s.stage_path: child,
+             s.db_path: 0o600}
     result = doctor.check_home_modes(s, posix=True, mode_of=lambda path: modes[path])
     assert result.status == status
     if status == "warn":
@@ -479,9 +484,15 @@ def test_doctor_warns_on_an_open_home(tmp_path):
         os.chmod(path, 0o700)
     assert doctor.check_home_modes(s).status == "ok"
     os.chmod(s.logs_dir, 0o755)
-    result = doctor.check_home_modes(s)
-    assert result.status == "warn" and str(s.logs_dir) in result.detail
-    assert stat.S_IMODE(s.logs_dir.stat().st_mode) == 0o755
+    # inside a home that is private to its owner, a directory's own mode lets nobody in
+    assert doctor.check_home_modes(s).status == "ok"
+    os.chmod(s.home, 0o755)
+    try:
+        result = doctor.check_home_modes(s)
+    finally:
+        os.chmod(s.home, 0o700)
+    assert result.status == "warn" and str(s.logs_dir) in result.detail and f"{s.home} (open to" in result.detail
+    assert stat.S_IMODE(s.logs_dir.stat().st_mode) == 0o755          # doctor reports, it never changes a mode
 
 
 def test_doctor_runs_the_web_tls_check(tmp_path):

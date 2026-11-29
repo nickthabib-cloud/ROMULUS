@@ -15,8 +15,12 @@ from romulus.store import repo as repo_module
 from romulus.store import schema
 from romulus.store.db import make_engine, migrate
 from romulus.store.repo import Repo
+from tests.cost_support import STEP, EngineSteps
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
+# The most SQLite work (in units of cost_support.STEP virtual-machine instructions) one baseline probe may take over
+# a million count rows. Reading the million rows costs at least 1000 units.
+PROBE_STEPS = 100
 
 
 def _repo() -> Repo:
@@ -405,7 +409,7 @@ def test_migration_head_leaves_stored_candidates_about_every_record_they_cite(tm
     engine = make_engine(tmp_path / "candidate-context.db")
     with engine.begin() as connection:
         cfg = _alembic_config(connection)
-        assert ScriptDirectory.from_config(cfg).get_heads() == ["0050"]
+        assert ScriptDirectory.from_config(cfg).get_heads() == ["0051"]
         command.upgrade(cfg, "0016")
         connection.exec_driver_sql(
             "INSERT INTO hunt (id, created_at, created_by, manifest, manifest_digest, execution_state) "
@@ -944,14 +948,24 @@ def test_one_million_count_rows_stream_through_the_api_and_probes_stay_indexed(t
     )
     written = time.perf_counter() - started
     _snapshot_members(repo, "volume", ["seg-volume"])
-    started = time.perf_counter()
-    prevalence = repo.baseline_key_prevalence("id000500", "host", "volume", "bl.exec_path")
-    history = repo.baseline_key_history("id000500", "host", "host:h0007", "volume", "bl.exec_path")
-    peers = repo.baseline_peer_scopes("host", "volume", "bl.exec_path")
-    probed = time.perf_counter() - started
-    print(f"wrote {total} baseline_count rows in {written:.1f}s; three probes in {probed * 1000:.1f}ms")
+    # the probes' work is counted in SQLite virtual-machine instructions, not timed: a probe that reads an index
+    # costs the same however many rows the table holds, a table scan at least one instruction per row it reads
+    counter, steps = EngineSteps(repo.engine), {}
+    with counter:
+        prevalence = repo.baseline_key_prevalence("id000500", "host", "volume", "bl.exec_path")
+    steps["prevalence"] = counter.steps
+    with counter:
+        history = repo.baseline_key_history("id000500", "host", "host:h0007", "volume", "bl.exec_path")
+    steps["history"] = counter.steps
+    with counter:
+        peers = repo.baseline_peer_scopes("host", "volume", "bl.exec_path")
+    steps["peers"] = counter.steps
+    print(f"wrote {total} baseline_count rows in {written:.1f}s; probe steps (x{STEP}) {steps}")
     assert prevalence == scopes and len(history) == 1 and peers == scopes
-    assert written < 900 and probed < 2.0
+    # a full scan of the million rows is at least 1000 units; an indexed probe is a few
+    assert max(steps.values()) <= PROBE_STEPS, steps
+    # the write is bounded only against a hang: 1M rows stream in well under two minutes on a quiet host
+    assert written < 900
 
 
 def test_delete_hunt_keeps_an_event_another_hunts_observation_cites_as_its_first_event():

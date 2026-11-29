@@ -15,6 +15,7 @@ from romulus.decide.policy import LANE_ORDER
 from romulus.detect.metadata import hunt_rule_metadata, is_sigma_id, pinned_rule_ids
 from romulus.detect.netdef import coverage_shown, recorded_view
 from romulus.detect.registry import ALL_PLAYBOOKS
+from romulus.evidence import surrogates
 from romulus.evidence.raw_citation import RAW_GATE, RAW_ID_PREFIX, RAW_LABEL_PLURAL, raw_record_view
 from romulus.hunt.publish import subject_event_ids
 from romulus.hunt.rank import PASS_FINAL, rank_summary, rank_unranked
@@ -45,10 +46,40 @@ REPORTABLE_LANES = ("urgent", "high", "lead")
 CONCLUDED_CASE_STATUSES = {"closed", "parked", "escalated"}
 LEGACY_AGENT_MODE_KEY = "agent_mode"
 MODEL_SWITCHES_SHOWN = 20
+# the paths of repaired text (lone surrogates replaced) a manifest names; the count beside them is exact
+UNENCODABLE_PATHS = 20
 
 
 def _jsonable(v):
     return json.loads(json.dumps(v, default=str))
+
+
+def _encodable(value, path: str, found: list[str]):
+    """The JSON value with every lone UTF-16 surrogate in its keys and text replaced with U+FFFD (the same object
+    where nothing changed), appending to `found` where each was: a list item is named by its `id` when it has one
+    (a finding, an incident), else by its index."""
+    if not surrogates.dirty(value):
+        return value
+    if isinstance(value, str):
+        found.append(path or "<value>")
+        return surrogates.sanitize(value)[0]
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            name = surrogates.sanitize(key)[0] if isinstance(key, str) else key
+            child = f"{path}.{name}" if path else str(name)
+            if name != key:
+                found.append(f"{child} (key)")
+            out[name] = _encodable(item, child, found)
+        return out
+    if isinstance(value, list):
+        return [_encodable(item, f"{path}[{_item_label(item, index)}]", found) for index, item in enumerate(value)]
+    return value
+
+
+def _item_label(item, index: int) -> str:
+    named = item.get("id") if isinstance(item, dict) else None
+    return surrogates.sanitize(named)[0] if isinstance(named, str) and named else str(index)
 
 
 def _citations(repo: Repo, cand: dict) -> list[dict]:
@@ -992,9 +1023,18 @@ def build_manifest(repo: Repo, hunt_id: str, actor: str, *, settings=None) -> di
     if fleet_gaps:
         m["integrity"]["incomplete_fleet_host_lists"] = fleet_gaps
         m["integrity"]["finalizable"] = False
-    # values seen in the findings' typed evidence, exported beside the report as STIX 2.1 and CSV
-    m["indicators"] = indicators_view(repo, hunt_id, findings, m["internal_networks"], settings)
-    return _jsonable(m)
+    # Every text the renderers read is made encodable here, once: a lone UTF-16 surrogate (stored model or telemetry
+    # text can hold one) is replaced with U+FFFD and counted, so the JSON, Markdown, DOCX and web show the same text.
+    repaired: list[str] = []
+    m = _encodable(_jsonable(m), "", repaired)
+    # values seen in the findings' typed evidence, exported beside the report as STIX 2.1 and CSV; read from the
+    # manifest's own findings, as the export reads them when the files are written
+    m["indicators"] = _encodable(_jsonable(indicators_view(
+        repo, hunt_id, m["findings"], m["internal_networks"], settings)), "indicators", repaired)
+    if repaired:
+        m["integrity"]["unencodable_text"] = {"fields": len(repaired), "paths": repaired[:UNENCODABLE_PATHS],
+                                              "replacement": "U+FFFD"}
+    return m
 
 
 def _apply_ranking(repo: Repo, hunt_id: str, findings: list[dict], candidates: list[dict]):
@@ -1546,6 +1586,10 @@ def canonical_manifest(repo: Repo, hunt_id: str, actor: str = "canonical") -> di
         link["target_finding_ids"] = sorted(link["target_finding_ids"])
     graph["links"].sort(key=lambda link: link["id"])
     graph["edges"].sort(key=lambda edge: (edge["pair"], edge["link_key"]))
+    # each incident reads only the edges that leave its members, indexed once (in the edges' order)
+    edges_from: dict[str, list[dict]] = {}
+    for edge in graph["edges"]:
+        edges_from.setdefault(edge["pair"][0], []).append(edge)
     for incident in graph["incidents"]:
         incident["finding_ids"] = sorted(incident["finding_ids"])
         incident["timeline"] = sorted(
@@ -1553,9 +1597,10 @@ def canonical_manifest(repo: Repo, hunt_id: str, actor: str = "canonical") -> di
         )
         incident["link_ids"] = sorted(incident["link_ids"])
         member_ids = set(incident["finding_ids"])
+        member_edges = [edge for item in incident["finding_ids"] for edge in edges_from.get(item, ())]
         incoming = {
-            edge["pair"][1] for edge in graph["edges"]
-            if edge["style"] == "observed" and set(edge["pair"]) <= member_ids
+            edge["pair"][1] for edge in member_edges
+            if edge["style"] == "observed" and edge["pair"][1] in member_ids
         }
         entry_candidates = member_ids - incoming
         incident["entry_point"] = min(
@@ -1571,7 +1616,7 @@ def canonical_manifest(repo: Repo, hunt_id: str, actor: str = "canonical") -> di
         # the narrative follows the timeline: rebuild it from the content-ordered incident
         incident["narrative"] = incident_narrative(incident, canonical_findings, [
             {"from": edge["pair"][0], "to": edge["pair"][1], "link_id": edge["link_key"],
-             "link_type": edge["link_type"], "style": edge["style"]} for edge in graph["edges"]
+             "link_type": edge["link_type"], "style": edge["style"]} for edge in member_edges
         ])
     graph["incidents"].sort(key=lambda incident: incident["id"])
     investigations = canonical["investigations"]

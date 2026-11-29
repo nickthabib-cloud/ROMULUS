@@ -8,7 +8,6 @@ accounts and addresses are invented (documentation ranges).
 """
 import json
 import random
-import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -32,6 +31,7 @@ from romulus.hunt.links import LinkAnchor, LinkFetcher, LinkWindow
 from romulus.sources.models import Completeness, SearchOutcome, Window
 from romulus.store.db import make_engine, migrate
 from romulus.store.repo import DERIVED_BOOT_SUFFIX, Repo
+from tests.cost_support import relative_cost
 from tests.test_boot_identity import (
     BOOT_A,
     BOOT_B,
@@ -720,15 +720,20 @@ def test_ten_thousand_boundaries_on_one_host_place_by_bisect():
             boots.observe(f"h{host}", f"{host:016x}{n:016x}", us(1000 * n + 900), f"o{host}-{n}b")
     times = [100 * k + offset for k in range(0, 10_000, 2) for offset in (0, 15, 19.5, 50, 80.5, 99)]
     events = [aev("process_exec", at(seconds), process__pid=7) for seconds in times]
-    started = time.perf_counter()
     boots.fill(events)
-    elapsed = time.perf_counter() - started
     for seconds, event in zip(times, events, strict=True):
         offset = seconds % 100
         expected = BOOT_A if SKEW <= seconds <= 1_000_000 - SKEW and abs(offset - 50) > SKEW else None
         assert boot(event) == expected, seconds
     assert placed(boots, 1500, host="h7") == "0000000000000007" + "0000000000000001"
-    assert elapsed < 5.0, elapsed                              # a scan of every boundary per event takes minutes
+    # Placing them all again (rederive places every derived boot afresh) in reference passes timed in this process
+    # (`tests.cost_support`): a bisect costs well under one; a scan of every boundary per event costs hundreds. The
+    # bound is about five seconds on a quiet host.
+    cost = relative_cost(lambda: boots.fill(events, rederive=True), limit=40)
+    assert cost <= 40, cost
+    assert [boot(event) for event in events[:12]] == [
+        BOOT_A if SKEW <= seconds <= 1_000_000 - SKEW and abs(seconds % 100 - 50) > SKEW else None
+        for seconds in times[:12]]
 
 
 def _reference(boots, host, when):

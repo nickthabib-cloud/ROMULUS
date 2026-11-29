@@ -370,13 +370,13 @@ def compile_es(intent: SearchIntent, contract: FieldContract, flavor: str = "ela
             sources.append({g: {"terms": {"field": spec.aggregation_native or spec.native, "missing_bucket": True}}})
         body = {"size": 0, "query": query, "track_total_hits": True,
                 "aggs": {"g": {"composite": {"size": min(1000, intent.max_records), "sources": sources},
-                               "aggs": {"first": {"min": {"field": contract.time_field}},
-                                        "last": {"max": {"field": contract.time_field}}}}}}
+                               "aggs": {"first": {"min": {"field": contract.time_field, **date_text_format(contract)}},
+                                        "last": {"max": {"field": contract.time_field, **date_text_format(contract)}}}}}}
     elif intent.kind == "histogram":
         sec = intent.interval_seconds or 3600
         body = {"size": 0, "query": query, "track_total_hits": True,
                 "aggs": {"h": {"date_histogram": {"field": contract.time_field, "fixed_interval": f"{sec}s",
-                                                  "min_doc_count": 0,
+                                                  "min_doc_count": 0, **date_text_format(contract),
                                                   "extended_bounds": {"min": intent.window.start.isoformat(),
                                                                       "max": intent.window.end.isoformat()}}}}}
         if contract.zeek_sensor:
@@ -392,6 +392,21 @@ def compile_es(intent: SearchIntent, contract: FieldContract, flavor: str = "ela
     fp = digest({"target": intent.target, "kind": intent.kind, "body": body})
     return CompiledQuery(backend=flavor, target=intent.target, body=body, fingerprint=fp,
                          time_unit=time_unit(contract))
+
+
+def date_text_format(contract: FieldContract) -> dict:
+    """The date format a time aggregation must name on a date-mapped time field. Without one, Elasticsearch and
+    OpenSearch write bucket keys and min/max values in the field mapping's first format, and parse extended bounds
+    with it, so a custom @timestamp format (`yyyy-MM-dd HH:mm:ss`, `epoch_millis`) would make the window's ISO
+    bounds unparseable and its keys naive or numeric. The format named is the one a default mapping writes, so the
+    text is the same as before for such a mapping. A time field mapped as a number takes none."""
+    if contract.zeek_sensor or numeric_milliseconds(contract):
+        return {}
+    spec = contract.fields.get(contract.time_field)
+    if spec is not None and spec.type not in {"date", "date_nanos"}:
+        return {}
+    nanos = spec is not None and spec.type == "date_nanos"
+    return {"format": "strict_date_optional_time_nanos" if nanos else "strict_date_optional_time"}
 
 
 def time_unit(contract: FieldContract) -> str:
