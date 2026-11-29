@@ -28,9 +28,15 @@ become one host. Such a line's host is the address the relay received it from (t
 says so; with neither, the event has no host.
 
 Who sent an alert line. Any host that can reach the relay can write a line under the IDS's program name (`logger -t
-suricata`). The envelope cannot show that a line came from the IDS engine, so an alert line counts as the sensor's
-only when its sender is one the target's inventory shows sending nothing but alert lines (`alert_sender_attested`);
-every other relayed alert is typed with a caveat and a typed marker, and no rule lifts it above a lead.
+suricata`). The envelope cannot show that a line came from the IDS engine, so an alert line is attested as the
+sensor's only when its sender is one the target's inventory shows sending nothing but alert lines
+(`alert_sender_attestation`). Every other relayed alert is typed with a caveat, a typed marker and the reason
+attestation was not available. Attestation is information for the analyst: it never lowers an alert's lane.
+
+Whose address the peer is. The string `host` is the address the relay received the line from. It is the sending
+machine's own address only when the source inventory shows that address sending under one header name; behind a
+forwarding relay several machines share it. It is always typed as the line's source address
+(`log.source.address`), and as the host's own address (`host.ip`) only with that one-to-one evidence.
 
 The body. rsyslog replaces a control character it receives with its escape prefix and the character's three-digit
 octal code (`$EscapeControlCharactersOnReceive`, `$ControlCharacterEscapePrefix`), so a tab arrives as the four
@@ -58,6 +64,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -95,7 +102,11 @@ _FOREIGN_KEYS = ("event.dataset", "data_stream.dataset", "event.module", "host.n
 NONUNIQUE_HOSTS = frozenset({"localhost", "localhost4", "localhost6", "ip6-localhost", "ip6-loopback", "-",
                              "(none)", "none", "unknown"})
 PEER_HOST_CAVEAT = ("Host is the address the relay received the line from: the syslog header names no unique host "
-                    "(a name such as localhost that many machines give themselves)")
+                    "(a name such as localhost that many machines give themselves); that address is the sending "
+                    "machine's, or a relay forwarding several machines")
+PEER_ADDRESS_CAVEAT = ("The address the relay received this line from is not typed as the host's own address: the "
+                       "source inventory does not show it belongs to this one host (it may be a relay forwarding "
+                       "several machines)")
 NO_HOST_CAVEAT = ("The syslog header names no unique host and the relay recorded no sender address: the event is "
                   "attributed to no host")
 _PRIORITY_NAMES = ("priority", "syslog_pri")
@@ -375,6 +386,20 @@ _SIGNATURE_ID = re.compile(r"\[\d{1,10}:\d{1,10}:\d{1,10}\]")
 _ALERT_WORDS = ("[Classification:", "[Priority:", "[**]")
 ALERT_SHAPE_WINDOW = 512
 UNREAD_ALERT_FORM = ALERT_HEAD_UNTYPED + "it names a signature or an alert trailer in a form no reader types"
+EVE_OVER_SYSLOG = ALERT_HEAD_UNTYPED + "a JSON event record (EVE) sent through syslog is not read"
+OTHER_PROGRAM_ALERT = ALERT_HEAD_UNTYPED + "an alert-shaped line under a program whose alerts no reader types"
+
+
+def eve_shaped(body: str) -> bool:
+    """Whether a body is a JSON object naming an `event_type`: an EVE record a sensor sent through syslog. One
+    bounded parse (the body is within the line bound)."""
+    if not isinstance(body, str) or not body.startswith("{") or len(body) > MAX_BODY_CHARS:
+        return False
+    try:
+        record = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and isinstance(record.get("event_type"), str)
 
 
 def alert_shaped(body: str) -> bool:
@@ -422,13 +447,40 @@ UNATTESTED_ALERT_CAVEAT = ("Alert line relayed from a general syslog sender: the
                            "the IDS engine (any host that reaches the relay can write a line under this program)")
 
 
-def alert_sender_attested(contract, sender: str | None) -> bool:
-    """Whether a relayed alert line's sender is one the target's own inventory shows to be an alert feed: the target
-    holds only alert lines (it was profiled as network alert telemetry), or the preflight counted this sender
-    sending alert lines and no other program. Without a contract, or without a complete inventory, no sender is."""
+ATTESTED_FEED = "the target holds only alert lines (a sensor's alert feed)"
+ATTESTED_SENDER = "the source inventory shows this sender sending alert lines and no other program"
+UNATTESTED_NO_INVENTORY = "no source inventory of this target's senders was available"
+UNATTESTED_INCOMPLETE = ("the source inventory of senders is incomplete (programs or hosts past its bound, a partial "
+                         "answer, or records whose header names no one machine)")
+UNATTESTED_OTHER_SENDER = ("this sender also sends other programs, or is not among the senders the source inventory "
+                           "counted")
+UNATTESTED_UNNAMED = "the line's header names no one machine"
+
+
+def alert_sender_attestation(contract, sender: str | None, named: bool = True) -> tuple[bool, str]:
+    """(whether a relayed alert line's sender is an alert feed by the target's own inventory, why). It is when the
+    target holds only alert lines (it was profiled as network alert telemetry), or the preflight counted this sender
+    sending alert lines and no other program. Without a contract, a complete inventory or a header name of its own,
+    no sender is, and the reason says which."""
     if contract is None or not getattr(contract, "relay_syslog", False):
-        return False
+        return False, UNATTESTED_NO_INVENTORY
     if getattr(contract, "role", None) == "network":
-        return True
+        return True, ATTESTED_FEED
     senders = getattr(contract, "relay_alert_senders", None)
-    return sender is not None and senders is not None and sender in senders
+    if senders is None:
+        return False, UNATTESTED_INCOMPLETE
+    if sender is None or not named:
+        return False, UNATTESTED_UNNAMED
+    return (True, ATTESTED_SENDER) if sender in senders else (False, UNATTESTED_OTHER_SENDER)
+
+
+def alert_sender_attested(contract, sender: str | None) -> bool:
+    return alert_sender_attestation(contract, sender)[0]
+
+
+def peer_is_host_address(contract, peer: str | None) -> bool:
+    """Whether the address the relay received a line from is the sending host's own, by the target's inventory: the
+    preflight counted every peer address with the header names it sends under, completely, and this one sends under
+    one name. Without that evidence the address may be a forwarding relay's."""
+    shared = getattr(contract, "relay_shared_peers", None) if contract is not None else None
+    return peer is not None and shared is not None and peer not in shared

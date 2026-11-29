@@ -112,7 +112,11 @@ PINNED_EVIDENCE = {9: "4e9103b2e1eab468361e1cde83127dd13cd5d87a4c7a0926ac35cf211
                    # dataset before, so no stored event is superseded and the epoch stays 21: every other record
                    # normalizes exactly as before (the normalization, pivot and stack goldens are unchanged), and the
                    # event ids of existing sources do not move.
-                   21: "4176206b6a8716be28ad51970fa7542dac2e519e78febcfd0d1b0a0d81e0acf6"}
+                   # Then the sudo command record is read by a linear reader that gives exactly what the expression
+                   # gave (tested against it), and relayed lines take their host identity, source address and alert
+                   # identity as evidence.syslog_relay documents, under the relay producers' own versions
+                   # (syslog-relay, suricata-syslog): no record of an existing source normalizes differently.
+                   21: "7f9289dce48328db7cd7c512b74047882bb5e9432459e43493dbe487868a489d"}
 WINDOWS_EVIDENCE_FILES = ("community.py", "windows.py", "windows_catalog.py", "windows_reassembly.py", "rpc_catalog.py")
 PINNED_WINDOWS = {
     # A record's host addresses stand beside its stable source identifier, so clones that share the identifier
@@ -185,9 +189,10 @@ ARKIME_EVIDENCE_FILES = ("normalize.py", "arkime_protocols.py", "raw_scrub.py", 
 # Nor does the dispatcher's optional report of the records no normalizer read, nor that report's audit text and
 # Windows records on a network target.
 # Nor does the reading of relayed syslog documents, which no EVE or Arkime record is.
-PINNED_SURICATA = {"suricata-eve@2": "568fee20f8e92ea840c01990c4c628aa520b0c8e315589550bb3a9f56a8ab07e",
+# Nor does the linear sudo reader, nor what the dispatcher does with relayed lines.
+PINNED_SURICATA = {"suricata-eve@2": "b9abe69c8416501b87698e4379d852c23a6d409521a831b0a9c6f0f905c0cda8",
                    "suricata-eve@1": "8aba0c3bbb2061eef70c0c9dd77e5ab49a42bbed9a68b01ba4b4eeffad181e38"}
-PINNED_ARKIME = {"arkime@1": "8601b7aee05607cc0c649df14b756ca6b4a8a640b9756b873786160c89376e8c"}
+PINNED_ARKIME = {"arkime@1": "a234f254e3405abd0c6cd0ae6403a8ad7e6c271ebcf3a0c0688a44770765f530"}
 
 
 # The packet stage's normalizer: HTTP bodies rebuilt by TShark -> http_body events, and TCP connections rebuilt
@@ -326,7 +331,9 @@ RELAY_ALERT_EVIDENCE_FILES = ("syslog_relay.py", "normalize.py", "linux_service_
 # Version 2: an alert's identity is its line and the document that holds it (identical lines of one index are never
 # merged), the sensor is the envelope's host identity (never a header name such as localhost), a line in the alert
 # file's form or an unread alert form is no longer a notice, and each alert says whether its sender is an alert feed.
-PINNED_RELAY_ALERT = {"suricata-syslog@2": "8af7b9f21d10b0ed99a6b69ebbf092cc9da1d785b42a02339df17c6c8903134b",
+# (Version 2 has not been released: its digest also holds the sender attestation's reason, the line's source address
+# and the unread forms counted as alerts not typed.)
+PINNED_RELAY_ALERT = {"suricata-syslog@2": "4fc4eca62c6dc89bf4845f10091aa891e37ba2d0619859605d6753f5e4ed4199",
                       "suricata-syslog@1": "4752e7474bd9ef8920748911e8806a1af73ba84f138828895381b030717983d9"}
 
 

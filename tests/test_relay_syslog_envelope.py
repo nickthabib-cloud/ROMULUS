@@ -20,6 +20,8 @@ from romulus.evidence.normalize import SYSLOG_TIME_CAVEAT, normalize_hits, raw_d
 from romulus.evidence.syslog_relay import (
     MAX_BODY_CHARS,
     NO_HOST_CAVEAT,
+    OTHER_PROGRAM_ALERT,
+    PEER_ADDRESS_CAVEAT,
     PEER_HOST_CAVEAT,
     RELAY_NORMALIZER,
     RELAY_SHAPE,
@@ -195,11 +197,12 @@ def test_envelope_mapping_host_address_time_program_pid_and_priority():
     hit = rf.relay_doc("sshd", "Accepted password for user1 from 203.0.113.9 port 40001 ssh2",
                        when=rf.T0 + timedelta(milliseconds=123), pid="2200", native_id="e1")
     original = copy.deepcopy(hit)
-    [event], skips = _one(hit)
+    [event], skips = _one(hit, contract=rf.paired_contract())
     assert not skips and hit == original                              # the caller's document is never changed
     assert event.host == "host1" and event.ts == rf.T0 + timedelta(milliseconds=123)
     values = _values(event)
     assert values["host.ip"] == "192.0.2.10" and values["log.syslog.hostname"] == "host1"
+    assert values["log.source.address"] == "192.0.2.10"
     assert (values["log.syslog.priority"], values["log.syslog.facility.code"], values["log.syslog.severity.code"],
             values["log.syslog.facility.name"], values["log.syslog.severity.name"]) == (
         38, 4, 6, "security/authorization", "Informational")
@@ -217,8 +220,8 @@ def test_envelope_mapping_host_address_time_program_pid_and_priority():
 
 def test_the_string_host_is_an_address_never_an_ecs_object_and_a_name_there_is_not_typed():
     [event], _ = _one(rf.relay_doc("sshd", "Accepted password for user1 from 203.0.113.9 port 1 ssh2",
-                                   address="2001:DB8::10"))
-    assert event.get("host.ip") == "2001:db8::10"
+                                   address="2001:DB8::10"), contract=rf.paired_contract())
+    assert event.get("host.ip") == "2001:db8::10" == event.get("log.source.address")
     for address in ("relay.example.test", None, "   "):
         [event], _ = _one(rf.relay_doc("sshd", "Accepted password for user1 from 203.0.113.9 port 1 ssh2",
                                        address=address))
@@ -352,6 +355,37 @@ def test_a_sequence_across_two_machines_that_both_say_localhost_is_never_one_hos
     assert "192.0.2.31" in finding["claim"] and "localhost" not in finding["claim"]
 
 
+def test_the_peer_address_is_a_hosts_own_only_when_the_inventory_pairs_it_with_one_name():
+    """Several machines behind one forwarding relay share its address. The address is always the line's source
+    address; it is the host's own address (`host.ip`) only when the source inventory counted every peer and this one
+    sends under one header name. Behind a shared peer, or without that inventory, no host takes it: an alert to
+    that address is then never linked to one of the machines as its own address."""
+    from romulus.sources.profile import contract_from_types
+
+    behind = [rf.relay_doc("sshd", LOGIN, logsource=name, address="192.0.2.50", native_id=f"p-{name}")
+              for name in ("host5", "host6")]
+    for contract in (contract_from_types(rf.SYSLOG_INDEX, rf.relay_types(), relay_shared_peers=("192.0.2.50",)),
+                     contract_from_types(rf.SYSLOG_INDEX, rf.relay_types()), None):
+        events, skips, errors = normalize_hits(copy.deepcopy(behind), contract=contract)
+        assert not skips and not errors and [event.host for event in events] == ["host5", "host6"]
+        for event in events:
+            assert not event.has("host.ip") and event.get("log.source.address") == "192.0.2.50"
+            assert PEER_ADDRESS_CAVEAT in event.caveats
+            assert ("ip", "192.0.2.50", "src") not in event.entities()
+            assert not [entity for entity in event.entities() if entity[1] == "192.0.2.50"]
+    # one name per peer, by a complete inventory: the address is that host's own
+    paired = contract_from_types(rf.SYSLOG_INDEX, rf.relay_types(), relay_shared_peers=("192.0.2.99",))
+    events, _skips, _errors = normalize_hits(copy.deepcopy(behind[:1]), contract=paired)
+    assert events[0].get("host.ip") == "192.0.2.50" and PEER_ADDRESS_CAVEAT not in events[0].caveats
+    # a header that names no one machine behind a shared peer: the peer is the best identity there is, and it says
+    # that the address may be a relay's
+    [event], _ = _one(rf.relay_doc("sshd", LOGIN, logsource="localhost", address="192.0.2.50"),
+                      contract=contract_from_types(rf.SYSLOG_INDEX, rf.relay_types(),
+                                                   relay_shared_peers=("192.0.2.50",)))
+    assert event.host == "192.0.2.50" and not event.has("host.ip")
+    assert PEER_HOST_CAVEAT in event.caveats and "a relay forwarding several machines" in PEER_HOST_CAVEAT
+
+
 def test_relayed_host_events_are_identified_under_the_envelope_readers_own_version():
     """The shared readers type the line (their normalizer names them); the event id carries the envelope reader's
     version, so an event typed under an earlier reading of the envelope is never reused for this one."""
@@ -380,7 +414,7 @@ def test_a_routed_line_becomes_the_event_its_reader_types(name, variant):
 
 SHIPPER_PAIRS = ["sshd_accepted", "sshd_failed", "sudo_command", "cron_session", "logind_session", "systemd_unit",
                  "kernel_module", "useradd", "su", "postfix_client"]
-ENVELOPE_FIELDS = {"host.ip", "host.hostname", "log.syslog.hostname", "log.syslog.priority",
+ENVELOPE_FIELDS = {"host.ip", "host.hostname", "log.source.address", "log.syslog.hostname", "log.syslog.priority",
                    "log.syslog.facility.code", "log.syslog.severity.code", "log.syslog.facility.name",
                    "log.syslog.severity.name"}
 
@@ -401,7 +435,7 @@ def test_a_relayed_line_types_exactly_as_the_same_line_from_the_system_integrati
         theirs.family, theirs.outcome, theirs.host, theirs.ts, theirs.normalizer)
     assert ({k: v for k, v in _values(ours).items() if k not in ENVELOPE_FIELDS}
             == {k: v for k, v in _values(theirs).items() if k not in ENVELOPE_FIELDS})
-    assert set(ours.caveats) - {TAB_CAVEAT} == set(theirs.caveats) - {SYSLOG_TIME_CAVEAT}
+    assert set(ours.caveats) - {TAB_CAVEAT, PEER_ADDRESS_CAVEAT} == set(theirs.caveats) - {SYSLOG_TIME_CAVEAT}
 
 
 @pytest.mark.parametrize("name", sorted(rf.MENTION_LINES))
@@ -414,8 +448,13 @@ def test_a_line_that_only_mentions_an_action_is_never_that_action(name):
     events, skips = _one(rf.relay_doc(program, body), unread=unread)
     assert events == []
     [(reason, count)] = skips.items()
-    assert count == 1 and reason.startswith(f"relayed syslog program {program!r}")
-    assert reason.endswith(" is not normalized")
+    if name == "alert_text_from_a_shell":
+        # an alert-shaped line under any program hides an alert no reader typed: counted as that, never as a
+        # program line that could hide nothing
+        assert (reason, count) == (OTHER_PROGRAM_ALERT, 1)
+    else:
+        assert count == 1 and reason.startswith(f"relayed syslog program {program!r}")
+        assert reason.endswith(" is not normalized")
     assert [(entry[0]["_id"], entry[1], entry[2]) for entry in unread] == [("r1", reason, False)]
 
 

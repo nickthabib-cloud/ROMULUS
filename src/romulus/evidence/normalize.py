@@ -87,9 +87,12 @@ from romulus.evidence.suricata_protocols import (
 )
 from romulus.evidence.syslog_relay import (
     ALERT_PROGRAMS,
+    EVE_OVER_SYSLOG,
     MAX_BODY_CHARS,
     MAX_PROGRAM_CHARS,
     NO_HOST_CAVEAT,
+    OTHER_PROGRAM_ALERT,
+    PEER_ADDRESS_CAVEAT,
     PEER_HOST_CAVEAT,
     RELAY_ALERT_NORMALIZER,
     RELAY_NORMALIZER,
@@ -99,10 +102,13 @@ from romulus.evidence.syslog_relay import (
     RelayLine,
     alert_content_key,
     alert_identity,
-    alert_sender_attested,
+    alert_sender_attestation,
+    alert_shaped,
     alert_skip_reason,
+    eve_shaped,
     is_relay_syslog,
     parse_relay_alert,
+    peer_is_host_address,
     relay_body,
     relay_line,
     shown_program,
@@ -163,7 +169,12 @@ class TextSkip(Skip):
 
 
 class AlertLineSkip(Skip):
-    """A relayed line that begins as an IDS alert and could not be typed: it hides an alert, and nothing else."""
+    """A relayed line that looks like an IDS alert (or is a sensor's event record) and could not be typed: it hides
+    a record of the families it names, and nothing else."""
+
+    def __init__(self, reason: str, families: frozenset[str] = frozenset({"net_alert"})):
+        super().__init__(reason)
+        self.families = families
 
 
 class AuditCopy(Skip):
@@ -3950,10 +3961,16 @@ def _relay_reason(program: str, detail: str | None = None) -> str:
             + " is not normalized")[:256]
 
 
-def _relay_envelope_fields(event: TypedEvent, nid: str, line: RelayLine) -> None:
+# The families a sensor's EVE record can feed: an EVE record sent through syslog and not read could be any of them.
+_EVE_FAMILIES = frozenset({"net_alert", "net_flow", "dns_query", "http_tx", "file_transfer", "tls_session",
+                           "ssh_session"}).union(*SURICATA_PROTOCOL_FAMILIES.values())
+
+
+def _relay_envelope_fields(event: TypedEvent, nid: str, line: RelayLine, contract=None) -> None:
     """The envelope's own typed fields on an event made from a relayed line: the header's host, the address the
-    relay received the line from (a host event's own address; a sensor's address is never a traffic endpoint) and
-    the header's facility and severity."""
+    relay received the line from (always the line's source address; the host's own address only when the target's
+    inventory shows that address sending under one header name; never on a sensor's alert, whose address is no
+    traffic endpoint) and the header's facility and severity."""
     event.host = line.host
     if line.logsource:
         event.fields["log.syslog.hostname"] = fv(line.logsource, f"{nid}:logsource")
@@ -3964,11 +3981,18 @@ def _relay_envelope_fields(event: TypedEvent, nid: str, line: RelayLine) -> None
             event.fields["host.name"] = fv(line.host, f"{nid}:host#relay-peer")
         if note not in event.caveats:
             event.caveats.append(note)
-    if line.address is not None and event.family not in NETWORK_OBSERVER_FAMILIES:
+    if line.address is not None:
         try:
-            event.fields["host.ip"] = fv(str(ipaddress.ip_address(line.address)), f"{nid}:host")
+            peer = str(ipaddress.ip_address(line.address))
         except ValueError:
-            pass                           # a relay that wrote a name there: not an address, not typed
+            peer = None                    # a relay that wrote a name there: not an address, not typed
+        if peer is not None:
+            event.fields["log.source.address"] = fv(peer, f"{nid}:host")
+            if event.family not in NETWORK_OBSERVER_FAMILIES:
+                if peer_is_host_address(contract, peer):
+                    event.fields["host.ip"] = fv(peer, f"{nid}:host")
+                elif PEER_ADDRESS_CAVEAT not in event.caveats:
+                    event.caveats.append(PEER_ADDRESS_CAVEAT)
     for name, found in (("log.syslog.priority", line.priority), ("log.syslog.facility.code", line.facility),
                         ("log.syslog.severity.code", line.severity), ("log.syslog.facility.name", line.facility_label),
                         ("log.syslog.severity.name", line.severity_label)):
@@ -3978,7 +4002,7 @@ def _relay_envelope_fields(event: TypedEvent, nid: str, line: RelayLine) -> None
         event.caveats.append(TAB_CAVEAT)
 
 
-def _relay_events(hit: dict, alerts: list[tuple[dict, RelayLine, object]]) -> list[TypedEvent]:
+def _relay_events(hit: dict, alerts: list[tuple[dict, RelayLine, object]], contract=None) -> list[TypedEvent]:
     """The typed events of one relayed syslog line. Its program, pid, host and body are handed to the readers every
     other syslog shape uses (the journal rules for sshd, sudo and systemd, then the program readers), so a line types
     the same whichever shipper carried it; origins name the relay's own fields. An IDS alert line is not typed here:
@@ -4000,6 +4024,9 @@ def _relay_events(hit: dict, alerts: list[tuple[dict, RelayLine, object]]) -> li
         untyped = alert_skip_reason(line.body)
         if untyped is not None:
             raise AlertLineSkip(untyped)
+        if eve_shaped(line.body):
+            # the sensor's JSON event log sent through syslog: any of its record types, none of them read here
+            raise AlertLineSkip(EVE_OVER_SYSLOG, _EVE_FAMILIES)
         raise Skip(_relay_reason(program, "not an alert line"))
     if program == "audit":
         # the journal rules read this identifier as journald's copy of an audit record another dataset holds; a
@@ -4025,8 +4052,14 @@ def _relay_events(hit: dict, alerts: list[tuple[dict, RelayLine, object]]) -> li
             events = _program_events(view, program, line.body, origin, journal={},
                                      pid=(line.pid, f"{nid}:pid") if line.pid is not None else None)
         except Skip as refused:
+            if alert_shaped(line.body):
+                raise AlertLineSkip(OTHER_PROGRAM_ALERT) from refused
             raise Skip(_relay_reason(program, refused.reason)) from refused
         if not events:
+            if alert_shaped(line.body):
+                # another IDS's alert line (or a line that carries one): no reader types it under this program, and
+                # it must never read as a program line that could hide nothing
+                raise AlertLineSkip(OTHER_PROGRAM_ALERT) from first
             detail = service_skip_reason(program, line.body) or (
                 None if _GENERIC_IDENTIFIER_SKIP.fullmatch(first.reason) else first.reason)
             raise Skip(_relay_reason(program, detail)) from first
@@ -4040,7 +4073,7 @@ def _relay_events(hit: dict, alerts: list[tuple[dict, RelayLine, object]]) -> li
             event.fields["account.action"] = fv(action.value, f"{nid}:program")
         if line.pid is not None and event.family in _PID_FAMILIES and not event.has("process.pid"):
             event.fields["process.pid"] = fv(line.pid, f"{nid}:pid")
-        _relay_envelope_fields(event, nid, line)
+        _relay_envelope_fields(event, nid, line, contract)
     return events
 
 
@@ -4079,16 +4112,17 @@ def _relay_alert_events(alerts: list[tuple[dict, RelayLine, object]], skips, con
                     fields["network.community_id"] = fv(
                         computed, f"{origin}.src_ip+src_port+dest_ip+dest_port+proto#computed:community_id_v1")
                 fields["alert.line_identity"] = fv(key, f"{origin}#computed:alert-line-identity")
-                attested = alert_sender_attested(contract, line.host)
+                attested, why = alert_sender_attestation(contract, line.host, line.host_field == "logsource")
                 fields["alert.sender_attested"] = fv(attested, f"{nid}:program#relay-sender")
+                fields["alert.sender_attestation"] = fv(why, f"{nid}:program#relay-sender")
                 identity = RawRef(target=f"suricata-syslog:{line.host or ''}",
                                   native_id=alert_identity(key, hit["_index"], str(nid)))
                 event = TypedEvent(id=event_id("net_alert", [identity], RELAY_ALERT_NORMALIZER), family="net_alert",
                                    ts=line.when, host=line.host, outcome=parsed.outcome, fields=fields, raw=[ref],
                                    normalizer=RELAY_ALERT_NORMALIZER, caveats=list(parsed.caveats))
                 if not attested:
-                    event.caveats.append(UNATTESTED_ALERT_CAVEAT)
-                _relay_envelope_fields(event, nid, line)
+                    event.caveats.append(f"{UNATTESTED_ALERT_CAVEAT}: {why}")
+                _relay_envelope_fields(event, nid, line, contract)
                 if not number:
                     paired.append(event)
                 made.append(event)
@@ -4382,7 +4416,7 @@ def normalize_hits(hits: list[dict], boots: BootIntervals | None = None, *,
                 if shapes is not None:
                     shapes[RELAY_SHAPE] = shapes.get(RELAY_SHAPE, 0) + 1
                 relay_refs.add(f"{h['_index']}/{h['_id']}")
-                events.extend(_relay_events(h, relay_alerts))
+                events.extend(_relay_events(h, relay_alerts, contract))
             else:
                 reason = f"dataset:{ds or document_dataset(h['_source'])} is not normalized"
                 skips[reason] += 1
@@ -4430,7 +4464,7 @@ def normalize_hits(hits: list[dict], boots: BootIntervals | None = None, *,
                 fed = CONTENT_TEXT_FAMILIES | (unmatched_families(h["_source"]) or frozenset())
                 skip_families[s.reason] = (skip_families.get(s.reason) or frozenset()) | fed
             elif isinstance(s, AlertLineSkip) and skip_families is not None:
-                skip_families[s.reason] = (skip_families.get(s.reason) or frozenset()) | frozenset({"net_alert"})
+                skip_families[s.reason] = (skip_families.get(s.reason) or frozenset()) | s.families
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:   # malformed: an error, not a crash
             errors.append((h["_id"], f"{ds}: {e}"))
             if unread is not None:

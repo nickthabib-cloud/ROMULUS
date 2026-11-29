@@ -19,11 +19,16 @@ from romulus.evidence.normalize import RELAY_ALERT_DUPLICATE, normalize_hits
 from romulus.evidence.syslog_relay import (
     AMBIGUOUS_ENDPOINT_CAVEAT,
     DECODER_EVENT,
+    EVE_OVER_SYSLOG,
     ICMP_SLOTS_CAVEAT,
     MALFORMED_ALERT,
+    OTHER_PROGRAM_ALERT,
     RELAY_ALERT_CAVEAT,
     RELAY_ALERT_NORMALIZER,
     UNATTESTED_ALERT_CAVEAT,
+    UNATTESTED_INCOMPLETE,
+    UNATTESTED_NO_INVENTORY,
+    UNATTESTED_OTHER_SENDER,
     UNREAD_ALERT_FORM,
     alert_content_key,
     parse_relay_alert,
@@ -253,30 +258,65 @@ def test_the_alert_files_line_form_relayed_through_syslog_is_typed_by_its_existi
         "TEST made-up signature", 2000001, 4444)
 
 
-def test_alert_cells_are_partial_never_no_events_when_an_alert_line_was_not_typed(tmp_path):
-    """A target whose only alert lines are in a form no reader types has no alert event; the alert rule's cell for
-    that partition is partial with the reason, on a host source and on a sensor's alert feed alike."""
-    docs = [rf.alert_doc("Alert: [1:2000001:3] TEST made-up signature from 203.0.113.9 to 192.0.2.20",
-                         native_id=f"n{n}", when=rf.T0 + timedelta(seconds=n)) for n in range(3)]
+EVE_LINE = ('{"timestamp":"2024-11-18T14:00:03.123456+0000","flow_id":1,"event_type":"alert","src_ip":"203.0.113.9",'
+            '"src_port":4444,"dest_ip":"192.0.2.20","dest_port":80,"proto":"TCP","alert":{"signature_id":2000001,'
+            '"signature":"TEST made-up signature","category":"Made Up","severity":1}}')
+UNTYPED_FORMS = {
+    "unread_form": ("suricata", "Alert: [1:2000001:3] TEST made-up signature from 203.0.113.9 to 192.0.2.20",
+                    UNREAD_ALERT_FORM, "net.suricata_alert_stack"),
+    # the sensor's JSON event log sent through syslog: any EVE record type, none read here
+    "eve_json": ("suricata", EVE_LINE, EVE_OVER_SYSLOG, "net.suricata_alert_stack"),
+    "eve_json_dns_rule": ("suricata", EVE_LINE.replace('"alert"', '"dns"', 1), EVE_OVER_SYSLOG,
+                          "net.dns_tunnel_shape"),
+    # another IDS's syslog alert output: the very line, under a program whose alerts no reader types
+    "other_program": ("snort", rf.alert_line(prio=1), OTHER_PROGRAM_ALERT, "net.suricata_alert_stack"),
+}
+
+
+@pytest.mark.parametrize("form", sorted(UNTYPED_FORMS))
+def test_alert_cells_are_partial_never_no_events_when_an_alert_line_was_not_typed(tmp_path, form):
+    """A target whose alert lines are in a form no reader types has no alert event; the cell of a rule reading what
+    the line could hold is partial with the reason for that partition and for the window, on a host source and on a
+    sensor's alert feed alike. It never reads "no events"."""
+    program, body, reason, rule = UNTYPED_FORMS[form]
+    docs = [rf.relay_doc(program, body, logsource=rf.SENSOR, address=rf.SENSOR_ADDRESS, native_id=f"n{n}",
+                         when=rf.T0 + timedelta(seconds=n)) for n in range(3)]
+    fed: dict = {}
+    events, skips, errors = normalize_hits(copy.deepcopy(docs), skip_families=fed)
+    assert not events and not errors and skips == {reason: 3}
+    assert "net_alert" in fed[reason] and sw.Sweep._unsupported_skips(skips) == skips
+    assert ("dns_query" in fed[reason]) is (reason == EVE_OVER_SYSLOG)
     for index, contract in ((rf.ALERT_INDEX, _contracts()[rf.ALERT_INDEX]),
                             (rf.SYSLOG_INDEX, _contracts()[rf.SYSLOG_INDEX])):
         placed = [{**doc, "_index": index} for doc in docs]
         result = rf.run_sweep(tmp_path / index, {index: placed}, {index: contract})
-        cells = [row for row in result["cells"] if row["rule_id"] == "net.suricata_alert_stack"
+        cells = [row for row in result["cells"] if row["rule_id"] == rule
                  and row["target"] == index and row["partition"] != "window"]
-        assert cells and {row["state"] for row in cells} == {"evaluated_partial"}, index
-        assert UNREAD_ALERT_FORM in " ".join(str(row["detail"]["reasons"]) for row in cells)
-        window = next(row for row in result["cells"] if row["rule_id"] == "net.suricata_alert_stack"
+        assert cells and {row["state"] for row in cells} <= {"evaluated_partial", "positive_only_partial"}, index
+        assert reason in " ".join(str(row["detail"]["reasons"]) for row in cells)
+        window = next(row for row in result["cells"] if row["rule_id"] == rule
                       and row["partition"] == "window" and row["target"] == "*")
-        assert window["state"] == "evaluated_partial"
-        assert result["stats"]["skips"] == {UNREAD_ALERT_FORM: 3}
+        assert window["state"] in ("evaluated_partial", "positive_only_partial")
+        assert result["stats"]["skips"] == {reason: 3}
+        assert any("unsupported_records=3" in text for text in result["partial"])
 
 
 @pytest.mark.parametrize("program", ["bash", "logger", "sshd", "snort", "suricata-update"])
-def test_an_alert_line_under_another_program_is_a_mention_never_an_alert(program):
-    events, skips, errors = normalize_hits([rf.relay_doc(program, rf.alert_line())])
+def test_an_alert_line_under_another_program_is_never_an_alert_and_never_reads_as_nothing(tmp_path, program):
+    """The alert line under a program whose alerts no reader types (another IDS, a shell that quotes one) is no
+    typed alert: it is counted as an alert-shaped line not typed, offered to the mention scan, and the alert rule's
+    cells for its partition are partial with that reason."""
+    unread: list = []
+    events, skips, errors = normalize_hits([rf.relay_doc(program, rf.alert_line())], unread=unread)
     assert not errors and not [event for event in events if event.family == "net_alert"]
-    assert sum(skips.values()) == 1
+    assert skips == {OTHER_PROGRAM_ALERT: 1} and len(unread) == 1
+    result = rf.run_sweep(tmp_path, {rf.SYSLOG_INDEX: [rf.relay_doc(program, rf.alert_line())]},
+                          {rf.SYSLOG_INDEX: _contracts()[rf.SYSLOG_INDEX]})
+    cells = [row for row in result["cells"] if row["rule_id"] == "net.suricata_alert_stack"
+             and row["target"] in (rf.SYSLOG_INDEX, "*")]
+    assert cells and {row["state"] for row in cells} == {"evaluated_partial"}
+    assert OTHER_PROGRAM_ALERT in str([row["detail"] for row in cells if row["target"] == rf.SYSLOG_INDEX])
+    assert not _stack(result)
 
 
 # ------------------------------------------------------------------------------------------------ one alert, one event
@@ -414,34 +454,40 @@ def test_the_copy_store_refuses_honestly_under_its_budget(tmp_path):
 
 
 # ---- who sent the line -------------------------------------------------------------------------------------------
-def test_an_alert_line_from_a_general_syslog_sender_is_typed_with_a_caveat_and_never_above_a_lead(tmp_path):
-    """Any host that reaches the relay can write a line under the IDS's program (`logger -t suricata`). Such a line
-    is typed (it may be the sensor's), says that the record does not show the IDS engine wrote it, and the alert
-    rule keeps it a lead whatever priority the line claims. The same line from a sender the inventory shows to be an
-    alert feed is the sensor's, at the lane its priority gives."""
+def test_an_alert_line_from_a_general_syslog_sender_keeps_its_lane_and_says_who_relayed_it(tmp_path):
+    """Any host that reaches the relay can write a line under the IDS's program (`logger -t suricata`), so a relayed
+    alert says whether its sender is an alert feed by the target's inventory, and why not when it is not. That is
+    information for the analyst: the finding keeps the lane the alerts' priority and classification give (attack
+    activity is never demoted for where it was relayed from), and its claim and notes carry the statement."""
     forged = rf.relay_doc("suricata", rf.alert_line(prio=1), logsource="host7", address="192.0.2.77", native_id="f1")
     general = contract_from_types(rf.SYSLOG_INDEX, rf.relay_types("text"), relay_alert_senders=("sensor1",))
     [event], _ = _alerts([forged], contract=general)
-    assert event.get("alert.sender_attested") is False and UNATTESTED_ALERT_CAVEAT in event.caveats
-    for contract in (None, contract_from_types(rf.SYSLOG_INDEX, rf.relay_types("text"))):
+    assert event.get("alert.sender_attested") is False
+    assert event.get("alert.sender_attestation") == UNATTESTED_OTHER_SENDER
+    assert f"{UNATTESTED_ALERT_CAVEAT}: {UNATTESTED_OTHER_SENDER}" in event.caveats
+    for contract, why in ((None, UNATTESTED_NO_INVENTORY),
+                          (contract_from_types(rf.SYSLOG_INDEX, rf.relay_types("text")), UNATTESTED_INCOMPLETE)):
         [event], _ = _alerts([rf.alert_doc(index=rf.SYSLOG_INDEX)], contract=contract)
-        assert event.get("alert.sender_attested") is False            # no inventory says who the sensors are
+        assert (event.get("alert.sender_attested"), event.get("alert.sender_attestation")) == (False, why)
     [event], _ = _alerts([rf.alert_doc(index=rf.SYSLOG_INDEX)], contract=general)
-    assert event.get("alert.sender_attested") is True and UNATTESTED_ALERT_CAVEAT not in event.caveats
+    assert event.get("alert.sender_attested") is True
+    assert not [caveat for caveat in event.caveats if caveat.startswith(UNATTESTED_ALERT_CAVEAT)]
     [event], _ = _alerts([rf.alert_doc()], contract=_contracts()[rf.ALERT_INDEX])
     assert event.get("alert.sender_attested") is True                 # a target that holds only alert lines
 
     docs = [rf.relay_doc("suricata", rf.alert_line(2000001 + n, prio=1, src=f"203.0.113.9:{4000 + n}"),
                          logsource="host7", address="192.0.2.77", native_id=f"f{n}",
                          when=rf.T0 + timedelta(seconds=n)) for n in range(3)]
-    result = rf.run_sweep(tmp_path / "forged", {rf.SYSLOG_INDEX: docs}, {rf.SYSLOG_INDEX: general})
+    result = rf.run_sweep(tmp_path / "general", {rf.SYSLOG_INDEX: docs}, {rf.SYSLOG_INDEX: general})
     [finding] = _stack(result)
-    assert finding["lane"] == "lead" and "Suricata raised 3 " in finding["claim"]
+    assert finding["lane"] == "high" and "Suricata raised 3 " in finding["claim"]        # priority 1: never demoted
+    assert "relayed from a sender the source inventory does not show to be an alert feed" in finding["claim"]
+    assert UNATTESTED_OTHER_SENDER in finding["claim"]
     docs = [rf.alert_doc(rf.alert_line(2000001 + n, prio=1, src=f"203.0.113.9:{4000 + n}"), index=rf.SYSLOG_INDEX,
                          variant="text", native_id=f"g{n}", when=rf.T0 + timedelta(seconds=n)) for n in range(3)]
     result = rf.run_sweep(tmp_path / "sensor", {rf.SYSLOG_INDEX: docs}, {rf.SYSLOG_INDEX: general})
     [finding] = _stack(result)
-    assert finding["lane"] == "high"
+    assert finding["lane"] == "high" and "alert feed" not in finding["claim"]
 
 
 # ------------------------------------------------------------------------------------------------ through the sweep
@@ -497,9 +543,16 @@ def test_the_alert_rules_fire_once_on_relayed_alerts_indexed_twice(tmp_path, mon
     assert stats["skips"][COPY_SKIP] == 7 and "duplicate typed event across source partitions" not in stats["skips"]
     assert stats["skips"]["relayed syslog program 'auditbeat' is not normalized"] == 1
     [finding] = _stack(result)
-    # priority 1, as the same alerts from EVE: the alert index is the sensors' own feed, so its copy shows each
-    # alert is the sensor's, whichever index was read first
+    # priority 1, as the same alerts from EVE, whichever index was read first
     assert finding["lane"] == "high"
+    # The claim agrees with the records it cites. Read first from the general index, the cited lines carry that
+    # index's caveat and the claim says the sensors' own feed holds the same lines; read first from the feed, the
+    # cited lines are the feed's and nothing needs saying.
+    if order == "syslog_first":
+        assert "the same lines are also in a sensor's own alert feed, which attests them" in finding["claim"]
+        assert "does not show to be an alert feed:" not in finding["claim"]
+    else:
+        assert "alert feed" not in finding["claim"]
     assert "Suricata raised 7 'Made Up Classification' alert(s)" in finding["claim"]
     assert "across 6 distinct signature(s) for traffic from 203.0.113.9 to 192.0.2.20" in finding["claim"]
     cells = {(row["rule_id"], row["target"]): row for row in result["cells"] if row["partition"] == "window"}

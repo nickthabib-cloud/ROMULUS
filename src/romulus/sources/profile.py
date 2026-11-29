@@ -150,6 +150,9 @@ class FieldContract(BaseModel):
     # The relay senders (host identities) the preflight counted sending IDS alert lines and no other program: an
     # alert line from one of them is the sensor's. None: no complete inventory says, so no sender is taken for one.
     relay_alert_senders: tuple[str, ...] | None = None
+    # The relay peer addresses the preflight counted sending under more than one header name (a forwarding relay,
+    # never one host's own address). None: no complete count says, so no peer address is taken for a host's own.
+    relay_shared_peers: tuple[str, ...] | None = None
     # Whole-target preflight count; None includes old contracts and failed/incomplete counts.
     text_missing_host_records: int | None = None
     ecar: bool = False
@@ -192,6 +195,8 @@ class FieldContract(BaseModel):
             data.pop("relay_syslog", None)
         if self.relay_alert_senders is None:
             data.pop("relay_alert_senders", None)
+        if self.relay_shared_peers is None:
+            data.pop("relay_shared_peers", None)
         if self.text_missing_host_records is None:
             data.pop("text_missing_host_records", None)
         if not self.ecar:
@@ -719,6 +724,7 @@ def contract_from_types(
     temporal_gaps: tuple[str, ...] = (),
     index_limits: dict[str, int | None] | None = None,
     relay_alert_senders: tuple[str, ...] | None = None,
+    relay_shared_peers: tuple[str, ...] | None = None,
 ) -> FieldContract:
     """Build a typed contract, adding explicit aliases for native schemas such as Windows event data. `datasets` is
     the target's dataset inventory, when known: a Linux dataset in it makes a mapping that also holds NXLog's flat
@@ -868,6 +874,7 @@ def contract_from_types(
         ecar=ecar, temporal_gaps=temporal_gaps,
         keyword_limits=dict(index_limits or {}), keyword_limits_known=index_limits is not None,
         relay_syslog=relay, relay_alert_senders=relay_alert_senders if relay else None,
+        relay_shared_peers=relay_shared_peers if relay else None,
         linux_text_mixed=(not ecar and resolved_role == "host" and resolved_os == "windows"
                           and any(name in field_types for name in ("message", "event.original"))
                           and any(name in field_types for name in ("event.dataset", "data_stream.dataset",
@@ -1141,7 +1148,7 @@ def _relay_profile(client, target: str, field_types: dict, notes: list[str]) -> 
     program_field = relay_exact_field(field_types, "program")
     host_field = relay_exact_field(field_types, "logsource")
     detail = {"records": None, "programs": {}, "programs_complete": False, "hosts": {}, "hosts_complete": False,
-              "unnamed_host_records": 0, "alert_senders": None,
+              "unnamed_host_records": 0, "alert_senders": None, "shared_peers": None,
               "alert_programs": sorted(ALERT_PROGRAMS), "alert_only": False, "count_scope": RELAY_COUNT_SCOPE,
               "sample": {"sampled": 0, "typed": {}, "not_normalized": {}, "other_documents": 0, "errors": 0,
                          "complete": False}, "notes": []}
@@ -1196,6 +1203,7 @@ def _relay_profile(client, target: str, field_types: dict, notes: list[str]) -> 
                                "one machine (such as localhost): each is attributed to the address the relay "
                                "received it from, which this inventory does not list")
     detail["alert_senders"] = _relay_alert_senders(client, target, query, program_field, host_field, detail)
+    detail["shared_peers"] = _relay_shared_peers(client, target, query, field_types, host_field, detail)
     if aggs.get("programs") and not detail["programs_complete"] and detail["records"]:
         detail["notes"].append(f"program inventory incomplete (more than {RELAY_PROGRAM_LIMIT} programs, a program "
                                "name the exact field does not hold, or a partial answer)")
@@ -1263,6 +1271,40 @@ def _relay_alert_senders(client, target: str, query: dict, program_field, host_f
     if None in alert_hosts or None in other_hosts:
         return None
     return sorted(alert_hosts - other_hosts)
+
+
+RELAY_PEER_LIMIT = 500
+
+
+def _relay_shared_peers(client, target: str, query: dict, field_types: dict, host_field, detail: dict):
+    """The peer addresses (the string `host`) that send under more than one header name: forwarding relays, whose
+    address is no one host's own. From one complete count of every peer with the header names it sends under; None
+    when the peer or the name cannot be counted exactly, the count is past its bound or partial: no peer address is
+    then taken for a host's own."""
+    import ipaddress
+
+    peer_field = relay_exact_field(field_types, "host")
+    if peer_field is None or host_field is None or detail["records"] is None:
+        return None
+    try:
+        response = client.search(target, {"size": 0, "track_total_hits": False, "query": query, "aggs": {
+            "peers": {"terms": {"field": peer_field, "size": RELAY_PEER_LIMIT},
+                      "aggs": {"names": {"terms": {"field": host_field, "size": 2}}}}}})
+    except SourceError:
+        return None
+    agg = (response.get("aggregations") or {}).get("peers") or {}
+    if (response.get("timed_out") or response.get("terminated_early") or (response.get("_shards") or {}).get("failed")
+            or "buckets" not in agg or agg.get("sum_other_doc_count") or agg.get("doc_count_error_upper_bound")):
+        return None
+    shared = set()
+    for bucket in agg["buckets"]:
+        names = (bucket.get("names") or {})
+        if len(names.get("buckets") or []) > 1 or names.get("sum_other_doc_count"):
+            try:
+                shared.add(str(ipaddress.ip_address(str(bucket.get("key")).strip())))
+            except ValueError:
+                continue                    # not an address: the normalizer types no address from it either
+    return sorted(shared)
 
 
 def mixed_text_query(fields) -> dict:
@@ -1486,19 +1528,21 @@ def build_profile(client, target: str, *, site_facts=None) -> tuple[SourceProfil
     if declaration is None and schema != "arkime_sessions" and relay_target(
             field_types, ecar=ecar, windows=role == "host" and os_family == "windows"):
         relay = _relay_profile(client, target, field_types, notes)
+    if (relay is not None and relay["records"] and role == "host" and os_family == "linux" and relay["alert_only"]
+            and not datasets and relay["records"] == d.get("hits", {}).get("total", {}).get("value")):
+        # every document is a sensor's relayed alert line: network alert telemetry, whose envelope host is the
+        # sensor
+        role, os_family = "network", "unknown"
+    if windows and (os_family != "windows" or role == "network"):
+        notes[:] = [note for note in notes if not note.startswith("hosts inventory truncated")]
+        host_counts = _extra_host_inventory(client, target, _aggregation_field(field_types, "host.name"), notes, paged=False)
     if relay is not None and relay["records"] != 0:
+        # after the reset above: a mapping that only hints at Windows is counted again by host.name, and the relay
+        # hosts and their truncation note belong to what that count leaves
         for host, count in relay["hosts"].items():
             host_counts[host] = host_counts.get(host, 0) + count
         if relay["records"] and not relay["hosts_complete"]:
             notes.append("hosts inventory truncated (syslog relay source hosts are not all counted)")
-        if (role == "host" and os_family == "linux" and relay["alert_only"] and not datasets
-                and relay["records"] == d.get("hits", {}).get("total", {}).get("value")):
-            # every document is a sensor's relayed alert line: network alert telemetry, whose envelope host is
-            # the sensor
-            role, os_family = "network", "unknown"
-    if windows and (os_family != "windows" or role == "network"):
-        notes[:] = [note for note in notes if not note.startswith("hosts inventory truncated")]
-        host_counts = _extra_host_inventory(client, target, _aggregation_field(field_types, "host.name"), notes, paged=False)
     if role == "host" and os_family == "windows" and evtx_shapes and "winlog.computer_name" in field_types:
         additional = _extra_host_inventory(client, target, _aggregation_field(field_types, "Event.System.Computer"), notes,
             query={"bool": {"filter": [{"exists": {"field": "Event.System.Computer"}},
@@ -1599,6 +1643,8 @@ def build_profile(client, target: str, *, site_facts=None) -> tuple[SourceProfil
         temporal_gaps=tuple(item["reason"] for item in temporal),
         relay_alert_senders=(tuple(relay["alert_senders"])
                              if relay is not None and relay.get("alert_senders") is not None else None),
+        relay_shared_peers=(tuple(relay["shared_peers"])
+                            if relay is not None and relay.get("shared_peers") is not None else None),
     )
     if declaration is None and role == "host":
         count = _text_missing_host_count(client, target, contract)

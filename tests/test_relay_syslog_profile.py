@@ -74,6 +74,9 @@ class TinyIndex:
         out = {}
         for name, spec in aggs.items():
             (kind, body), = ((key, value) for key, value in spec.items() if key != "aggs")
+            if kind == "composite":
+                out[name] = tf.MiniES._composite([(0, n, doc) for n, doc in enumerate(rows)], spec)
+                continue
             if kind == "filter":
                 kept = [doc for doc in rows if tf._matches(body, doc["_source"], "@timestamp", doc)]
                 out[name] = {"doc_count": len(kept), **self._aggs(kept, spec.get("aggs", {}))}
@@ -90,7 +93,11 @@ class TinyIndex:
                     counts[value] = counts.get(value, 0) + 1
                 ordered = sorted(counts.items(), key=lambda item: (-item[1], str(item[0])))
                 shown = ordered[:body.get("size", 10)]
-                out[name] = {"buckets": [{"key": key, "doc_count": count} for key, count in shown],
+                inner = spec.get("aggs")
+                out[name] = {"buckets": [
+                    {"key": key, "doc_count": count,
+                     **(self._aggs([doc for doc in rows if key in tf._values(doc["_source"], body["field"])], inner)
+                        if inner else {})} for key, count in shown],
                              "sum_other_doc_count": sum(count for _key, count in ordered[len(shown):]),
                              "doc_count_error_upper_bound": 0}
             elif kind == "value_count":
@@ -242,6 +249,39 @@ def test_the_inventory_names_hosts_as_the_normalizer_does_and_the_senders_that_a
     assert any("names no one machine" in note for note in relay["notes"])
     assert contract.relay_alert_senders is None            # a sender without a name: no sender is taken for a sensor
     assert "relay_alert_senders" not in contract_from_types("t", tf.HOST_TYPES).model_dump()
+
+
+def test_the_inventory_names_the_peers_that_forward_for_several_hosts():
+    """A peer address that sends under more than one header name is a forwarding relay: the contract lists it, and
+    only the other peers' addresses are their hosts' own. Without a complete count no peer is taken for a host's."""
+    docs = _syslog_docs() + [rf.relay_doc("sshd", "x", logsource=name, address="192.0.2.50", native_id=f"r-{name}")
+                             for name in ("host5", "host6")]
+    profile, contract = build_profile(TinyIndex({rf.SYSLOG_INDEX: (rf.relay_mapping_body(), docs)}), rf.SYSLOG_INDEX)
+    assert contract.relay_shared_peers == ("192.0.2.50",)
+    assert profile.model_dump()["linux_text"]["relay"]["shared_peers"] == ["192.0.2.50"]
+    _profile, paired = build_profile(_source(), rf.SYSLOG_INDEX)
+    assert paired.relay_shared_peers == ()
+    _profile, unknown = build_profile(_source(fail=lambda body: "peers" in (body.get("aggs") or {})), rf.SYSLOG_INDEX)
+    assert unknown.relay_shared_peers is None
+    assert "relay_shared_peers" not in contract_from_types("t", tf.HOST_TYPES).model_dump()
+
+
+def test_a_mapping_that_only_hints_at_windows_keeps_its_relay_hosts_and_their_note():
+    """An index whose mapping holds winlog fields and whose records are all relayed lines is a Linux relay source:
+    the host count is taken again by host.name (it finds none), and the relay hosts and the note that they are not
+    all counted stay in the inventory."""
+    mapping = rf.relay_mapping_body()
+    mapping["properties"]["winlog"] = {"properties": {"computer_name": {"type": "keyword"},
+                                                      "channel": {"type": "keyword"}}}
+    docs = [rf.relay_doc("sshd", "x", logsource=f"host{n}", address=f"192.0.2.{n % 200 + 1}", native_id=f"w{n}")
+            for n in range(520)]
+    profile, contract = build_profile(TinyIndex({rf.SYSLOG_INDEX: (mapping, docs)}), rf.SYSLOG_INDEX)
+    assert (profile.role, profile.os_family, contract.relay_syslog) == ("host", "linux", True)
+    assert len(profile.hosts) == 500 and "host1" in profile.hosts              # the relay hosts, to the count's bound
+    assert "hosts inventory truncated (syslog relay source hosts are not all counted)" in profile.notes
+    assert not contract.host_inventory_complete
+    small, _contract = build_profile(TinyIndex({rf.SYSLOG_INDEX: (mapping, docs[:3])}), rf.SYSLOG_INDEX)
+    assert small.hosts == {"host0": 1, "host1": 1, "host2": 1} and not [n for n in small.notes if "truncated" in n]
 
 
 def test_a_windows_target_is_no_relay_target_in_its_contract_or_its_profile(monkeypatch):

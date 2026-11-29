@@ -226,9 +226,13 @@ class SuricataAlertStack(_Grouped):
 
     version = "6"
     SIGNATURES_NAMED = 10
-    UNATTESTED_NOTE = ("kept as a lead: every alert of this group is a syslog line relayed from a sender the source "
-                       "inventory does not show to be an alert feed, so the records do not show the IDS engine "
-                       "wrote them")
+    # Attestation is information: it never changes the lane the alerts' priority and classification give.
+    UNATTESTED_TEXT = (" These alerts are syslog lines relayed from a sender the source inventory does not show to "
+                       "be an alert feed: the records do not show that the IDS engine wrote them")
+    COPY_ATTESTED_TEXT = (" The cited lines were read from a general syslog source, where their sender is not shown "
+                          "to be an alert feed; the same lines are also in a sensor's own alert feed, which attests "
+                          "them.")
+    REASONS_HELD = 4
     SIGNATURES_HELD = 2000      # distinct signatures held per group; beyond it the count is "at least"
 
     def scope_partition(self, events: list[TypedEvent]) -> list[TypedEvent]:
@@ -248,6 +252,12 @@ class SuricataAlertStack(_Grouped):
             if e.get("alert.sender_attested") is not False:
                 # an alert the sensor's own record carries, or a relayed line from a sender known as an alert feed
                 state.extra["attested"] = True
+            else:
+                why = state.bag("unattested")
+                reason = e.get("alert.sender_attestation")
+                if isinstance(reason, str) and (reason in why or len(why) < self.REASONS_HELD):
+                    why.add(reason)
+                state.extra["relayed_unattested"] = True
             sigs = state.bag("sigs")
             sig = (e.get("alert.signature_id"), e.get("alert.signature"))
             if sig not in sigs:
@@ -276,7 +286,13 @@ class SuricataAlertStack(_Grouped):
                 state = self.groups.get((e.get("source.ip"), e.get("destination.ip"), e.get("alert.category"),
                                          e.get("alert.severity")))
                 if state is not None:
-                    state.extra["attested"] = True
+                    state.extra["attested_by_copy"] = True
+                else:
+                    # the group the copy repeats cannot be read back (its state was refused or is past the disk
+                    # budget): the attestation is not recorded, and the rule says so on its coverage
+                    self.note_limit("attestation", "a copy in a sensor's own alert feed could not be noted on the "
+                                                   "group of the alert it repeats; that group's claim may say its "
+                                                   "sender is not attested when it is")
 
     def finalize(self):
         out = []
@@ -288,10 +304,17 @@ class SuricataAlertStack(_Grouped):
                 sigs = sorted(state.bag("sigs"), key=lambda s: (str(s[1]), str(s[0])))
                 named = sorted(state.names("sigs", self.SIGNATURES_NAMED).values(), key=lambda s: (str(s[1]), str(s[0])))
                 lane, severity = alert_stack_lane(cat, sev, bool(state.extra.get("tagged")))
-                unattested = not state.extra.get("attested")
-                if unattested and lane not in ("lead", "context"):
-                    # a relayed line anyone who reaches the relay can write never raises a finding above a lead
-                    lane = "lead"
+                # who relayed the alerts is stated, never weighed: the lane is the priority's and classification's
+                relayed = bool(state.extra.get("relayed_unattested"))
+                by_copy = bool(state.extra.get("attested_by_copy"))
+                attestation = ""
+                if relayed and by_copy:
+                    attestation = self.COPY_ATTESTED_TEXT
+                elif relayed:
+                    reasons = sorted(str(reason) for reason in state.bag("unattested"))
+                    attestation = (self.UNATTESTED_TEXT + (" (" + "; ".join(reasons) + ")" if reasons else "") + "."
+                                   + (" Other alerts of this group are from an attested source."
+                                      if state.extra.get("attested") else ""))
                 names = "; ".join(f"'{s[1]}' (sid {s[0]})" for s in named[:3])
                 # the signatures of the cited alerts, ordered as the claim names signatures: by name, then id
                 cited_sigs = [sid for sid, _name in sorted(
@@ -308,14 +331,15 @@ class SuricataAlertStack(_Grouped):
                          f"{listed + ' or more' if capped and listed else listed}."
                          + (in_cited if len(sigs) > 1 else "")
                          + self.told(evs, state, missing, "alerts", "alert")
+                         + attestation
                          + " IDS alerts are signature matches, not proof of successful exploitation.")
                 e0 = evs[0]
                 m = Match(self.id, claim, self.claim_type, evs, [pf(e0, "alert.signature"), pf(e0, "alert.severity"),
                                                                 pf(e0, "source.ip"), pf(e0, "destination.ip")],
                           e0.ts, severity, lane, "medium", e0.entities(), group_key=f"{src}|{dst}|{cat}|{sev}",
                           context_ids=context)
-                if unattested:
-                    m.notes.append(self.UNATTESTED_NOTE)
+                if attestation:
+                    m.notes.append("sender attestation:" + attestation)
                 if isinstance(sev, int) and sev >= 3 and lane == "lead":
                     m.notes.append(f"priority {sev}, kept as a lead: " + (
                         f"the '{cat}' classtype is not one of the benign low-priority classtypes"
@@ -339,8 +363,6 @@ class SuricataAlertStack(_Grouped):
     def uncited_finding(self, key, state, match):
         _src, _dst, category, severity = key
         match.proposed_lane, match.severity = alert_stack_lane(category, severity, bool(state.extra.get("tagged")))
-        if not state.extra.get("attested") and match.proposed_lane not in ("lead", "context"):
-            match.proposed_lane = "lead"
         return match
 
 

@@ -2605,8 +2605,11 @@ class Sweep:
             refused, why = stage.windows_refused, stage.windows_refusal_reason
             relayed = [event for event in events if event.normalizer == RELAY_ALERT_NORMALIZER
                        and isinstance(event.get("alert.line_identity"), str)]
+            # "another target" is another index: one sweep target can be a pattern over several indices, and a
+            # line two of them hold is a copy too
             found, unkept, unkept_why = stage.relay_alert_copies(
-                [(event.get("alert.line_identity"), target, event.id) for event in relayed])
+                [(event.get("alert.line_identity"), event.raw[0].target if event.raw else target, event.id)
+                 for event in relayed])
             if found:
                 copied = {id(relayed[position]): first for position, first in found.items()}
                 # the copy as the alert first read, so its document joins that alert's citation when it is stored
@@ -2620,7 +2623,10 @@ class Sweep:
                     # sensor's own, whichever index was read first
                     attest = getattr(pb, "attest_copies", None)
                     if attest is not None and pb.id not in self.failed_rules:
-                        attest(relay_copies)
+                        try:
+                            attest(relay_copies)
+                        except Exception as exc:  # noqa: BLE001 - a rule's defect fails that rule, never the sweep
+                            self._rule_failed(pb, exc, f"{target} relayed alert copies")
             if refused or unkept:
                 reason = (f"relayed alert dedup state refused {refused + unkept} id(s): {why or unkept_why}; those "
                           f"alerts were evaluated, but a copy of one in a later partition or target is evaluated "

@@ -137,6 +137,14 @@ MENTION_LINES = {
 }
 
 
+def paired_contract(target: str = SYSLOG_INDEX, variant: str = "text", **extra):
+    """A relay target's contract as a preflight gives it when every peer address sends under one header name (no
+    forwarding relay among the senders): the peer address is then the host's own."""
+    from romulus.sources.profile import contract_from_types
+
+    return contract_from_types(target, relay_types(variant), relay_shared_peers=(), **extra)
+
+
 def window(minutes: int = 60) -> tuple[datetime, datetime]:
     return T0 - timedelta(minutes=minutes), T0 + timedelta(minutes=minutes)
 
@@ -179,6 +187,7 @@ def run_sweep(stage_dir, docs: dict[str, list[dict]], contracts: dict, *, profil
     # default says nothing about them, and a nearly full disk must not turn them partial
     sweep.budget.reserve = 0
     sweep.budget.low_space = ""
+    sweep.partial_reasons[:] = [reason for reason in sweep.partial_reasons if not reason.startswith("state budget:")]
     if before is not None:
         before(sweep)
     for target in targets:
