@@ -455,7 +455,7 @@ GOLDEN_STACK = {'anchors': '3214bd0b324534f0828d1ed45fd25dc113e8da587e5690e1fe55
  'links': '5fa22b4162492394955b6b1873f566f427a58dfd7529c0df73e87a6da8daa76f',
  'manifest': 'd7def6965712ba4e7f8e1a6b738be330ba50e9b5030985a9051abb2eaba0d339',
  'raw': '086888c80ae778b509acd5d6cdb73c185d54969d3820885e04de8b5d9c2d45cc',
- 'rule_cells': 'a233cbc5d721e75c0a229288a9cd2d3f96a78c74f2d4b705c59876e809afac75',
+ 'rule_cells': '3e310c8df4c2372ca4d4992f2e5d87d30135ddaf59745f7c133f8dc1908b765d',
  'stats': '7a85376b388becf5bb871ff20305b06feb6e9b059594f20e89c2aab7c9911faa',
  'tasks': '1e1eeb69d05da151bec8f6dff43c1863a4eb43a288f84c1ba35168311b303360'}
 # host.interpreter_external_connection 8->9 and the decision policy decide@2 -> decide@3 (an observed action is
@@ -484,7 +484,7 @@ GOLDEN_STACK_BY_RULE_ESTIMATE = {'anchors': '3214bd0b324534f0828d1ed45fd25dc113e
  'links': '5fa22b4162492394955b6b1873f566f427a58dfd7529c0df73e87a6da8daa76f',
  'manifest': '5a81e0fc51d13fc9d1c46bef46987fdfebef50cfca6d6d74b70cf0aa6982c93e',
  'raw': '086888c80ae778b509acd5d6cdb73c185d54969d3820885e04de8b5d9c2d45cc',
- 'rule_cells': 'a233cbc5d721e75c0a229288a9cd2d3f96a78c74f2d4b705c59876e809afac75',
+ 'rule_cells': '3e310c8df4c2372ca4d4992f2e5d87d30135ddaf59745f7c133f8dc1908b765d',
  'stats': '7a85376b388becf5bb871ff20305b06feb6e9b059594f20e89c2aab7c9911faa',
  'tasks': '1e1eeb69d05da151bec8f6dff43c1863a4eb43a288f84c1ba35168311b303360'}
 GOLDEN_CANDIDATES_BY_RULE_ESTIMATE = GOLDEN_STACK_BY_RULE_ESTIMATE['candidates']
@@ -523,14 +523,14 @@ GOLDEN_NON_BASELINE_SEMANTICS_BY_RULE_ESTIMATE = {'candidates': {'all_fields': '
                 'severity': '6771d61ec5d6d86ed88ae10e22023a8c18630ab030fa1f055c8935992265a5ef',
                 'source_presence': '013309f36e0d08df90c94694ca0e5431da29374ea84f8152dcaa95f2f3ff7515',
                 'ts': '2646eed314cdd0ead0f09161455a0c4b69a66c49389eaba652baac65bb830eb6'},
- 'rule_cells': {'all_fields': 'de40336de58bfa5a56d3cd1f29bca870241578da6481518c9a40f03fc2eb9d0b',
+ 'rule_cells': {'all_fields': '29daa16c32ba779da0774fc53874114cb1a1b01fefe7c6b3e9a6d1d6a50120c5',
                 'count': 19384,
                 'detail': '177149070c91c20b6444b127286006ae033c6acb73df71fad25a1d28b9f90e49',
                 'evaluated': '61ae12c20939ef32c6b5257bf31de621f297f5b6f24e8aa255db00f77d27bee8',
                 'matched': '9a2634b5fdfd7741a2d2132d764749d6e47eba64a7856160aadde88e00bb82c6',
                 'partition': '9f938982f547eecf0e41e6d766385cd04fda02b2019416ec33e2fb0e6cd6272b',
                 'rule_id': 'd3c80bf730645d87625498628071feae8a19f81b3ba6a8f61463dc38672554b8',
-                'rule_version': 'e56da8e8d47c19f071760bd2973b7814fb5d5497e6cfd1d18a733ff81e5e1ec7',
+                'rule_version': '6f90d9079a0230c11a06084239012555a9e63f6c78e71f42c636abc2d7f9a1f5',
                 'state': '4fdc4e42a0f9c4c47031c4de9aced13b02ba5fa520e405485840fd44663c2c04',
                 'target': '7a196d036fb099f9ba2b7cc561972d7c51e1b0d72a747827c2c9a483f35cb3bc'}}
 # host.interpreter_external_connection 8->9 moves only the rule_version and all_fields digests of both tables.
@@ -558,14 +558,14 @@ GOLDEN_NON_BASELINE_SEMANTICS = {'candidates': {'all_fields': '430d79a71e503ec34
                 'severity': '6771d61ec5d6d86ed88ae10e22023a8c18630ab030fa1f055c8935992265a5ef',
                 'source_presence': '013309f36e0d08df90c94694ca0e5431da29374ea84f8152dcaa95f2f3ff7515',
                 'ts': '2646eed314cdd0ead0f09161455a0c4b69a66c49389eaba652baac65bb830eb6'},
- 'rule_cells': {'all_fields': 'de40336de58bfa5a56d3cd1f29bca870241578da6481518c9a40f03fc2eb9d0b',
+ 'rule_cells': {'all_fields': '29daa16c32ba779da0774fc53874114cb1a1b01fefe7c6b3e9a6d1d6a50120c5',
                 'count': 19384,
                 'detail': '177149070c91c20b6444b127286006ae033c6acb73df71fad25a1d28b9f90e49',
                 'evaluated': '61ae12c20939ef32c6b5257bf31de621f297f5b6f24e8aa255db00f77d27bee8',
                 'matched': '9a2634b5fdfd7741a2d2132d764749d6e47eba64a7856160aadde88e00bb82c6',
                 'partition': '9f938982f547eecf0e41e6d766385cd04fda02b2019416ec33e2fb0e6cd6272b',
                 'rule_id': 'd3c80bf730645d87625498628071feae8a19f81b3ba6a8f61463dc38672554b8',
-                'rule_version': 'e56da8e8d47c19f071760bd2973b7814fb5d5497e6cfd1d18a733ff81e5e1ec7',
+                'rule_version': '6f90d9079a0230c11a06084239012555a9e63f6c78e71f42c636abc2d7f9a1f5',
                 'state': '4fdc4e42a0f9c4c47031c4de9aced13b02ba5fa520e405485840fd44663c2c04',
                 'target': '7a196d036fb099f9ba2b7cc561972d7c51e1b0d72a747827c2c9a483f35cb3bc'}}
 GOLDEN_NORMALIZED = {'arkime_sessions3-x': 'b4464dbf8fe8d697a71ef62d8c965b6ad2034f24e0fb055db657a71564d0061c',
