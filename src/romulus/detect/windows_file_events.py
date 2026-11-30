@@ -54,6 +54,28 @@ def executable_path(value):
     return ntpath.splitext(str(value or ""))[1].casefold() in EXECUTABLE_SUFFIXES
 
 
+_GENERATED_8_3 = re.compile(r"(?<![a-z0-9])[a-z0-9]{8}\.[a-z0-9]{3}(?![a-z0-9])")
+_GENERATED_GUID = re.compile(r"\{?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}?")
+_GENERATED_HEX = re.compile(r"(?<![0-9a-f])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,}(?![0-9a-f])")
+_GENERATED_DIGITS = re.compile(r"\d{3,}")
+_DOCUMENT_SUFFIXES = frozenset({"pdf", "doc", "xls", "ppt", "txt", "rtf", "csv", "jpg", "png", "gif", "bmp", "zip",
+                                "rar", "mp3", "mp4", "avi", "mov", "wav", "htm", "xml", "odt", "eml", "msg"})
+
+
+def name_class(path):
+    """A file name with generated instance tokens collapsed; the extension and the fixed part stay.
+
+    `__PSScriptPolicyTest_lfx0wb3i.ldq.ps1` and `__PSScriptPolicyTest_q2mz8a1c.k4x.ps1` share a class;
+    `evil.ps1` does not."""
+    stem, suffix = ntpath.splitext(basename(path))
+    stem = _GENERATED_GUID.sub("<guid>", stem)
+    # A fake document extension (`invoice.pdf.exe`) is a disguise, not a generated token.
+    stem = _GENERATED_8_3.sub(lambda m: m.group(0) if m.group(0)[-3:] in _DOCUMENT_SUFFIXES else "<random>", stem)
+    stem = _GENERATED_DIGITS.sub("<n>", stem)
+    stem = _GENERATED_HEX.sub("<hex>", stem)
+    return stem + suffix
+
+
 def _content(event, fields=_FILE_FIELDS):
     return json.dumps({name: event.get(name) for name in fields}, sort_keys=True, separators=(",", ":"))
 
@@ -261,7 +283,7 @@ class ExecutableCreationTimeChange(_FileBehaviorRule):
 class WritableExecutableDeletion(_FileBehaviorRule):
     ecar_compatible = True
     id = "win.writable_executable_deletion"
-    version = "7"
+    version = "8"
     title = "File deleted from a user-writable or startup location"
     families = ("file_change",)
     windows_event_classes = tuple((SYSMON_CHANNEL, SYSMON, code) for code in (23, 26))
@@ -275,9 +297,24 @@ class WritableExecutableDeletion(_FileBehaviorRule):
         if (not (class_discriminator(event, 23, "file_change") or class_discriminator(event, 26, "file_change")) or not path
                 or not (writable(path) or startup_path(path))):
             return []
+        # The shape is the deletion's behavior class plus the deleted file's name class. Generated instance
+        # tokens (random 8.3 names, GUIDs, hex and counter runs) collapse, so a tool that writes and deletes a
+        # uniquely named temp script on every start folds into one class per host, while a differently named
+        # file deleted by the same writer from the same place keeps its own finding. The per-instance content
+        # hash is not part of the class. Startup-folder deletions are rare and are persistence cleanup, so
+        # they keep the exact name and hash. Exact paths and hashes stay in every predicate and citation.
+        writer = event.get("process.executable_key") or event.get("process.executable")
+        startup = startup_path(path)
+        code = _code_record(event, path)
+        shape = [path_class(writer), path_class(path, directory=True), extension_class(path),
+                 event.get("file.action"), "code" if code else "data", "startup" if startup else "writable"]
+        if startup:
+            shape += [basename(path), event.get("file.hashes")]
+        elif code:
+            shape.append(name_class(path))
         return [signal(event, "artifact_deleted", f"Windows recorded deletion of '{self.describe(path)}'; "
                        "the purpose of the deletion is unresolved", self.attack, _FILE_FIELDS,
-                       content=json.dumps(_file_class(event)),
+                       content=json.dumps(shape),
                        common=_common(event, "file deletion") + "; the purpose of the deletion is unresolved")]
 
 

@@ -2209,33 +2209,40 @@ class Repo:
                 c.execute(t.typed_event.update().where(t.typed_event.c.id == event_id).values(event=stored))
 
     def events_by_ids(self, ids: list[str]) -> list[dict]:
+        # Batched: one IN list per chunk keeps every statement under SQLite's bound-variable limit.
         with self.engine.connect() as c:
-            return [dict(r) for r in c.execute(select(t.typed_event).where(t.typed_event.c.id.in_(ids))).mappings()]
+            return [dict(r) for chunk in _chunks(sorted(set(ids)), ID_CHUNK)
+                    for r in c.execute(select(t.typed_event).where(t.typed_event.c.id.in_(chunk))).mappings()]
 
     def citation_events(self, hunt_id: str, ids: list[str]) -> list[dict]:
-        """Typed events with the raw provenance retained specifically for this hunt."""
+        """Typed events with the raw provenance retained specifically for this hunt.
+
+        The ids are read in chunks so a hunt citing any number of records stays under SQLite's
+        bound-variable limit."""
+        rows = {}
         with self.engine.connect() as c:
-            query = select(
-                *t.typed_event.c,
-                t.event_citation.c.event.label("citation_event"),
-                t.event_citation.c.raw_ids.label("citation_raw_ids"),
-            ).select_from(t.typed_event.outerjoin(t.event_citation, and_(
-                t.event_citation.c.event_id == t.typed_event.c.id,
-                t.event_citation.c.hunt_id == hunt_id,
-            ))).where(t.typed_event.c.id.in_(ids))
-            rows = {}
-            for result in c.execute(query).mappings():
-                row = dict(result)
-                citation_event = row.pop("citation_event")
-                citation_raw_ids = row.pop("citation_raw_ids")
-                if citation_event is not None:
-                    row.update(event=citation_event, raw_ids=citation_raw_ids)
-                rows[row["id"]] = row
+            for chunk in _chunks(sorted(set(ids)), ID_CHUNK):
+                query = select(
+                    *t.typed_event.c,
+                    t.event_citation.c.event.label("citation_event"),
+                    t.event_citation.c.raw_ids.label("citation_raw_ids"),
+                ).select_from(t.typed_event.outerjoin(t.event_citation, and_(
+                    t.event_citation.c.event_id == t.typed_event.c.id,
+                    t.event_citation.c.hunt_id == hunt_id,
+                ))).where(t.typed_event.c.id.in_(chunk))
+                for result in c.execute(query).mappings():
+                    row = dict(result)
+                    citation_event = row.pop("citation_event")
+                    citation_raw_ids = row.pop("citation_raw_ids")
+                    if citation_event is not None:
+                        row.update(event=citation_event, raw_ids=citation_raw_ids)
+                    rows[row["id"]] = row
         return list(rows.values())
 
     def raw_records(self, ids: list[str]) -> list[dict]:
         with self.engine.connect() as c:
-            return [dict(r) for r in c.execute(select(t.raw_record).where(t.raw_record.c.id.in_(ids))).mappings()]
+            return [dict(r) for chunk in _chunks(sorted(set(ids)), ID_CHUNK)
+                    for r in c.execute(select(t.raw_record).where(t.raw_record.c.id.in_(chunk))).mappings()]
 
     # ---- candidates -------------------------------------------------------------------------
     @staticmethod

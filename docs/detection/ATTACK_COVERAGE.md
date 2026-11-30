@@ -3998,7 +3998,7 @@ All declared ATT&CK ids are active in the vendored Enterprise bundle.
 <a id="rule-win-writable-executable-deletion"></a>
 ### `win.writable_executable_deletion` — File deleted from a user-writable or startup location
 
-- Version: `7`; status: `active`
+- Version: `8`; status: `active`
 - Kind: `aggregate`; lane: `lead`; severity: `medium`
 - Coverage strength: **positive-only**
 - ATT&CK: [`T1070.004`](https://attack.mitre.org/techniques/T1070/004/)

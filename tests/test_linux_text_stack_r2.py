@@ -81,7 +81,7 @@ GOLDEN_TEXT_STACK = {'anchors': 'e23919dbbe190daf61b3494b7b21e344022b803a564803a
  'manifest': '360b957ab8c75bcfa8284d3537c5e23298c7d2576613002bd758c376203e7bcd',
  'raw': '64be31e697a32f93b1a71657560af514b2d430469cb3be19f44b8827985a7775',
  # host.account_or_group_change 7->8 moves only the rule cells (its version); every other digest is unchanged.
- 'rule_cells': '302bd69489b91b3473944c1fdc0631304c11d2b7f0299d214e5cf663a7034d4d',
+ 'rule_cells': '3e747272e71fd2da4a1bb21f24947a2de8cfbb3191575b18632c98451f494bf4',
  'stats': '64faa1b65d116f9fcc177c6defc3028cdf13a8db34724ccdc2db10f58214eabc',
  'tasks': '31db5bad23dca3ba0a6c4114135053177ece1b46af44576b3198b8967c6762bb'}
 
