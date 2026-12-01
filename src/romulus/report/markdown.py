@@ -6,6 +6,7 @@ import re
 
 from romulus.detect.netdef import coverage_shown
 from romulus.evidence.mentions import MENTION_LABEL_SHORT
+from romulus.report import ai_refs
 from romulus.report.mentions import coverage_lines, snippet
 
 BANNER = "UNCLASSIFIED // FOR TRAINING USE"
@@ -554,6 +555,8 @@ def _assessment_section(m: dict) -> list[str]:
         return []
     body = assessment.get("body") or {}
     out = ["## AI assessment", "", esc(assessment.get("header") or "Template narrative."), ""]
+    # each finding alias in the model's text is shown as that finding's number in this report
+    refs, numbers = assessment.get("references") or {}, ai_refs.report_numbers(m)
 
     def sentence(item: dict) -> str:
         cites = ", ".join(code(value) + (f" ({RAW_CITE_LABEL})" if cite_text(None, value) != str(value) else "")
@@ -563,7 +566,8 @@ def _assessment_section(m: dict) -> list[str]:
                   if item.get("suspicious_content") else "")
         # in a context paragraph, a sentence citing a lifted finding is set apart from the muted prose
         strong = f" **({STRONG_SENTENCE_LABEL})**" if item.get("strong_support") else ""
-        return f"- *{esc(item.get('kind', 'inferred'))}:* {esc(item.get('text', ''))}{suffix}{strong}{marker}"
+        text = ai_refs.markdown(item.get("text", ""), refs, numbers, esc, code)
+        return f"- *{esc(item.get('kind', 'inferred'))}:* {text}{suffix}{strong}{marker}"
 
     visible = {finding["id"] for finding in m.get("findings") or []}
 

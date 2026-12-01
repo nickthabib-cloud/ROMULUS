@@ -15,7 +15,7 @@ from romulus.agent.safety import injection_flags
 from romulus.decide.policy import LANE_ORDER
 from romulus.hunt.expansion_plan import TIER_PLAN
 from romulus.report.incidents import build_incident_graph
-from romulus.report.manifest import coverage_for_hunt
+from romulus.report.manifest import coverage_for_hunt, coverage_summary
 from romulus.store.db import digest
 from romulus.store.repo import FINAL_RANK_PASS, TRIAGE_PURPOSE, Repo
 
@@ -48,6 +48,21 @@ MENTION_SEED_LABEL = ("mentions, not findings: lines of records no normalizer re
 # A finding's place in the report (from the hunt's final ranking); its stored lane stays the rule's own estimate.
 RANK_SECTIONS = ("confirmed", "reported", "ranked_not_reported")
 NOT_RANKED = "not_ranked"
+
+
+def incident_input_counts(repo: Repo, hunt_id: str) -> dict[str, int]:
+    """The sizes of what the incident graph reads: the reportable findings and the expansion links."""
+    return {"reportable_findings": repo.candidate_count_lanes(hunt_id, REPORTABLE_LANES),
+            "expansion_links": repo.expansion_link_count(hunt_id),
+            "expansion_link_payload_bytes": repo.expansion_link_payload_bytes(hunt_id)}
+
+
+def incident_inputs_over_cap(counts: dict[str, int]) -> bool:
+    """Whether building the incident graph in memory would pass a materialization cap. Coverage cells and entities
+    are not its inputs, so their counts never withhold incidents."""
+    return (counts["reportable_findings"] > MATERIALIZE_FINDING_LIMIT
+            or counts["expansion_links"] > MATERIALIZE_LINK_LIMIT
+            or counts["expansion_link_payload_bytes"] > MATERIALIZE_LINK_BYTES_LIMIT)
 
 
 def _bounded_text(value: Any, limit: int = DATA_TEXT_LIMIT) -> str:
@@ -624,14 +639,22 @@ def _large_dossier(repo: Repo, hunt_id: str, manifest: dict, token_budget: int,
     context_rows = [{"rule_id": _bounded_text(rule_id), "count": count}
                     for rule_id, count in sorted(context_counts.items())[:DATA_COLLECTION_LIMIT]]
     context_omitted = max(0, len(context_counts) - len(context_rows))
+    incident_counts = {"reportable_findings": reportable_count, "expansion_links": link_count,
+                       "expansion_link_payload_bytes": link_payload_bytes}
+    incidents_capped = incident_inputs_over_cap(incident_counts)
+    exceeded = [name for name, count, limit in (
+        ("reportable_findings", reportable_count, MATERIALIZE_FINDING_LIMIT),
+        ("expansion_links", link_count, MATERIALIZE_LINK_LIMIT),
+        ("coverage_cells", rule_cell_count, MATERIALIZE_COVERAGE_LIMIT),
+        ("entities", entity_count, MATERIALIZE_ENTITY_LIMIT),
+        ("expansion_link_payload_bytes", link_payload_bytes, MATERIALIZE_LINK_BYTES_LIMIT)) if count > limit]
     omissions = [{
         "section": "incident_correlation",
-        "reason": ("correlation inputs exceeded the fixed in-memory safety caps; the finding index "
-                   "remains complete and disk-backed"),
-        "counts": {
-            "reportable_findings": reportable_count, "expansion_links": link_count,
-            "expansion_link_payload_bytes": link_payload_bytes,
-        },
+        "reason": (("correlation inputs exceeded the fixed in-memory safety caps; the finding index "
+                    "remains complete and disk-backed") if incidents_capped else
+                   ("this bounded dossier does not carry incidents (it is bounded because "
+                    f"{', '.join(exceeded)} exceeded the in-memory caps); the hunt's incidents are built on request")),
+        "counts": incident_counts,
         "fetch": "call list_incidents page=1",
     }, {
         "section": "coverage_details",
@@ -663,6 +686,14 @@ def _large_dossier(repo: Repo, hunt_id: str, manifest: dict, token_budget: int,
     incident_fetch = "call list_incidents page=1, then get_incident for a returned alias"
     entity_fetch = "call list_findings page=1, then entity_profile for a returned entity alias"
     expansion_fetch = "call get_finding for a returned finding alias and follow its cited links"
+    # exact coverage totals from SQL aggregates and the first rows, whatever the hunt's size
+    totals = coverage_summary(repo, hunt_id)
+    gap_rows, not_assessed_rows = totals.pop("gaps"), totals.pop("not_assessed")
+
+    def first_rows(shown: int, total: int) -> dict:
+        return {"status": "first_rows_only" if shown < total else "complete", "shown": shown, "total": total,
+                "fetch": coverage_fetch}
+
     base = {
         "schema": DOSSIER_SCHEMA,
         "header": {"finding_counts": {
@@ -673,11 +704,13 @@ def _large_dossier(repo: Repo, hunt_id: str, manifest: dict, token_budget: int,
             "window": {**_bounded_data(manifest.get("window") or {}), "semantics": "[start, end) UTC"},
             "sources": sources,
             "coverage": {
-                "summary": {"recorded_cells": rule_cell_count}, "status": "partial",
-                "rules": [], "gaps": [], "not_assessed": [],
+                "summary": {"recorded_cells": rule_cell_count, **_bounded_data(totals), "meaning": totals["meaning"]},
+                "status": "partial",
+                "rules": [], "gaps": _bounded_data(gap_rows), "not_assessed": _bounded_data(not_assessed_rows),
                 "collections": {
-                    name: assessment("coverage collection not materialized at the dossier cap", coverage_fetch)
-                    for name in ("rules", "gaps", "not_assessed")
+                    "rules": assessment("coverage collection not materialized at the dossier cap", coverage_fetch),
+                    "gaps": first_rows(len(gap_rows), totals["gap_count"]),
+                    "not_assessed": first_rows(len(not_assessed_rows), totals["not_assessed_count"]),
                 },
             },
         },
@@ -690,9 +723,11 @@ def _large_dossier(repo: Repo, hunt_id: str, manifest: dict, token_budget: int,
         "entities": [],
         "entities_status": assessment("entity collection not materialized at the dossier cap", entity_fetch),
         "incidents": [],
-        "incidents_status": assessment(
-            "incident collection not materialized at the dossier cap", incident_fetch,
-        ),
+        "incidents_status": (assessment("incident collection not materialized at the dossier cap", incident_fetch)
+                             if incidents_capped else
+                             {"status": "not_in_dossier", "omission": ("incidents are built on request, not carried "
+                                                                       "in this bounded dossier"),
+                              "fetch": incident_fetch}),
         "expansion": {
             "summary": {"link_count": link_count}, "status": unassessed,
             "unfinished_anchors": [], "link_tiers_not_reached": [], "partial_links": [],

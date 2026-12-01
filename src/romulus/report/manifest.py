@@ -19,7 +19,7 @@ from romulus.evidence import surrogates
 from romulus.evidence.raw_citation import RAW_GATE, RAW_ID_PREFIX, RAW_LABEL_PLURAL, raw_record_view
 from romulus.hunt.publish import subject_event_ids
 from romulus.hunt.rank import PASS_FINAL, rank_summary, rank_unranked
-from romulus.report import iocs, recommendations
+from romulus.report import ai_refs, iocs, recommendations
 from romulus.report.incidents import build_incident_graph, incident_narrative
 from romulus.report.markdown import (
     ATTACK_STEPS,
@@ -538,6 +538,60 @@ def coverage_for_hunt(repo: Repo, hunt_id: str) -> dict:
         detail["preview"] = list(islice(repo.zeek_visibility_rows(hunt_id, detail["snapshot"]["sha256"]), 50))
         coverage["zeek_visibility"] = detail
     return coverage
+
+
+# The coverage summary the AI agent reads (its dossier header and the assess call): exact totals by class, from SQL
+# aggregates, and only the first rows. The bounds are rows shown, never what is counted.
+SUMMARY_GAP_ROWS = 10
+SUMMARY_GAP_TARGETS = 10
+SUMMARY_GAP_RULES = 10
+SUMMARY_GAP_REASONS = 3
+SUMMARY_NOT_ASSESSED_ROWS = 10
+SUMMARY_TEXT = 300
+COVERAGE_SUMMARY_MEANING = (
+    "gap_count counts every (target, partition) where a rule could not fully evaluate, and every hunt target with no "
+    "coverage recorded; the report lists each one. Only the first rows are shown here: a gap or not-assessed row not "
+    "shown is still one. Coverage is complete only when the sweep finished and both counts are zero.")
+
+
+def _clip(value, limit: int = SUMMARY_TEXT):
+    return value[:limit] + "…" if isinstance(value, str) and len(value) > limit else value
+
+
+def coverage_summary(repo: Repo, hunt_id: str, *, gap_rows: int = SUMMARY_GAP_ROWS,
+                     not_assessed_rows: int = SUMMARY_NOT_ASSESSED_ROWS) -> dict:
+    """The hunt's coverage gaps and not-assessed data as the report counts them (`coverage_for_hunt`), without
+    loading its rule cells: the gap total, gaps and cells by cell state, the targets with the most gaps, the first
+    `gap_rows` gaps (targets with no coverage first) and the first `not_assessed_rows` not-assessed rows."""
+    hm = (repo.get_hunt(hunt_id) or {}).get("manifest") or {}
+    sweep = repo.latest_audit(hunt_id, "hunt.sweep_summary")
+    detail = (sweep or {}).get("detail") or {}
+    finished = bool(sweep and detail.get("finished", detail.get("complete")))
+    raw = repo.rule_cell_gap_summary(hunt_id, UNRESOLVED_STATES, hm.get("targets") or [],
+                                     top_targets=SUMMARY_GAP_TARGETS, top_gaps=gap_rows)
+    rows = [{"target": target, "partition": "whole hunt window", "rules": "every rule",
+             "reasons": ["no coverage was recorded for this target"]}
+            for target in raw["missing_targets"][:gap_rows]]
+    for (target, partition), cells in raw["cells_at"].items():
+        if len(rows) >= gap_rows:
+            break
+        reasons: list[str] = []
+        for cell in cells:
+            reasons += [reason for reason in _gap_reasons(cell) if reason not in reasons]
+        rows.append({"target": target, "partition": partition, "rule_count": len(cells),
+                     "rules": {cell["rule_id"]: cell["state"] for cell in cells[:SUMMARY_GAP_RULES]},
+                     "reasons": [_clip(reason) for reason in sorted(reasons)[:SUMMARY_GAP_REASONS]],
+                     **({"reasons_more": len(reasons) - SUMMARY_GAP_REASONS}
+                        if len(reasons) > SUMMARY_GAP_REASONS else {})})
+    not_assessed = _not_assessed(hm, detail)
+    return {"sweep_finished": finished, "gap_count": raw["gap_count"],
+            "targets_without_coverage": len(raw["missing_targets"]),
+            "gaps_by_state": raw["by_state"], "targets_with_gaps": raw["targets_with_gaps"],
+            "gaps_by_target": raw["by_target"], "gaps_shown": len(rows), "gaps": rows,
+            "not_assessed_count": len(not_assessed),
+            "not_assessed": [{key: _clip(value) for key, value in row.items()}
+                             for row in not_assessed[:not_assessed_rows]],
+            "meaning": COVERAGE_SUMMARY_MEANING}
 
 
 def held_history_line(stages: list[str], *, resumable: bool = True) -> str:
@@ -1377,8 +1431,11 @@ def _ai_assessment(repo: Repo, hunt_id: str, *, stored_only: bool = False) -> di
         if isinstance(body, dict) and "narrative" in body:
             narrative = narrative_paragraphs(body["narrative"]) if source == "agent" else None
             body = {key: value for key, value in body.items() if key != "narrative"}
+        # the finding each alias in the model's text names, for renderers to show as their own finding numbers
+        refs = ai_refs.references(repo, hunt_id, ai_refs.assessment_texts(body, narrative))
         return {"source": source, "header": header, "model": model, "body": body,
                 **({"narrative": narrative} if narrative is not None else {}),
+                **({"references": refs} if refs else {}),
                 "checker": row["checker"], "revision": row["revision"], **({"stale": True} if stale else {})}
     # Preserve the byte-for-byte renderer output for hunts that predate the persisted agent phase.
     # New hunts always have an agent_run row and receive their deterministic template in this path.

@@ -4,6 +4,12 @@ Separate recorded observations from inferences and hypotheses. State uncertainty
 Do not call a host, account, or time window clean, and do not claim that an unobserved event did not happen.
 When the input has `investigation_limits`, the investigation was budget-limited: say so plainly in `gaps`, and treat
 what its pivots did not search as unknown.
+The input's `coverage` gives the hunt's exact coverage totals (`gap_count`, `not_assessed_count`, gaps by cell state
+and by target); `coverage_gaps` lists only the first gap rows. Report coverage from those totals: a gap not listed is
+still a gap, and coverage is complete only when the sweep finished and both counts are zero. `incident_count` is how
+many incidents the hunt has; `incidents` lists only some of them.
+Name a finding in your text only by its alias exactly as supplied (such as F12); the report shows each alias as the
+finding's own number there. Name findings one by one, never as a range such as F3-F7.
 Keep each sentence concise and within the schema caps. This is an AI-generated, unconfirmed assessment.
 
 The `narrative` is one coherent story of what most plausibly happened, told in time order from initial access to

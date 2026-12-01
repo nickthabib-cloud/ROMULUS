@@ -14,6 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from romulus.agent.hunt_budget import extended_record
 from romulus.evidence.raw_citation import RAW_ID_PREFIX
+from romulus.report import ai_refs
 from romulus.report.manifest import (
     NARRATIVE_KINDS,
     NARRATIVE_PARAGRAPHS,
@@ -127,11 +128,28 @@ def cites_view(repo, hunt_id, cites, limit=20):
     return [resolved_cite(repo, hunt_id, cite) for cite in (cites or [])[:limit]]
 
 
+def text_parts(text, refs) -> list[dict]:
+    """A model-written sentence as escaped runs for the page: each finding alias it names linked to that finding's
+    page and labelled with the finding's id (the web has no report revision, so no report number is shown), or
+    labelled unmapped when the hunt issued no such finding alias."""
+    out = []
+    for part in ai_refs.parts(clip(text, 2000), refs, {}):
+        if "text" in part:
+            out.append({"text": part["text"]})
+        elif part["finding"] is not None:
+            out.append({"text": clip(part["finding"], 160), "url": "/findings/" + quote(part["finding"], safe=""),
+                        "title": f"agent alias {part['alias']}"})
+        else:
+            out.append({"text": ai_refs.unmapped_label(part["alias"])})
+    return out
+
+
 def assessment_view(repo, hunt_id):
     assessment = _ai_assessment(repo, hunt_id, stored_only=True)
     if not assessment:
         return None
     result = {**assessment, "header": clip(assessment["header"], 1000), "sections": []}
+    refs = assessment.get("references") or {}
     body = assessment.get("body") or {}
     sections = [(name, body.get(name, [])) for name in
                 ("overall", "key_steps", "alternatives", "gaps", "next_checks")]
@@ -140,7 +158,8 @@ def assessment_view(repo, hunt_id):
         sentences = []
         for item in items[:30]:
             sentence = item.get("sentence", item)
-            sentences.append({"text": clip(sentence.get("text"), 2000), "kind": clip(sentence.get("kind"), 50),
+            sentences.append({"text": clip(sentence.get("text"), 2000), "parts": text_parts(sentence.get("text"), refs),
+                              "kind": clip(sentence.get("kind"), 50),
                               "cites": cites_view(repo, hunt_id, sentence.get("cites")),
                               "cites_more": max(0, len(sentence.get("cites") or []) - 20),
                               "suspicious_content": bool(sentence.get("suspicious_content"))})
@@ -148,14 +167,14 @@ def assessment_view(repo, hunt_id):
             result["sections"].append({"name": name.replace("_", " "), "sentences": sentences,
                                        "more": max(0, len(items) - 30)})
     if "narrative" in assessment:
-        result["narrative"] = narrative_view(repo, hunt_id, assessment["narrative"])
+        result["narrative"] = narrative_view(repo, hunt_id, assessment["narrative"], refs)
     confidence = body.get("confidence") or {}
     result["confidence"] = clip(confidence.get("overall"), 100)
     result["checker_text"] = json_text(assessment.get("checker") or {})
     return result
 
 
-def narrative_view(repo, hunt_id, paragraphs):
+def narrative_view(repo, hunt_id, paragraphs, refs=None):
     """The narrative's paragraphs for the page: phase, time span, and each sentence with its kind (one of the three
     labels, used as a style class) and resolved citations. Bounded by the checker's caps."""
     out = []
@@ -177,6 +196,7 @@ def narrative_view(repo, hunt_id, paragraphs):
                     "support": narrative_support(paragraph),
                     "when": narrative_when(start, end, "→"),
                     "sentences": [{"text": clip(sentence.get("text"), 2000),
+                                   "parts": text_parts(sentence.get("text"), refs or {}),
                                    "kind": sentence["kind"] if sentence.get("kind") in NARRATIVE_KINDS else "uncertain",
                                    "cites": cites_view(repo, hunt_id, sentence.get("cites")),
                                    "cites_more": max(0, len(sentence.get("cites") or []) - 20),
