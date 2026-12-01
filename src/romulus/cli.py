@@ -787,9 +787,10 @@ def _stage_status(repo, hunt_id: str, agent: dict) -> str:
     # A phase summary carries `status`; a finalisation recorded without one (a stop or a failure) carries `state`;
     # while the phase runs there is no summary yet, and the run row holds the live state.
     status = agent.get("status") or agent.get("state")
-    if status is None:
+    if status in (None, "disabled"):
+        # the legacy deterministic summary says "disabled" even when an agent phase follows it
         run = repo.agent_run(hunt_id)
-        status = run.get("state") if run else None
+        status = run.get("state") if run else status
     if status in (None, "disabled", "skipped"):
         parts.append("agent=off" if status != "skipped" else "agent=skipped")
     else:

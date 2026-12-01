@@ -134,6 +134,8 @@ def test_cli_status_names_the_agent_state_whatever_key_or_record_holds_it():
     assert "agent=partial " in cli._stage_status(repo, "h1", {"status": "partial"})
     # no summary yet: the live run row says the phase is running, not off
     assert "agent=off" in cli._stage_status(repo, "h1", {})
+    assert "agent=off" in cli._stage_status(repo, "h1", {"status": "disabled", "mode": "off"})
     repo.save_agent_run({"hunt_id": "h1", "state": "running"})
     assert "agent=running " in cli._stage_status(repo, "h1", {})
+    assert "agent=running " in cli._stage_status(repo, "h1", {"status": "disabled", "mode": "off"})
     assert "agent=skipped" in cli._stage_status(repo, "h1", {"status": "skipped"})
