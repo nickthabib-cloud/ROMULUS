@@ -784,10 +784,16 @@ def _stage_status(repo, hunt_id: str, agent: dict) -> str:
         parts.append(f"expansion={expansion.get('status', '-')} anchors={expansion.get('anchors', 0)} "
                      f"(complete {expansion.get('expanded_complete', 0)}, partial {expansion.get('expanded_partial', 0)}, "
                      f"unexpanded {len(expansion.get('unexpanded') or [])}) queries={expansion.get('source_queries', '-')}")
-    if agent.get("status") in (None, "disabled", "skipped"):
-        parts.append("agent=off" if agent.get("status") != "skipped" else "agent=skipped")
+    # A phase summary carries `status`; a finalisation recorded without one (a stop or a failure) carries `state`;
+    # while the phase runs there is no summary yet, and the run row holds the live state.
+    status = agent.get("status") or agent.get("state")
+    if status is None:
+        run = repo.agent_run(hunt_id)
+        status = run.get("state") if run else None
+    if status in (None, "disabled", "skipped"):
+        parts.append("agent=off" if status != "skipped" else "agent=skipped")
     else:
-        parts.append(f"agent={agent.get('status', '-')} unworked={len(agent.get('unworked') or [])} "
+        parts.append(f"agent={status} unworked={len(agent.get('unworked') or [])} "
                      f"limits={len(agent.get('limits_hit') or [])}")
     if repo.agent_run(hunt_id) is not None:
         from sqlalchemy import func, select

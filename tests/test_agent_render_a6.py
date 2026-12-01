@@ -124,3 +124,16 @@ def test_cli_status_counts_hypotheses_by_status_without_loading_rows(monkeypatch
     text = cli._stage_status(repo, "h1", {"status": "partial"})
     assert "hypotheses=open:2,supported:1" in text
     assert "agent_findings=1" in text
+
+
+
+def test_cli_status_names_the_agent_state_whatever_key_or_record_holds_it():
+    repo, _ = _repo_with_finding()
+    # a finalisation recorded without a phase summary (a stop or a failure) stores `state`, not `status`
+    assert "agent=failed " in cli._stage_status(repo, "h1", {"state": "failed", "reason": "x"})
+    assert "agent=partial " in cli._stage_status(repo, "h1", {"status": "partial"})
+    # no summary yet: the live run row says the phase is running, not off
+    assert "agent=off" in cli._stage_status(repo, "h1", {})
+    repo.save_agent_run({"hunt_id": "h1", "state": "running"})
+    assert "agent=running " in cli._stage_status(repo, "h1", {})
+    assert "agent=skipped" in cli._stage_status(repo, "h1", {"status": "skipped"})
