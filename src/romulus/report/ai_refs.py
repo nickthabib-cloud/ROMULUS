@@ -10,9 +10,21 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Iterator
 
-# "F12", and a range "F3-F7" (hyphen, en dash or em dash, the second end also written with F). A letter, digit or
-# underscore on either side means it is part of another word.
-FINDING_REF = re.compile(r"(?<![A-Za-z0-9_])F(\d{1,7})(?:\s*[-–—]\s*F(\d{1,7}))?(?![A-Za-z0-9_])")
+# "F12", and a range "F3-F7" (hyphen, en dash or em dash, the second end also written with F). A token joined to
+# what is around it is part of a value, not a reference: a word character, or a separator of addresses, paths and
+# names (00:50:56:F1, fe80::F1, /tmp/F1/x, F1.exe, x-F1, F1@host). A sentence's own full stop or comma ends one.
+FINDING_REF = re.compile(r"(?<![\w:/\\.\-@#$%])F(\d{1,7})(?:\s*[-\u2013\u2014]\s*F(\d{1,7}))?"
+                         r"(?![\w:/\\@#$%])(?![.\-]\w)")
+# Quoted and code spans hold values as written (a command, a file name), never references.
+QUOTED = re.compile(r"`[^`]*`|\"[^\"]*\"|\u201c[^\u201d]*\u201d")
+
+
+def _references(text: str) -> Iterator[re.Match]:
+    """The references in the text, outside its quoted and code spans."""
+    spans = [match.span() for match in QUOTED.finditer(text)]
+    for match in FINDING_REF.finditer(text):
+        if not any(start <= match.start() < end for start, end in spans):
+            yield match
 # A range is shown as its findings one by one, so its endpoints never stand for the report's findings between
 # them; a range of more aliases than this is shown unmapped.
 RANGE_LIMIT = 25
@@ -37,7 +49,7 @@ def finding_aliases(texts: Iterable[str]) -> list[str]:
     for text in texts:
         if not isinstance(text, str):
             continue
-        for match in FINDING_REF.finditer(text):
+        for match in _references(text):
             for alias in _aliases(match) or []:
                 seen.setdefault(alias, None)
                 if len(seen) >= REFERENCE_LIMIT:
@@ -94,7 +106,7 @@ def parts(text: str, refs: dict[str, str], numbers: dict[str, int]) -> list[dict
     out: list[dict] = []
     text = text if isinstance(text, str) else ""
     position = 0
-    for match in FINDING_REF.finditer(text):
+    for match in _references(text):
         if match.start() > position:
             out.append({"text": text[position:match.start()]})
         aliases = _aliases(match)

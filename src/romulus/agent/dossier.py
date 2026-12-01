@@ -33,6 +33,9 @@ MATERIALIZE_COVERAGE_LIMIT = 10_000
 MATERIALIZE_ENTITY_LIMIT = 10_000
 MATERIALIZE_LINK_BYTES_LIMIT = 16_000_000
 LARGE_DOSSIER_PAGE_SIZE = 25
+# the coverage gap and not-assessed rows the bounded dossier's header shows beside the exact totals: none, since
+# the header rides in every session's first message, read at a 1,000-token page; list_coverage pages the rows
+LARGE_DOSSIER_COVERAGE_ROWS = 0
 # the top of the mention pool the dossier carries; list_mentions pages through the rest
 MENTION_DOSSIER_LIMIT = 10
 MENTION_RULE = ("text a record contains, not an action and not citable: corroborate with typed evidence and cite "
@@ -686,13 +689,14 @@ def _large_dossier(repo: Repo, hunt_id: str, manifest: dict, token_budget: int,
     incident_fetch = "call list_incidents page=1, then get_incident for a returned alias"
     entity_fetch = "call list_findings page=1, then entity_profile for a returned entity alias"
     expansion_fetch = "call get_finding for a returned finding alias and follow its cited links"
-    # exact coverage totals from SQL aggregates and the first rows, whatever the hunt's size
-    totals = coverage_summary(repo, hunt_id)
+    # exact coverage totals from SQL aggregates, whatever the hunt's size
+    totals = coverage_summary(repo, hunt_id, gap_rows=LARGE_DOSSIER_COVERAGE_ROWS,
+                              not_assessed_rows=LARGE_DOSSIER_COVERAGE_ROWS)
     gap_rows, not_assessed_rows = totals.pop("gaps"), totals.pop("not_assessed")
 
     def first_rows(shown: int, total: int) -> dict:
-        return {"status": "first_rows_only" if shown < total else "complete", "shown": shown, "total": total,
-                "fetch": coverage_fetch}
+        status = "complete" if shown >= total else "totals_only" if not shown else "first_rows_only"
+        return {"status": status, "shown": shown, "total": total, "fetch": coverage_fetch}
 
     base = {
         "schema": DOSSIER_SCHEMA,

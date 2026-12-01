@@ -1,6 +1,7 @@
 """The agent and the assess call see the coverage gaps and incidents the hunt has, at any dossier size."""
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 
 import pytest
@@ -9,6 +10,7 @@ import romulus.agent.dossier as dossier_module
 import romulus.agent.toolbox as toolbox_module
 from romulus.agent.assessment import _assessment_input, _report_findings
 from romulus.agent.dossier import build_dossier
+from romulus.agent.provider.base import estimate_tokens
 from romulus.agent.toolbox import Toolbox
 from romulus.report.incidents import build_incident_graph
 from romulus.report.manifest import coverage_for_hunt, coverage_summary
@@ -76,9 +78,9 @@ def test_a_bounded_dossier_still_carries_the_hunt_coverage_and_incidents(monkeyp
     coverage = dossier.payload["scope"]["coverage"]
     assert coverage["summary"]["gap_count"] == len(report["gaps"])
     assert coverage["summary"]["not_assessed_count"] == len(report["not_assessed"])
-    assert [(gap["target"], gap["partition"]) for gap in coverage["gaps"]] == [
-        (gap["target"], gap["partition"]) for gap in report["gaps"]]
+    # the totals ride in the header; list_coverage pages the rows
     assert coverage["collections"]["gaps"]["total"] == len(report["gaps"])
+    assert coverage["collections"]["gaps"]["status"] == "totals_only"
     assert dossier.payload["incidents_status"]["status"] == "not_in_dossier"
 
     result = Toolbox(repo, "h1").execute("list_incidents", {"page": 1})
@@ -92,6 +94,30 @@ def test_a_bounded_dossier_still_carries_the_hunt_coverage_and_incidents(monkeyp
     assert [(gap["target"], gap["partition"]) for gap in data["coverage_gaps"]] == [
         (gap["target"], gap["partition"]) for gap in report["gaps"]]
     assert data["incident_count"] == len(incidents)
+    repo.engine.dispose()
+
+
+def test_the_bounded_dossier_header_does_not_grow_with_the_gaps(monkeypatch):
+    repo = _repo()
+    monkeypatch.setattr(dossier_module, "MATERIALIZE_COVERAGE_LIMIT", 1)
+
+    def scope_size():
+        dossier = build_dossier(repo, "h1", token_budget=8_000)
+        return estimate_tokens(json.dumps(dossier.payload["scope"], sort_keys=True)), dossier
+
+    before, _ = scope_size()
+    reasons = [f"reason {index}: " + "r" * 400 for index in range(5)]
+    for partition in range(30):
+        for rule in range(12):
+            repo.set_rule_cell("h1", f"host.rule{rule:02d}", "1", "host-index", f"p{partition:02d}x" + "q" * 60,
+                               "evaluated_partial", 0, 1, {"reasons": reasons})
+    after, dossier = scope_size()
+    # the header carries totals, not rows: thirty long gaps more change only its counts
+    assert after - before < 20
+    summary = dossier.payload["scope"]["coverage"]["summary"]
+    assert summary["gap_count"] == len(coverage_for_hunt(repo, "h1")["gaps"]) == 31
+    assert dossier.payload["scope"]["coverage"]["collections"]["gaps"] == {
+        "status": "totals_only", "shown": 0, "total": 31, "fetch": "call list_coverage page=1 and follow its stable cursor"}
     repo.engine.dispose()
 
 

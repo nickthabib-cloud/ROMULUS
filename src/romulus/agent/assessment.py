@@ -775,7 +775,7 @@ def _assessment_input(repo, hunt_id: str, token_budget: int, *, owner_token=None
                           aliases.alias_for({"finding": "F", "evidence": "E", "link": "L", "agent_link": "A",
                                              "raw_record": "Q"}[c["target_kind"]],
                                             c["target_id"]) for c in cites]})
-    from romulus.report.incidents import build_incident_graph
+    # incidents group deterministic findings only (the report's graph keeps agent findings out of them too)
     graph = build_incident_graph(repo, hunt_id, _report_findings(repo, hunt_id))
     candidate_by_id = {row["id"]: row for row in repo.candidates(hunt_id)
                        if row.get("provenance", "deterministic") != "agent"}

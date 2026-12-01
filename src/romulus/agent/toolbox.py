@@ -1240,10 +1240,8 @@ class Toolbox:
                        data={"evidence": data}, more=False)
 
     def _incident_graph(self) -> tuple[dict, dict[str, dict]]:
-        candidates = sorted(
-            (row for row in self.repo.candidates(self.hunt_id) if row["lane"] in {"urgent", "high", "lead"}),
-            key=_candidate_key,
-        )
+        # the reportable lanes only, read in SQL: the incident cap counts these, not the context lane
+        candidates = sorted(self.repo.candidates(self.hunt_id, ["urgent", "high", "lead"]), key=_candidate_key)
         findings = [{
             "id": row["id"], "lane": row["lane"], "rule_id": row["rule_id"],
             "observed_at": str(row["ts"]) if row["ts"] is not None else None, "entities": row.get("entities") or [],
