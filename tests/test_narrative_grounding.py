@@ -41,6 +41,8 @@ from tests.test_agent_render_a6 import _docx
 from tests.test_report import _repo_with_finding
 
 IN_WINDOW = "2024-11-18T10:30:00Z"
+# how every analyst view shows that time
+IN_WINDOW_SHOWN = "2024-11-18 10:30:00.000 UTC"
 USED = TriageContext(True, "complete", 1)
 OFF = TriageContext(False, "off")
 
@@ -551,7 +553,7 @@ def test_markdown_and_docx_label_weak_paragraphs_and_escape_them(tmp_path, monke
     text = markdown.render(manifest)
     section = text[text.index("## AI assessment"):]
     assert "**1. Lateral Movement · " in section
-    assert f"**2. Context (weakly supported) · {IN_WINDOW}**" in section
+    assert f"**2. Context (weakly supported) · {IN_WINDOW_SHOWN}**" in section
     assert ("*Weakly supported: cited activity was triaged as likely benign; the model labelled it "
             "\\<Persistence\\>.*") in section
     assert "<Persistence>" not in text and "<script>" not in text
@@ -846,7 +848,7 @@ def test_eight_benign_and_one_attack_triaged_cite_is_context_with_the_attack_ste
     # set apart, the benign one not
     text = markdown.render(manifest)
     section = text[text.index("## AI assessment"):]
-    assert f"**1. Context · {IN_WINDOW}**" in section and f"\n{reason}\n" in section
+    assert f"**1. Context · {IN_WINDOW_SHOWN}**" in section and f"\n{reason}\n" in section
     step = "- **Attack-associated step cited here:** r.q4 · lane lead · triage: likely attack (finding [q-4](#f-q-4))"
     assert step in section and '<a id="f-q-4"></a>' in text
     lines = section.splitlines()

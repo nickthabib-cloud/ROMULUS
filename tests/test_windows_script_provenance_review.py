@@ -148,14 +148,18 @@ def test_finding_template_shows_origin_from_stored_columns_or_legacy_fallback(tm
     fragment, _, raw = _views(tmp_path)
     first = _publish(repo, fragment, raw)
     candidate = repo.candidate(first["id"])
+    from romulus.web.app import finding_gate_view, utc_filter
     env = Environment(loader=FileSystemLoader(Path(__file__).resolve().parents[1] / "src/romulus/web/templates"),
                       autoescape=select_autoescape())
+    env.filters["utc"] = utc_filter
     for legacy in (False, True):
         row = deepcopy(candidate)
         if legacy:
             row.update(source_case_id=None, source_anchor_id=None, source_link_id=None)
         from romulus.web.hunt_views import offset_page
-        html = env.get_template("finding.html").render(c=row, gates=row["gate_results"], notes=[], events=[], raws=[],
+        gate_rows, facts = finding_gate_view(row["gate_results"])
+        html = env.get_template("finding.html").render(c=row, gates=row["gate_results"], gate_rows=gate_rows,
+                                                       facts=facts, notes=[], events=[], raws=[],
                                                        dispositions=[], statuses=[], csrf="test", pretty=str,
                                                        cited=offset_page([], 0, 20), retained=offset_page([], 0, 40),
                                                        finding_url=lambda **_: "")

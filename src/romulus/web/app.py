@@ -54,6 +54,21 @@ SECURITY_HEADERS = {
 }
 
 
+def utc_filter(value, empty: str = "Not recorded") -> str:
+    """The `utc` template filter: one timestamp form on every analyst page, "2024-11-18 14:25:47.456 UTC"."""
+    return display_time(value) or empty
+
+
+def finding_gate_view(gates: dict) -> tuple[list, dict]:
+    """A finding page's admission gates as results, and what its internal gate records carry for an analyst. Keys
+    starting with an underscore are internal records, never shown as gates: their expansion reaches, discovery,
+    citation and AI agent facts are worded apart (see `romulus.report.markdown.gate_facts`)."""
+    rows = [(key, value) for key, value in gates.items() if not str(key).startswith("_") and key != "aggregate_summary"]
+    facts = gate_facts(gates)
+    facts["reaches"] = [{**reach, "words": reach_text(reach)} for reach in facts["reaches"]]
+    return rows, facts
+
+
 def create_app(s: Settings, env_file: Path | None = None) -> FastAPI:
     load_site_facts(s.home)
     repo = open_repo(s)
@@ -67,7 +82,7 @@ def create_app(s: Settings, env_file: Path | None = None) -> FastAPI:
     tpl = Jinja2Templates(directory=HERE / "templates")
     tpl.env.autoescape = True
     # one timestamp form on every analyst page: "2024-11-18 14:25:47.456 UTC" (display only)
-    tpl.env.filters["utc"] = lambda value, empty="Not recorded": display_time(value) or empty
+    tpl.env.filters["utc"] = utc_filter
     # sent only when the UI is reached over HTTPS (built-in TLS, or a TLS proxy declared by ROMULUS_COOKIE_SECURE=1)
     hsts = strict_transport_security(s)
 
@@ -287,12 +302,7 @@ def create_app(s: Settings, env_file: Path | None = None) -> FastAPI:
         linked_hypothesis = repo.agent_hypothesis(c["hunt_id"], c["agent_hypothesis_id"]) if c.get("agent_hypothesis_id") else None
         if linked_hypothesis and linked_hypothesis["hunt_id"] != c["hunt_id"]:
             linked_hypothesis = None
-        # the admission gates as results; keys starting with an underscore are internal records, never shown as
-        # gates: what they carry for an analyst (expansion reaches, the agent's rationale) is worded apart
-        gate_rows = [(key, value) for key, value in gates.items()
-                     if not str(key).startswith("_") and key != "aggregate_summary"]
-        facts = gate_facts(gates)
-        facts["reaches"] = [{**reach, "words": reach_text(reach)} for reach in facts["reaches"]]
+        gate_rows, facts = finding_gate_view(gates)
         return page(request, "finding.html", u, c=c, gates=gates, gate_rows=gate_rows, facts=facts,
                     notes=notes, events=events, raws=raws,
                     fleet_hosts=fleet_hosts, fleet_next=fleet_next, fleet_after=host_after,
