@@ -28,6 +28,7 @@ from romulus.report.markdown import (
     checker_text,
     cite_text,
     claim_text,
+    clauses,
     counts_text,
     display_time,
     indicator_files,
@@ -757,6 +758,12 @@ def _indicators(body: _Body, m: dict, technical_name: str) -> None:
            f"values. Files: {files}. The preview and the counts by kind are in {technical_name}.")
 
 
+def search_result_class(result) -> str:
+    """A rule's search result by kind: the head of each of its clauses, without the detail after a colon ("none
+    (rule matched); coverage incomplete", "searched in part")."""
+    return "; ".join(clause.split(":", 1)[0].strip() for clause in clauses(str(result)) if clause.strip())
+
+
 def _short(value) -> str:
     text = "" if value is None else str(value)
     return text if len(text) <= COVERAGE_CELL_CHARS else text[:COVERAGE_CELL_CHARS - 1] + "…"
@@ -890,11 +897,10 @@ def _coverage(body: _Body, m: dict, technical_name: str) -> None:
         body.p("Report integrity: " + ", ".join(f"{key.replace('_', ' ')} {value}" for key, value in integrity.items()
                                                 if isinstance(value, int) and not isinstance(value, bool) and value),
                style="Callout")
-    # each search result's class: its first clause ("searched in part", "none (rule matched)"); the technical
-    # report gives every rule's full result
-    results = Counter(str(row.get("search_result")).split(";", 1)[0].split(":", 1)[0].strip()
-                      for row in coverage.get("rules") or [])
+    results = Counter(search_result_class(row.get("search_result")) for row in coverage.get("rules") or [])
     body.heading("Rules by search result", 2)
+    body.p(f"Rules counted by the kind of result they had; {technical_name} gives each rule's full result under "
+           "Coverage.", style="Muted")
     body.table(["Search result", "Rules"], [7360, 2000], ([result, str(count)] for result, count in
                                                          sorted(results.items())))
     _coverage_gaps(body, coverage.get("gaps") or [], technical_name)

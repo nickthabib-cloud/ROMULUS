@@ -1,4 +1,4 @@
-"""A hunt stored without evidence ranks renders exactly as it did before ranking existed."""
+"""A hunt stored without evidence ranks renders in the lane layout, with no ranked section, exactly as pinned."""
 import hashlib
 import tempfile
 import zipfile
@@ -10,17 +10,15 @@ from romulus.report.manifest import build_manifest
 from romulus.report.markdown import render
 from tests.test_report import T, _repo_with_finding
 
-# The digest of this hunt's Markdown report and of its executive document body in the current layout, without the
-# recommendations and indicator export sections: a manifest without them renders exactly as before. The Markdown
-# was first captured before evidence ranking existed; both were re-recorded when the report text was worded for its
-# readers (one time format, lane counts and stop reason in words, gates shown only when they say more than pass,
-# open ends in words, proper plurals), which changed presentation only.
-MARKDOWN_SHA256 = "65f54f4bb9353153a61ee2c82db228d6525da5a9e1195b60f17c11016cca4a81"
-DOCX_SHA256 = "ea329557797aa9be8d6db0c0ea69c026447d057591870a4ff46fe6273a89e638"
+# The digest of this unranked hunt's Markdown report and of its executive document body in the current layout,
+# without the recommendations and indicator export sections: a hunt without ranks renders no ranked section, and a
+# manifest without the partner sections renders exactly as one that never had them.
+MARKDOWN_SHA256 = "dd3ac5b1475ffa53a0c3ae44fb179eff0707249db53c4c4f586000bf7e003122"
+DOCX_SHA256 = "01c14496e1089be8c460010b07a103f3e99627c6c7d5905b6effd44dc42da21c"
 # The same hunt with those two sections: the Markdown gains its Recommendations and Indicators sections before
 # Coverage, the executive document its recommendations by priority and an indicator export paragraph; nothing else.
-MARKDOWN_WITH_PARTNER_SECTIONS_SHA256 = "8b2a1944ac39eb48cdfae8583e9227050fc507b688a1e8c198b0e60f0d1a94a4"
-DOCX_WITH_PARTNER_SECTIONS_SHA256 = "51d0984b517079f3ba30dd0875a49e2c5fd1158f85685a3c3d47e373a7d34066"
+MARKDOWN_WITH_PARTNER_SECTIONS_SHA256 = "7c737700dec88e233c51a8dfec367c995c2892c4c419631923bad932a08ac5a9"
+DOCX_WITH_PARTNER_SECTIONS_SHA256 = "10b4eae6c14024587d2deb04da3369c89aac87e47220362175c5b0b3189711de"
 PARTNER_SECTIONS = ("recommendations", "indicators")
 
 

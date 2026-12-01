@@ -69,8 +69,24 @@ def test_display_time_is_one_form_with_milliseconds_and_utc():
                   datetime(2024, 11, 18, 9, 25, 47, 456000, tzinfo=timezone(timedelta(hours=-5)))):
         assert display_time(value) == expected, value
     assert display_time("2024-11-18 14:25:47") == "2024-11-18 14:25:47.000 UTC"
-    # text that is not a timestamp is shown as it is; an empty value is empty
-    assert display_time("around 14:00") == "around 14:00" and display_time(None) == "" and display_time("") == ""
+    # text that is not a timestamp with a time of day is shown as it is (no precision invented); empty is empty
+    for value in ("around 14:00", "2024-11-18", "20241118", "14:25"):
+        assert display_time(value) == value
+    assert display_time(None) == "" and display_time("") == ""
+
+
+def test_a_reason_cut_inside_a_parenthesis_does_not_swallow_the_next_stage():
+    # the packet stage's reason is cut at 200 characters, here inside its parenthesis; the expansion reason follows
+    cut = ("logs p1:  normalization_errors=0 unsupported_records=4; sweep coverage partial; packet stage partial: "
+           "s1: streams: 1 connection(s) with holes (retransmissions that disagree; segm")
+    text = cut + "; expansion: anchors not fully expanded: 0 unexpanded, 1 partial (cap:1<total:2); 3 Reported-set " \
+                 "seeds not anchored: per-host limit"
+    items = stop_reasons(text)
+    assert "; ".join(items) == text
+    assert items[-1].startswith("expansion: ") and items[-2].startswith("packet stage partial")
+    manifest = {"execution_state": "partial", "stop_reason": text,
+                "coverage": {"gaps": [{"target": "logs", "partition": "p1", "rules": {}, "reasons": []}]}}
+    assert "3 reported findings were not expanded (per-host limit)" in partial_summary(manifest)
 
 
 def test_stop_reasons_are_split_losslessly_and_only_where_a_reason_starts():
@@ -158,6 +174,32 @@ def test_markdown_words_the_outcome_gates_reaches_open_ends_and_checker():
             "each anchor are under Investigations, Anchor accounting). 1 link not fully resolved: `link-9` (partial: "
             "timeout).") in report
     assert "UTC" in report and "+00:00 UTC" not in report
+
+
+def test_the_gate_legend_never_says_an_agent_finding_passed_gates_and_a_failed_gate_shows():
+    manifest = _manifest()
+    agent = {**manifest["findings"][0], "id": "agent-1", "provenance": "agent", "label": "Agent finding",
+             "gates": {"_agent_claim_kind": "execution", "_agent_rationale": "E84 is typed."}}
+    failed = {**manifest["findings"][0], "id": "failed-1",
+              "gates": {**manifest["findings"][0]["gates"], "provenance": "fail:missing raw reference"}}
+    manifest["findings"] += [agent, failed]
+    report = render(manifest)
+    assert "AI agent findings are not admitted through these gates" in report
+    assert "passed all six" in report and "every finding below passed" not in report
+    details = report.split('<a id="f-failed-1"></a>', 1)[1]
+    assert "provenance: fail:missing raw reference" in details.split("**Citations**", 1)[0]
+    agent_details = report.split('<a id="f-agent-1"></a>', 1)[1].split("**Citations**", 1)[0]
+    assert "**Admission gates**" not in agent_details and "AI agent's claim kind: execution" in agent_details
+
+
+def test_executive_rules_by_search_result_keep_each_clause_head():
+    assert executive.search_result_class(
+        "none (rule matched); coverage incomplete: partial, failed or unexecuted partitions evaluated_partial=1") == (
+        "none (rule matched); coverage incomplete")
+    assert executive.search_result_class(
+        "not assessable by design: positive-only rule (grammars may be incomplete; no rule can show absence)") == (
+        "not assessable by design")
+    assert executive.search_result_class("searched in full") == "searched in full"
 
 
 def test_the_technical_report_keeps_every_coverage_row_the_executive_summarises(tmp_path):

@@ -89,15 +89,21 @@ def plural(count: int, noun: str, many: str | None = None) -> str:
     return f"{count:,} {noun if count == 1 else many or noun + 's'}"
 
 
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+
+
 def display_time(value) -> str:
     """A timestamp as every analyst view shows it: "2024-11-18 14:25:47.456 UTC" (milliseconds, explicit UTC). A
-    value without a zone is UTC, as every stored time is. Text that is not a timestamp is returned unchanged, and an
-    empty value as "". Display only: stored values, exports and digests keep their own form."""
+    value without a zone is UTC, as every stored time is. Text that is not a timestamp with a time of day (a date
+    alone, a time alone, prose) is returned unchanged, and an empty value as "", so no precision is invented. Display
+    only: stored values, exports and digests keep their own form."""
     if value is None or value == "":
         return ""
     if isinstance(value, datetime):
         moment = value
     else:
+        if not _TIMESTAMP.match(str(value).strip()):
+            return str(value)
         try:
             moment = datetime.fromisoformat(str(value).strip())
         except ValueError:
@@ -178,9 +184,10 @@ def checker_text(checker: dict) -> str:
 
 # Gate results that say nothing more than that a gate held; a finding lists a gate only when its result says more.
 GATE_DEFAULTS = ("pass", "n/a")
-GATE_LEGEND = ("Admission gates: every finding below passed its observation, provenance, predicate-field, "
-               "entity-and-time, claim-type and outcome gates, or the gate does not apply to its claim (n/a). A "
-               "finding lists a gate only when its result says more than that.")
+GATE_LEGEND = ("Admission gates: a finding lists a gate only when its result is other than pass or n/a (the gate "
+               "does not apply to its claim). A deterministic finding that lists none passed all six: observation, "
+               "provenance, predicate fields, entity and time, claim type and outcome. AI agent findings are not "
+               "admitted through these gates; each is labelled as the agent's, unconfirmed.")
 
 
 def gates_shown(gates: dict) -> list[tuple[str, str]]:
@@ -222,13 +229,16 @@ def reach_text(reach: dict) -> str:
 # --------------------------------------------------------------------------------------------- stop reason and partial
 # Where a new recorded reason starts in a hunt's stop reason: a source partition ("<target> <partition>: ..." or
 # "<target>: ..."), or a stage's own sentence. Reasons are joined with "; ", which their own text can hold too.
-_REASON_START = re.compile(r"(?:[^\s:;()]+(?: [^\s;()]+)?: |sweep |frontier complete|packet stage |baseline stage |"
-                           r"network-host join |network_host_join:|baseline_stage:|packet_stage:|expansion: |"
-                           r"stopped by analyst|state budget|source preflight error|the hunt's worker )")
+_STAGE_START = (r"sweep |frontier complete|packet stage |baseline stage |network-host join |network_host_join:|"
+                r"baseline_stage:|packet_stage:|expansion: |stopped by analyst|state budget|source preflight error|"
+                r"the hunt's worker ")
+_REASON_START = re.compile(r"(?:[^\s:;()]+(?: [^\s;()]+)?: |" + _STAGE_START + ")")
+_STAGE_SENTENCE = re.compile(_STAGE_START)
 
 
-def _clauses(text: str) -> list[str]:
-    """The text split at each "; " outside parentheses (joined with "; ", they are the text exactly)."""
+def clauses(text: str) -> list[str]:
+    """The text split at each "; " outside parentheses (joined with "; ", they are the text exactly). A reason cut
+    short can leave a parenthesis open, so a "; " before a stage's own sentence ends a clause at any depth."""
     items: list[str] = []
     depth, start = 0, 0
     for index, char in enumerate(text):
@@ -236,9 +246,9 @@ def _clauses(text: str) -> list[str]:
             depth += 1
         elif char == ")":
             depth = max(0, depth - 1)
-        elif char == ";" and depth == 0 and text.startswith("; ", index):
+        elif char == ";" and text.startswith("; ", index) and (depth == 0 or _STAGE_SENTENCE.match(text, index + 2)):
             items.append(text[start:index])
-            start = index + 2
+            start, depth = index + 2, 0
     items.append(text[start:])
     return items
 
@@ -250,7 +260,7 @@ def stop_reasons(text: str | None) -> list[str]:
     if not text:
         return []
     items: list[str] = []
-    for clause in _clauses(text):
+    for clause in clauses(text):
         if items and not _REASON_START.match(clause):
             items[-1] += "; " + clause
         else:
@@ -347,10 +357,10 @@ def partial_summary(m: dict) -> str:
         parts.append("the run was stopped before it finished")
     for item in claim(_ERROR):
         parts.append(f"the {_ERROR.search(item).group(1)} stage failed with an error")
-    if any(clause == "source_failure" for clause in _clauses(expansion)):
+    if any(clause == "source_failure" for clause in clauses(expansion)):
         parts.append("an expansion source query failed")
     # every reason no class accounts for, and every clause a classed reason carries beyond what its class says
-    other = sum(1 if not done else sum(not _CONTINUATION.match(clause) for clause in _clauses(item)[1:])
+    other = sum(1 if not done else sum(not _CONTINUATION.match(clause) for clause in clauses(item)[1:])
                 for item, done in zip(reasons, covered, strict=True))
     if other:
         parts.append(f"{plural(other, 'other recorded reason')}")

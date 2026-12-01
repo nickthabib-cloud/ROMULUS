@@ -40,8 +40,7 @@ def test_old_hunt_docx_parts_match_their_pinned_digest(tmp_path, monkeypatch):
         for name in archive.namelist():
             if not name.startswith("word/media/"):
                 content.update(name.encode() + b"\0" + archive.read(name) + b"\0")
-    # re-recorded when the executive text was worded for its readers (times, stop reason, coverage summary, plurals)
-    assert content.hexdigest() == "c0610281d8fedab6e0b5fc359968db1ed08e2274d65b6b1bf5d064e71e3f1a4e"
+    assert content.hexdigest() == "ed51e477194a170226a873feb63a7c88c79889591745ae62f65250e55c10d196"
 
 
 def test_old_hunt_json_and_markdown_are_unchanged(monkeypatch):
@@ -58,10 +57,8 @@ def test_old_hunt_json_and_markdown_are_unchanged(monkeypatch):
     result["revision"] = {"number": 1, "id": "h1-r1", "supersedes": None}
     assert hashlib.sha256(json.dumps(result, indent=2, sort_keys=True).encode()).hexdigest() == (
         "385fcc8611505ba2c10fb36935040fc7711561e5a1834d18c3e90449e0c54d6e")
-    # the JSON manifest is unchanged; the Markdown digest is presentation only, re-recorded when the report's text
-    # was worded for its readers (times, lane counts, stop reason, gates, open ends, plurals)
     assert hashlib.sha256(markdown.render(result).encode()).hexdigest() == (
-        "024586d4b04fea5767e2b0efba9e412cd19c353f5e22cacb431453a47abd6ad0")
+        "b2b6e56d84db4a751ffc98c6714ef466df078283f6bedf0defbf588a91b0a5b9")
 
 
 def test_docx_assessment_uses_plain_text_and_all_sentence_groups(tmp_path, monkeypatch):
