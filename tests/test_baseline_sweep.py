@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from romulus.baseline.carry import SPANS_TARGETS, CarryInStore, ParentExec
+from romulus.baseline.carry import CARRY_FORMAT, SPANS_TARGETS, CarryInStore, ParentExec
 from romulus.baseline.count import KeyCounter
 from romulus.baseline.lookback import LookbackBudget, LookbackWriter
 from romulus.baseline.playbook import ExecPairBaseline, ExecPathBaseline, ExternalDestinationBaseline
@@ -44,7 +44,7 @@ def _repo(targets: list[str] | None = None) -> Repo:
 
 def _exec(event_id: str, ts: datetime, *, host: str = "web01", pid: int = 20, ppid: int = 10,
           executable: str = "/bin/sh", serial: int | None = None,
-          outcome: Outcome = Outcome.success) -> TypedEvent:
+          outcome: Outcome = Outcome.success, uid: int | None = None) -> TypedEvent:
     values = {
         "process.pid": pid,
         "process.ppid": ppid,
@@ -55,6 +55,8 @@ def _exec(event_id: str, ts: datetime, *, host: str = "web01", pid: int = 20, pp
     }
     if serial is not None:
         values["audit.serial"] = serial
+    if uid is not None:
+        values["process.uid"] = uid
     return TypedEvent(
         id=event_id,
         family="process_exec",
@@ -751,3 +753,172 @@ def test_a_complete_hour_without_execs_joins_the_carry_ledger(monkeypatch, tmp_p
     assert observation["key"] == {"child_executable": "/bin/curl", "parent_executable": "/usr/sbin/sshd"}
     cells = {row["partition"]: row["state"] for row in repo.rule_cells("h1")}
     assert cells == {quiet_hour.key(): "not_applicable_no_events", child_hour.key(): "evaluated_complete"}
+
+
+# A window that starts inside an hour: history ends at the hour boundary before it (START), and the span between
+# them is read for the parent carry alone.
+MID = START + timedelta(minutes=30)
+MID_WINDOW = Window(start=MID, end=MID + timedelta(hours=1))
+SSHD_CURL = {"child_executable": "/bin/curl", "parent_executable": "/usr/sbin/sshd"}
+
+
+def _fill_before(repo, events, window, *, outcomes=None) -> FakeHistory:
+    """History [START - 1h, START), then [START, window.start) for the carry, as the baseline stage reads them."""
+    source = FakeHistory(events, outcomes)
+    LookbackWriter(
+        repo, source, site="site", specs=[SPEC_BY_ID["bl.exec_pair"]], normalizer="fixture@1",
+        budget=LookbackBudget(queries=10, records=10, seconds=10), parent_carry=CarryInStore(repo, "h1"),
+        now=lambda: START,
+    ).fill(hunt_id="h1", targets=["x"], start=START - timedelta(hours=1), end=START, carry_until=window.start)
+    return source
+
+
+def _swept(monkeypatch, tmp_path, events, window, parts=None):
+    by_id = {event.id: event for event in events}
+
+    def execute(_client, intent, _contract):
+        records = [{"_index": "fixture", "_id": event.id, "_source": {}} for event in events
+                   if intent.window.start <= event.ts < intent.window.end]
+        now = datetime.now(UTC)
+        return SearchOutcome(target=intent.target, fingerprint="fixture", started_at=now, ended_at=now,
+                             completeness=Completeness.complete, total=len(records), total_relation="eq",
+                             returned=len(records), records=records)
+
+    monkeypatch.setattr(sweep_module, "execute", execute)
+    monkeypatch.setattr(sweep_module, "normalize_hits",
+                        lambda fetched, _boots=None, **_kwargs: ([by_id[row["_id"]] for row in fetched], {}, []))
+    parts = parts or [window]
+    monkeypatch.setattr(sweep_module, "plan_partitions",
+                        lambda *_args, **_kwargs: [(part, 1) for part in parts])
+    repo = _repo()
+    sweep = sweep_module.Sweep(repo, FakeClient(), "h1", window, {"x": _contract()}, stage_dir=tmp_path)
+    sweep.pack = [ExecPairBaseline()]
+    sweep.run_target("x")
+    sweep.close_stage()
+    return repo
+
+
+@pytest.mark.parametrize("parent_ts", [START - timedelta(minutes=30), START + timedelta(minutes=10)],
+                         ids=["before-the-hour-boundary", "between-the-boundary-and-the-window"])
+def test_a_mid_hour_window_child_resolves_to_a_parent_exec_d_before_the_window(monkeypatch, tmp_path, parent_ts):
+    child = _exec("child", MID + timedelta(minutes=5), ppid=10, executable="/bin/curl")
+    repo = _swept(monkeypatch, tmp_path, [child], MID_WINDOW)
+    parent = _exec("parent", parent_ts, pid=10, ppid=1, executable="/usr/sbin/sshd")
+
+    source = _fill_before(repo, [parent], MID_WINDOW)
+    resolve_window_exec_pairs(repo, "h1", MID_WINDOW)
+
+    assert [row["key"] for row in repo.baseline_observations("h1")] == [SSHD_CURL]
+    cell = next(row for row in repo.rule_cells("h1") if row["partition"] == MID_WINDOW.key())
+    assert cell["state"] == "evaluated_complete"
+    # one continuous observed run: history, the carry-only span, the window
+    assert repo.baseline_parent_observed_ranges("h1", "x") == [(START - timedelta(hours=1), MID_WINDOW.end)]
+    assert (START, MID) in {(item.start, item.end) for item in source.fetches}
+    # the carry-only span is never history, and its input is never kept as a whole hour's
+    assert all(segment["end"] <= START for segment in repo.baseline_segments(site="site"))
+    assert repo.baseline_carry_hour(site="site", target="x", hour=START, normalizer="fixture@1",
+                                    format_=CARRY_FORMAT) is None
+    assert repo.baseline_carry_hour(site="site", target="x", hour=START - timedelta(hours=1),
+                                    normalizer="fixture@1", format_=CARRY_FORMAT) is not None
+
+
+@pytest.mark.parametrize("state", ["partial", "failed", "omitted_budget"])
+@pytest.mark.parametrize("parent_ts", [START - timedelta(minutes=30), START + timedelta(minutes=10)],
+                         ids=["before-the-hour-boundary", "between-the-boundary-and-the-window"])
+def test_an_incomplete_carry_only_read_leaves_the_mid_hour_child_honestly_partial(
+        monkeypatch, tmp_path, parent_ts, state):
+    from romulus.baseline.protocol import HistoryFetch
+
+    child = _exec("child", MID + timedelta(minutes=5), ppid=10, executable="/bin/curl")
+    repo = _swept(monkeypatch, tmp_path, [child], MID_WINDOW)
+    parent = _exec("parent", parent_ts, pid=10, ppid=1, executable="/usr/sbin/sshd")
+
+    # the carry-only span is read first: its read comes back short
+    _fill_before(repo, [parent], MID_WINDOW, outcomes=[HistoryFetch((), state, ("fixture: short read",), 0)])
+    resolve_window_exec_pairs(repo, "h1", MID_WINDOW)
+
+    assert list(repo.baseline_observations("h1")) == []
+    cell = next(row for row in repo.rule_cells("h1") if row["partition"] == MID_WINDOW.key())
+    assert cell["state"] == "evaluated_partial"
+    assert any("unobserved hour" in reason for reason in cell["detail"]["reasons"])
+    assert repo.baseline_parent_observed_ranges("h1", "x") == [
+        (START - timedelta(hours=1), START), (MID, MID_WINDOW.end),
+    ]
+
+
+@pytest.mark.parametrize("child_offset", [timedelta(minutes=10), timedelta(minutes=40)],
+                         ids=["whole-hour", "last-partial-hour"])
+def test_a_parent_exec_d_in_a_mid_hour_window_s_first_hour_resolves_for_a_child_in_a_later_cell(
+        monkeypatch, tmp_path, child_offset):
+    # The window 12:30-14:30 starts and ends inside an hour. A child in its last partial hour (14:10) needs
+    # observation only up to the window end, the carry's horizon: nothing after it is ever read.
+    window = Window(start=MID, end=MID + timedelta(hours=2))
+    first = Window(start=MID, end=MID + timedelta(hours=1))
+    second = Window(start=first.end, end=window.end)
+    parent = _exec("parent", MID + timedelta(minutes=10), pid=10, ppid=1, executable="/usr/sbin/sshd")
+    child = _exec("child", second.start + child_offset, pid=20, ppid=10, executable="/bin/curl")
+    repo = _swept(monkeypatch, tmp_path, [parent, child], window, parts=[first, second])
+
+    _fill_before(repo, [], window)
+    resolve_window_exec_pairs(repo, "h1", window)
+
+    assert SSHD_CURL in [row["key"] for row in repo.baseline_observations("h1")]
+    child_cell = next(row for row in repo.rule_cells("h1") if row["partition"] == second.key())
+    assert child_cell["state"] == "evaluated_complete"
+
+
+def test_a_record_between_the_hour_boundary_and_a_mid_hour_window_is_only_a_parent(monkeypatch, tmp_path):
+    # Through the baseline stage: the record at 12:10 (window 12:30-13:30) is no history hour's and no window
+    # count's, yet the window child resolves to it.
+    from romulus.baseline.playbook import ServiceExecRateBaseline
+    from romulus.hunt.baseline_stage import run_baseline_stage
+    from tests.test_baseline_stage import _manifest
+
+    spec_ids = ("bl.exec_pair", "bl.exec_path", "bl.svc_exec_rate")
+    # a system account's execs: the service-account rate spec counts them
+    parent = _exec("parent", START + timedelta(minutes=10), pid=10, ppid=1, executable="/usr/sbin/sshd", uid=33)
+    child = _exec("child", MID + timedelta(minutes=5), ppid=10, executable="/bin/curl", uid=33)
+    by_id = {event.id: event for event in (parent, child)}
+
+    def execute(_client, intent, _contract):
+        records = [{"_index": "fixture", "_id": event.id, "_source": {}} for event in by_id.values()
+                   if intent.window.start <= event.ts < intent.window.end]
+        now = datetime.now(UTC)
+        return SearchOutcome(target=intent.target, fingerprint="fixture", started_at=now, ended_at=now,
+                             completeness=Completeness.complete, total=len(records), total_relation="eq",
+                             returned=len(records), records=records)
+
+    monkeypatch.setattr(sweep_module, "execute", execute)
+    monkeypatch.setattr(sweep_module, "normalize_hits",
+                        lambda fetched, _boots=None, **_kwargs: ([by_id[row["_id"]] for row in fetched], {}, []))
+    monkeypatch.setattr(sweep_module, "plan_partitions", lambda *_args, **_kwargs: [(MID_WINDOW, 1)])
+    engine = make_engine(":memory:")
+    migrate(engine)
+    repo = Repo(engine)
+    manifest = _manifest(spec_ids=spec_ids, targets=("x",),
+                         budget={"queries": 2000, "records": 100, "seconds": 600})
+    manifest["window"] = {"start": MID_WINDOW.start.isoformat(), "end": MID_WINDOW.end.isoformat()}
+    repo.create_hunt("h1", manifest, "digest", "test")
+    sweep = sweep_module.Sweep(repo, FakeClient(), "h1", MID_WINDOW, {"x": _contract()}, stage_dir=tmp_path)
+    sweep.pack = [ExecPairBaseline(), ExecPathBaseline(), ServiceExecRateBaseline()]
+    sweep.run_target("x")
+    sweep.close_stage()
+    source = FakeHistory([parent, child])
+
+    run_baseline_stage(repo, "h1", MID_WINDOW, source=source)
+
+    # read once, for the carry alone, and never as history
+    assert (START, MID) in {(item.start, item.end) for item in source.fetches}
+    assert all(item.end <= START for item in source.fetches if item.start < START)
+    segments = repo.baseline_segments(site="site")
+    assert segments and all(segment["end"] <= START and segment["events_total"] == 0 for segment in segments)
+    # the window counts only the window's own record, for presence and for rate
+    observations = list(repo.baseline_observations("h1"))
+    assert {row["first_event_id"] for row in observations} == {"child"}
+    assert {row["window_count"] for row in observations} == {1}
+    assert {row["key"]["executable"] for row in observations if row["spec_id"] == "bl.exec_path"} == {"/bin/curl"}
+    assert {row["spec_id"] for row in observations} == set(spec_ids)
+    for spec_id in spec_ids:
+        assert sum(row["events"] for row in repo.baseline_window_event_hours("h1", spec_id, "x")) == 1
+    # ...and the child resolves to it
+    assert [row["key"] for row in observations if row["spec_id"] == "bl.exec_pair"] == [SSHD_CURL]

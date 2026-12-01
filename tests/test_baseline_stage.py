@@ -1,7 +1,7 @@
 """Post-packet baseline judgement, publication, coverage, and resume semantics."""
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -967,6 +967,10 @@ def test_a_segment_straddling_history_start_contributes_only_its_in_span_rows():
     assert "at most 0" not in repo.candidates("h1")[0]["claim"]
 
 
+# the history end of a window that starts inside the hour 2024-11-18 10:00
+HISTORY_END = datetime(2024, 11, 18, 10, tzinfo=UTC)
+
+
 def test_history_stopped_on_budget_is_never_called_absent():
     """'no pre-window data' is said only when every hour was read and empty; hours the lookback budget never reached
     are named as not read."""
@@ -979,13 +983,13 @@ def test_history_stopped_on_budget_is_never_called_absent():
         {"status": "absent", "gaps": [
             {"start": "2024-11-11T10:00:00+00:00", "end": "2024-11-15T15:00:00+00:00", "state": "omitted_budget",
              "reason": "lookback query or wall-clock budget exhausted"}]}]
-    assert _coverage_failure(stopped, 24) == (
-        "no pre-window data in the complete hours from 2024-11-15T16:00:00+00:00 to the window start; history not "
+    assert _coverage_failure(stopped, 24, HISTORY_END) == (
+        "no pre-window data in the complete hours from 2024-11-15T16:00:00+00:00 to 2024-11-18T10:00:00+00:00; history not "
         "read before 2024-11-15T15:00:00+00:00: lookback budget exhausted")
     failed = [{"status": "absent", "gaps": [{"start": "2024-11-15T10:00:00+00:00", "end": "2024-11-15T11:00:00+00:00",
                                              "state": "failed", "reason": "query failed"}]}]
-    assert _coverage_failure(failed, 24) == (
-        "no pre-window data in the complete hours from 2024-11-15T11:00:00+00:00 to the window start; history gap "
+    assert _coverage_failure(failed, 24, HISTORY_END) == (
+        "no pre-window data in the complete hours from 2024-11-15T11:00:00+00:00 to 2024-11-18T10:00:00+00:00; history gap "
         "before them: query failed (1 hour(s))")
 
 
@@ -1000,10 +1004,10 @@ def test_absent_history_names_every_gap_reason_not_only_the_budget():
         {"start": "2024-11-12T16:00:00+00:00", "end": "2024-11-12T17:00:00+00:00", "state": "unresolved",
          "reason": "bl.exec_path: process.exec_file.path is absent (1 record(s): event-9)"}]}]
 
-    reason = _coverage_failure(coverage, 48)
+    reason = _coverage_failure(coverage, 48, HISTORY_END)
 
     assert reason == (
-        "no pre-window data in the complete hours from 2024-11-12T17:00:00+00:00 to the window start; history gap "
+        "no pre-window data in the complete hours from 2024-11-12T17:00:00+00:00 to 2024-11-18T10:00:00+00:00; history gap "
         "before them: bl.exec_path: process.exec_file.path is absent (1 hour(s)); history not read before "
         "2024-11-10T17:00:00+00:00: lookback budget exhausted")
     assert "in the hours read" not in reason
@@ -1215,3 +1219,77 @@ def test_a_window_starting_inside_an_hour_reads_history_up_to_the_hour_boundary(
     assert min(start for start, _ in source.spans) >= START - timedelta(days=7)
     plan = repo.baseline_snapshot("h1")["plan"]
     assert plan["window_start"] == START.isoformat() and plan["history_start"] == (START - timedelta(days=7)).isoformat()
+
+
+def test_a_mid_hour_window_claim_names_the_history_end_not_the_window_start():
+    # The frozen history ends at the hour boundary at or before the window start; the claim says so.
+    repo = _repo()
+    _resolved_history(repo)
+    window = Window(start=START + timedelta(minutes=30), end=START + timedelta(minutes=90))
+    event = _event(31, "/opt/new")
+    repo.save_evidence("h1", [event], {event.raw[0].key: {"message": event.id}}, None)
+    repo.upsert_baseline_observation(_observation(event, key_id="new-id", key_digest="new-digest",
+                                                  path="/opt/new"))
+
+    run_baseline_stage(repo, "h1", window, source=EmptyHistory())
+
+    [candidate] = repo.candidates("h1")
+    assert f"to {START.isoformat()} (" in candidate["claim"]
+    assert window.start.isoformat() + " (" not in candidate["claim"]
+
+
+def test_absent_history_reason_names_the_history_end_of_a_mid_hour_window():
+    repo = _repo()
+    event = _event(31, "/bin/new")
+    repo.save_evidence("h1", [event], {event.raw[0].key: {"message": "new"}}, None)
+    repo.upsert_baseline_observation(_observation(event, key_id="new-id", key_digest="new-digest",
+                                                  path="/bin/new"))
+    source = EmptyHistory()
+    source.plan = lambda target, start, end, *, query_budget: (
+        HistoryPlan((), 1, "omitted_budget", ("planning query budget exhausted",))
+        if start < START - timedelta(hours=2) else EmptyHistory.plan(source, target, start, end,
+                                                                     query_budget=query_budget))
+    window = Window(start=START + timedelta(minutes=30), end=START + timedelta(minutes=90))
+
+    run_baseline_stage(repo, "h1", window, source=source)
+
+    row = next(repo.baseline_observations("h1"))
+    assert row["verdict"] == "unresolved"
+    assert f"to {START.isoformat()};" in row["reason"]
+    assert "to the window start" not in row["reason"]
+
+
+class _CarrySpans(EmptyHistory):
+    def __init__(self):
+        super().__init__()
+        self.spans = []
+
+    def plan(self, target, start, end, *, query_budget):
+        self.spans.append((start, end))
+        return super().plan(target, start, end, query_budget=query_budget)
+
+
+def test_a_window_given_in_another_offset_floors_history_and_whole_hours_in_utc():
+    # +05:30: the window starts at 18:00 local, which is 12:30 UTC, inside a UTC hour.
+    india = timezone(timedelta(hours=5, minutes=30))
+    window = Window(start=(START + timedelta(minutes=30)).astimezone(india),
+                    end=(START + timedelta(hours=2, minutes=30)).astimezone(india))
+    assert window.start.minute == 0      # whole in its own offset, not in UTC
+    repo = _repo(spec_ids=("bl.exec_pair",))
+    source = _CarrySpans()
+
+    run_baseline_stage(repo, "h1", window, source=source)
+
+    history = [span for span in source.spans if span[1] <= START]
+    assert max(end for _, end in history) == START
+    # the pre-window fraction of the first UTC hour is read for the parent carry alone, in UTC
+    assert (START, START + timedelta(minutes=30)) in source.spans
+    assert repo.baseline_parent_observed_ranges("h1", "host-index")[-1][1] == START + timedelta(minutes=30)
+    plan = repo.baseline_snapshot("h1")["plan"]
+    assert plan["window_start"] == START.isoformat()
+    view = SnapshotView(repo, "h1", window, repo.baseline_snapshot("h1"), min_live_hours=48,
+                        networks_configured=True)
+    whole_start, whole_end, edges = view._whole_window()
+    assert (whole_start, whole_end) == (START + timedelta(hours=1), START + timedelta(hours=2))
+    assert edges == [(START + timedelta(minutes=30), START + timedelta(hours=1)),
+                     (START + timedelta(hours=2), START + timedelta(hours=2, minutes=30))]

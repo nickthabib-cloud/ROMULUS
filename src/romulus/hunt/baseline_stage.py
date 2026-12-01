@@ -103,20 +103,23 @@ def _incomplete_reason(incomplete: tuple[list[str], int]) -> str:
             f"{', '.join(named)}{more} did not finish the stages whose findings cite records")
 
 
-def _coverage_failure(coverage: list[dict], minimum: int) -> str | None:
+def _coverage_failure(coverage: list[dict], minimum: int, history_end: datetime | None = None) -> str | None:
+    """Why a spec's frozen history cannot support a verdict, or None. `history_end` is where that history ends: the
+    last hour boundary at or before the window start."""
     coverage = [item for item in coverage if item.get("status") != "not_applicable"]
     if not coverage:
         return None
     gaps = [gap for item in coverage for gap in item.get("gaps") or []]
     if all(item.get("status") == "absent" for item in coverage):
-        # Absence is evidenced only by the complete, empty hours between the window start and each target's latest
+        # Absence is evidenced only by the complete, empty hours between the history's end and each target's latest
         # gap. Older hours may hold records (after an unresolved hour, for example), and hours the lookback budget
         # never reached are not evidence that the source holds nothing there, so every gap is named with its reason.
         if not gaps:
             return "no pre-window data"
         # the latest gap end over all targets: every target's complete run reaches back at least that far
         run_start = max(str(gap["end"]) for gap in gaps if gap.get("end"))
-        parts = [f"no pre-window data in the complete hours from {run_start} to the window start"]
+        until = history_end.isoformat() if history_end is not None else "the history end"
+        parts = [f"no pre-window data in the complete hours from {run_start} to {until}"]
         other = _gap_classes(gap for gap in gaps if gap.get("state") != "omitted_budget")
         if other:
             parts.append(f"history gap before them: {other}")
@@ -444,18 +447,23 @@ class SnapshotView:
     def _history_end(self) -> datetime:
         # the frozen history's end: the last hour boundary at or before the window start
         plan = self.snapshot.get("plan") or {}
-        return datetime.fromisoformat(plan.get("window_start") or self.window.start.isoformat())
+        if plan.get("window_start"):
+            return datetime.fromisoformat(plan["window_start"])
+        return self.window.start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
 
     def _whole_window(self) -> tuple[datetime, datetime, list[tuple[datetime, datetime]]]:
-        start_floor = self.window.start.replace(minute=0, second=0, microsecond=0)
-        end_floor = self.window.end.replace(minute=0, second=0, microsecond=0)
-        whole_start = start_floor if self.window.start == start_floor else start_floor + _HOUR
+        # Whole hours are UTC hours, as history and window counts are: a window given in another offset (one of
+        # half an hour, say) is floored in UTC, not in its own offset.
+        start, end = self.window.start.astimezone(UTC), self.window.end.astimezone(UTC)
+        start_floor = start.replace(minute=0, second=0, microsecond=0)
+        end_floor = end.replace(minute=0, second=0, microsecond=0)
+        whole_start = start_floor if start == start_floor else start_floor + _HOUR
         whole_end = end_floor
         edges = []
-        if self.window.start < min(whole_start, self.window.end):
-            edges.append((self.window.start, min(whole_start, self.window.end)))
-        if max(whole_end, self.window.start) < self.window.end:
-            tail = (max(whole_end, self.window.start), self.window.end)
+        if start < min(whole_start, end):
+            edges.append((start, min(whole_start, end)))
+        if max(whole_end, start) < end:
+            tail = (max(whole_end, start), end)
             if not edges or edges[-1] != tail:
                 edges.append(tail)
         return whole_start, whole_end, edges
@@ -471,8 +479,8 @@ class SnapshotView:
                     window_failure: str | None) -> tuple[list[dict], list[dict], dict]:
         first = rows[0]
         coverage = self._history_coverage(playbook.id)
-        reason = _coverage_failure(coverage, self.min_live_hours)
         history_end = self._history_end()
+        reason = _coverage_failure(coverage, self.min_live_hours, history_end)
         starts = [datetime.fromisoformat(str(item["effective_start"])) for item in coverage
                   if item.get("effective_start")]
         history_start = max(starts) if starts else history_end
@@ -633,7 +641,7 @@ class SnapshotView:
         updated_total = unresolved = over = within = groups = 0
         window_failure = self._window_failure(playbook)
         coverage = self._history_coverage(playbook.id)
-        history_failure = _coverage_failure(coverage, self.min_live_hours)
+        history_failure = _coverage_failure(coverage, self.min_live_hours, self._history_end())
         if history_failure:
             # Every scope's verdict is already fixed by the spec's history coverage.
             unresolved = updated_total = self._fix_unresolved(playbook, observations, history_failure)
@@ -761,7 +769,7 @@ class SnapshotView:
         updated_total = unresolved = common = first_total = groups = 0
         window_failure = self._window_failure(playbook)
         spec_coverage = self._history_coverage(playbook.id)
-        history_failure = _coverage_failure(spec_coverage, self.min_live_hours)
+        history_failure = _coverage_failure(spec_coverage, self.min_live_hours, self._history_end())
         if playbook.spec.requires_configured_networks and not self.networks_configured:
             judged = ("external destinations" if playbook.id == "bl.ext_dest"
                       else "connections between internal hosts")
@@ -945,9 +953,12 @@ def run_baseline_stage(repo: Repo, hunt_id: str, window: Window, *, client=None,
             carry_retention=_longest_lookback(repo), carry_budget_bytes=carry_budget_bytes,
         )
         try:
+            # The window's pre-start fraction of its first hour is read for the parent carry alone (never history),
+            # so a window child of a process exec'd before the window still resolves through it.
             result = writer.fill(
                 hunt_id=hunt_id, targets=targets,
                 start=history_end - timedelta(days=history_days), end=history_end,
+                carry_until=window.start.astimezone(UTC),
             )
         except Exception as exc:
             repo.update_task(task_id, "failed", error=str(exc)[:300], attempt=True,
