@@ -244,6 +244,17 @@ class CarryInStore:
         return CarryInStore(self.repo, self.hunt_id, target, horizon=horizon,
                             _markers=self._markers, _dirty=self._dirty)
 
+    def _observed_end(self, ts: datetime) -> datetime:
+        """Where the observed run a lookup for a child at `ts` needs must reach: the end of the child's hour, and on
+        to the horizon. A horizon inside the child's own hour (a window that ends inside an hour) ends it there:
+        nothing after the horizon is ever fed, so a run past it could never be shown."""
+        child_end = _hour(ts) + _HOUR
+        if self.horizon is None:
+            return child_end
+        if ts < self.horizon < child_end:
+            return self.horizon
+        return max(child_end, self.horizon)
+
     def mark_observed(self, start: datetime, end: datetime) -> None:
         """Record that every record of this target in [start, end) has been fed to the carry."""
         self.repo.mark_baseline_parent_observed(self.hunt_id, self.target, start, end)
@@ -346,9 +357,8 @@ class CarryInStore:
         if len(self.repo.baseline_parent_targets(self.hunt_id, host)) > 1:
             return None, SPANS_TARGETS, None
         child_hour = _hour(ts)
-        child_end = child_hour + _HOUR
         # Observation must also run on to the horizon: a later hour could hold an earlier-typed exec.
-        observed_end = max(child_end, self.horizon) if self.horizon is not None else child_end
+        observed_end = self._observed_end(ts)
         generations = [
             (stored["exec_ts"].timestamp(), stored["serial"], stored["executable"], stored["parent_pid"],
              stored["raw_id"], boot, stored["ambiguous"])
@@ -656,7 +666,7 @@ class CarryInStore:
                                            and view.image.serial is not None and view.image.serial > after[1])):
             # the observed state may be the image before that exec
             return None, UNCARRIED_EXEC
-        observed_end = max(_hour(ts) + _HOUR, self.horizon) if self.horizon is not None else _hour(ts) + _HOUR
+        observed_end = self._observed_end(ts)
         if not self.repo.baseline_parent_observed_covers(
                 self.hunt_id, self.target, _hour(observed_ts), observed_end):
             return None, UNOBSERVED_HOUR

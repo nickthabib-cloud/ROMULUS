@@ -376,7 +376,7 @@ def test_a_shortfall_leaves_the_baseline_specs_reading_its_families_partial_and_
     complete here, so the window alone decides; a spec reading none of the short families is unchanged."""
     from romulus.hunt import baseline_stage
 
-    monkeypatch.setattr(baseline_stage, "_coverage_failure", lambda coverage, minimum: None)
+    monkeypatch.setattr(baseline_stage, "_coverage_failure", lambda coverage, minimum, history_end=None: None)
     monkeypatch.setattr(baseline_stage, "_history_cell_state", lambda coverage: "complete")
     datasets = {"custom.app": APP}
     docs = _docs(datasets, without_payload=["custom.app", "custom.app"])

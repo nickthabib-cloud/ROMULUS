@@ -243,11 +243,18 @@ class LookbackWriter:
             ))
             return 0, 0.0
 
-    def fill(self, *, hunt_id: str, targets: list[str], start: datetime, end: datetime) -> LookbackResult:
+    def fill(self, *, hunt_id: str, targets: list[str], start: datetime, end: datetime,
+             carry_until: datetime | None = None) -> LookbackResult:
+        """Fill the hour-aligned history [start, end). `carry_until`, when later than `end` (a window that starts
+        inside an hour), also reads [end, carry_until) for the parent carry alone: never history."""
         start, end = start.astimezone(UTC), end.astimezone(UTC)
         if start >= end or any((value.minute, value.second, value.microsecond) != (0, 0, 0)
                                for value in (start, end)):
             raise ValueError("lookback fill requires a nonempty hour-aligned interval")
+        if carry_until is not None:
+            carry_until = carry_until.astimezone(UTC)
+            if not end <= carry_until < end + _HOUR:
+                raise ValueError("the carry-only span must lie within the hour after the history's end")
         self.repo.cleanup_baseline_building(before=self.now() - _HOUR)
         # Hours staged by an interrupted fill hold no segment, so this fill reads them again.
         self.repo.clear_baseline_history_stage(hunt_id)
@@ -480,6 +487,17 @@ class LookbackWriter:
                 else:
                     complete += 1
 
+        # The span from the history's end to a window start inside an hour is read first, for the parent carry
+        # alone: it is the newest span, and a window child of a process exec'd before the window resolves only
+        # through it. It is counted into no segment and no spec's history, and its carry input is never kept (kept
+        # input is whole hours, which another hunt would replay as such). Only a complete read joins the observed
+        # ledger, where it meets the window's own run at the window start; a partial, failed or budget-omitted read
+        # leaves it unobserved, so no parent continuity runs through it.
+        if carry_until is not None and end < carry_until:
+            for target in ordered_targets:
+                if self._keeps_carry(target):
+                    shared_targets.add(target)
+                    read_hour(target, end, carry_until, (), False, shared, True)
         # The shared pass: newest-first, exactly the hours the established specs need (plus the carry), as it would
         # be without any backfilling spec. A backfilling spec rides along on every hour this pass reads anyway.
         for (target, hour_start, hour_end), missing in zip(work, missing_of, strict=True):
