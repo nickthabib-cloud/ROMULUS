@@ -8,11 +8,11 @@
 {% if questions_more %}<p>{{ questions_more }} more question entries · <a href="/hunts/{{ h.id | urlencode }}#reports">Complete report</a>.</p>{% endif %}
 <h2>Supporting and contradicting citations</h2><ul>{% for cite in cites %}<li>{{ cite.role }}: {{ render_cites([cite.resolved]) }}</li>{% endfor %}</ul>
 {{ more(cites_more, cites_next) }}
-<h2>History</h2><table class="grid"><thead><tr><th>Time</th><th>Kind</th><th>Session</th><th>Validated payload</th></tr></thead><tbody>
-{% for event in history %}<tr><td>{{ event.created_at }}</td><td>{{ event.kind }}</td><td>{{ event.session_id or '—' }}</td><td><pre>{{ event.shown_payload }}</pre></td></tr>{% endfor %}
+<h2>History</h2><table class="grid"><thead><tr><th>Time</th><th>Kind</th><th>Session</th><th>What was recorded</th></tr></thead><tbody>
+{% for event in history %}<tr><td class="nowrap">{{ event.created_at | utc }}</td><td>{{ event.kind | replace('_', ' ') }}</td><td>{{ event.session_id or '—' }}</td><td>{% for part in event.shown_parts %}<p>{{ part.text }}{% if part.cites %} {{ render_cites(part.cites) }}{% endif %}{% if part.more %} <span class="help small">{{ part.more }}</span>{% endif %}</p>{% endfor %}</td></tr>{% endfor %}
 </tbody></table>{{ more(history_more, history_next) }}
 <h2>Sessions</h2><table class="grid"><thead><tr><th>Session</th><th>Purpose / state</th><th>Started / ended</th><th>Calls</th><th>Summary</th></tr></thead><tbody>
-{% for session in sessions %}<tr><td><a href="?session={{ session.id | urlencode }}">{{ session.id }}</a></td><td>{{ session.purpose }} / {{ session.state }}</td><td>{{ session.started_at }} / {{ session.ended_at or '—' }}</td><td>{{ session.tool_calls }}</td><td>{{ clip(session.summary, 600) }}</td></tr>{% endfor %}
+{% for session in sessions %}<tr><td><a href="?session={{ session.id | urlencode }}">{{ session.id }}</a></td><td>{{ session.purpose }} / {{ session.state }}</td><td>{{ session.started_at | utc }} / {{ session.ended_at | utc('—') }}</td><td>{{ session.tool_calls }}</td><td>{{ clip(session.summary, 600) }}</td></tr>{% endfor %}
 </tbody></table>{{ more(sessions_more, sessions_next, 25) }}
 {% if chosen %}<h3>Tool calls for {{ chosen.id }}</h3>
 <p class="help">Arguments are shown as escaped JSON, limited to 2 KiB of text.</p>

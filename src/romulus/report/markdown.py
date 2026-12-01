@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
 
 from romulus.detect.netdef import coverage_shown
 from romulus.evidence.mentions import MENTION_LABEL_SHORT
@@ -80,6 +81,292 @@ def repaired_text_note(m: dict) -> str:
     return (f"Text repaired: {repaired['fields']} text field(s) of this report held characters that are not valid "
             "Unicode (a lone UTF-16 surrogate, from the model or from telemetry); each was replaced with U+FFFD "
             "(�). The JSON manifest names where.")
+
+
+# ------------------------------------------------------------------------------------- display wording, every renderer
+def plural(count: int, noun: str, many: str | None = None) -> str:
+    """A count with its noun in the right number: "1 finding", "3 findings", "1,803 records"."""
+    return f"{count:,} {noun if count == 1 else many or noun + 's'}"
+
+
+def display_time(value) -> str:
+    """A timestamp as every analyst view shows it: "2024-11-18 14:25:47.456 UTC" (milliseconds, explicit UTC). A
+    value without a zone is UTC, as every stored time is. Text that is not a timestamp is returned unchanged, and an
+    empty value as "". Display only: stored values, exports and digests keep their own form."""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        try:
+            moment = datetime.fromisoformat(str(value).strip())
+        except ValueError:
+            return str(value)
+    moment = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+    return moment.strftime("%Y-%m-%d %H:%M:%S.") + f"{moment.microsecond // 1000:03d} UTC"
+
+
+def lane_counts_text(counts: dict) -> str:
+    """Lane counts as words, strongest lane first: "urgent 7, high 29, lead 127, context 253"."""
+    order = ("urgent", "high", "lead", "context")
+    keys = [lane for lane in order if lane in counts] + sorted(lane for lane in counts if lane not in order)
+    return ", ".join(f"{lane} {counts[lane]:,}" for lane in keys) or "none"
+
+
+def counts_text(counts: dict) -> str:
+    """Counts by name as words: "3,676 unresolved", "2 evaluated partial, 5 evaluated full" ("none" when empty)."""
+    return ", ".join(f"{count:,} {str(name).replace('_', ' ')}" if isinstance(count, int) else
+                     f"{str(name).replace('_', ' ')} {count}" for name, count in sorted((counts or {}).items())) or "none"
+
+
+# What the assessment checker did, by its count names; a count it adds later is shown by its own name.
+CHECKER_CHANGES = {
+    "removed_uncited": lambda n: f"removed {plural(n, 'sentence')} that cited nothing",
+    "removed_unknown_alias": lambda n: f"removed {plural(n, 'sentence')} citing an id this hunt never issued",
+    "downgraded_observed": lambda n: (f"lowered {plural(n, 'observed claim')} to inferred (the citations show no "
+                                      "observed record)"),
+    "removed_absence_claim": lambda n: f"removed {plural(n, 'sentence')} asserting that something is absent",
+    "labelled_suspicious_only": lambda n: (f"flagged {plural(n, 'sentence')} citing only content flagged as "
+                                           "possible prompt injection"),
+    "removed_empty": lambda n: f"removed {plural(n, 'empty sentence')}",
+    "removed_over_length": lambda n: f"removed {plural(n, 'over-long sentence')}",
+    "trimmed_citations": lambda n: f"trimmed {plural(n, 'citation')} past the per-sentence limit",
+    "dropped_over_cap": lambda n: f"dropped {plural(n, 'item')} past the section limits",
+    "removed_empty_paragraph": lambda n: f"removed {plural(n, 'empty narrative paragraph')}",
+    "cleared_narrative_time": lambda n: f"cleared {plural(n, 'narrative time')} that {'was' if n == 1 else 'were'} "
+                                        "not a valid time",
+    "cleared_narrative_phase": lambda n: f"cleared {plural(n, 'narrative phase label')} that "
+                                         f"{'was' if n == 1 else 'were'} not valid",
+    "removed_narrative_negation": lambda n: f"removed {plural(n, 'narrative sentence')} stating a negative",
+    "labelled_uncertain": lambda n: f"labelled {plural(n, 'narrative sentence')} uncertain (stating an unknown)",
+    "downgraded_observed_weak_evidence": lambda n: (f"lowered {plural(n, 'observed claim')} to inferred (no "
+                                                    "reported finding supports the claim)"),
+    "phase_weakly_supported": lambda n: f"marked {plural(n, 'paragraph')} weakly supported (no reported finding cited)",
+    "weakly_supported_benign_triage": lambda n: (f"marked {plural(n, 'paragraph')} weakly supported (the activity "
+                                                 "cited was triaged likely benign)"),
+    "labelled_uncertain_benign_triage": lambda n: (f"labelled {plural(n, 'sentence')} uncertain (citing activity "
+                                                   "triaged likely benign)"),
+    "weakly_supported_unknown_support": lambda n: (f"marked {plural(n, 'paragraph')} weakly supported (support "
+                                                   "unknown at the citation cap)"),
+    "model_labelled_context": lambda n: f"showed {plural(n, 'paragraph')} the model labelled context as context",
+    "model_context_cites_attack": lambda n: (f"flagged {plural(n, 'paragraph')} the model labelled context that "
+                                             "cites confirmed or attack-triaged findings"),
+    "weakly_supported_raw_records_only": lambda n: (f"marked {plural(n, 'paragraph')} weakly supported (citing only "
+                                                    "raw records)"),
+    "context_mostly_benign_support": lambda n: (f"showed {plural(n, 'paragraph')} as context (most of what it "
+                                                "cites was triaged likely benign; each attack-associated finding it "
+                                                "cites is listed beside it)"),
+}
+
+
+def checker_text(checker: dict) -> str:
+    """What the assessment checker changed, as one sentence ("The checker changed nothing." when it changed
+    nothing)."""
+    parts = []
+    for name, value in sorted((checker or {}).items()):
+        if isinstance(value, bool) or value in (0, None, "", [], {}):
+            continue
+        words = CHECKER_CHANGES.get(name)
+        parts.append(words(value) if words and isinstance(value, int) else
+                     f"recorded {str(name).replace('_', ' ')}: "
+                     + (f"{value:,}" if isinstance(value, int) else json.dumps(value, sort_keys=True, default=str)))
+    if not parts:
+        return "The checker changed nothing."
+    listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    return f"The checker {listed}."
+
+
+# Gate results that say nothing more than that a gate held; a finding lists a gate only when its result says more.
+GATE_DEFAULTS = ("pass", "n/a")
+GATE_LEGEND = ("Admission gates: every finding below passed its observation, provenance, predicate-field, "
+               "entity-and-time, claim-type and outcome gates, or the gate does not apply to its claim (n/a). A "
+               "finding lists a gate only when its result says more than that.")
+
+
+def gates_shown(gates: dict) -> list[tuple[str, str]]:
+    """A finding's admission gates as an analyst reads them: the public gates whose result is not a plain pass or
+    n/a. Keys starting with an underscore are internal records, never gates; what they carry for an analyst is shown
+    by `gate_facts`."""
+    return [(str(key), str(value)) for key, value in (gates or {}).items()
+            if not str(key).startswith("_") and key != "aggregate_summary" and str(value) not in GATE_DEFAULTS]
+
+
+def gate_facts(gates: dict) -> dict:
+    """What a finding's internal gate records say that an analyst needs, as data each renderer words with its own
+    links: the expansion reaches that reached it (each anchor, link, link type and strength) and how many there were
+    in all, where it was first discovered, whether its records could be cited, and the AI agent's claim kind and
+    rationale. The rest (revision history, digests, fleet counts shown with the fleet host list) stays in the JSON
+    manifest."""
+    gates = gates or {}
+    reaches = [reach for reach in gates.get("_context_reaches") or [] if isinstance(reach, dict)]
+    fold = gates.get("_expansion_fold") if isinstance(gates.get("_expansion_fold"), dict) else {}
+    total = fold.get("reaches_total")
+    origin = gates.get("_evidence_view_origin") if isinstance(gates.get("_evidence_view_origin"), dict) else {}
+    return {"reaches": reaches,
+            "reaches_total": max(len(reaches), total if isinstance(total, int) else 0),
+            "origin": {key: value for key, value in origin.items() if value},
+            "citation_unavailable": bool(gates.get("_citation_unavailable")),
+            "agent_claim_kind": gates.get("_agent_claim_kind") or "",
+            "agent_rationale": gates.get("_agent_rationale") or ""}
+
+
+def reach_text(reach: dict) -> str:
+    """One expansion reach in words, without the anchor (which each renderer links): "by an inferred host after
+    anchor link (link-…)"."""
+    strength = str(reach.get("strength") or "unknown-strength")
+    kind = str(reach.get("link_type") or "link").replace("_", " ")
+    article = "an" if strength[:1] in "aeiou" else "a"
+    return f"by {article} {strength} {kind} link ({reach.get('link_id') or 'no link id'})"
+
+
+# --------------------------------------------------------------------------------------------- stop reason and partial
+# Where a new recorded reason starts in a hunt's stop reason: a source partition ("<target> <partition>: ..." or
+# "<target>: ..."), or a stage's own sentence. Reasons are joined with "; ", which their own text can hold too.
+_REASON_START = re.compile(r"(?:[^\s:;()]+(?: [^\s;()]+)?: |sweep |frontier complete|packet stage |baseline stage |"
+                           r"network-host join |network_host_join:|baseline_stage:|packet_stage:|expansion: |"
+                           r"stopped by analyst|state budget|source preflight error|the hunt's worker )")
+
+
+def _clauses(text: str) -> list[str]:
+    """The text split at each "; " outside parentheses (joined with "; ", they are the text exactly)."""
+    items: list[str] = []
+    depth, start = 0, 0
+    for index, char in enumerate(text):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif char == ";" and depth == 0 and text.startswith("; ", index):
+            items.append(text[start:index])
+            start = index + 2
+    items.append(text[start:])
+    return items
+
+
+def stop_reasons(text: str | None) -> list[str]:
+    """A hunt's stop reason as its recorded reasons, one per item. Lossless: the items joined with "; " are the stop
+    reason exactly. A "; " inside parentheses, or before text that does not start a new reason, stays inside its
+    reason."""
+    if not text:
+        return []
+    items: list[str] = []
+    for clause in _clauses(text):
+        if items and not _REASON_START.match(clause):
+            items[-1] += "; " + clause
+        else:
+            items.append(clause)
+    return items
+
+
+# The clauses a classed reason carries after its first that its class already accounts for; any other clause is
+# counted as a reason of its own.
+_CONTINUATION = re.compile(r"(?:text line in no recognized format: |these results are partial|\d+ Reported-set seeds "
+                           r"|anchors not fully expanded: |resuming the hunt expands them|budget$|depth_limit$|"
+                           r"fixpoint$|source_failure$)")
+
+
+_NORMALIZATION_ERRORS = re.compile(r"normalization_errors=([1-9]\d*)")
+_SEEDS_NOT_ANCHORED = re.compile(r"(\d+) Reported-set seeds not anchored: ([^;()]+)")
+_STAGE = re.compile(r"(packet|baseline) stage (\w+)")
+_ERROR = re.compile(r"(sweep|expansion|source preflight) error")
+
+
+def _were(count: int) -> str:
+    return "was" if count == 1 else "were"
+
+
+def partial_summary(m: dict) -> str:
+    """Why the hunt is partial (or how it ended), as one plain sentence in classes with counts, from the manifest's
+    coverage and expansion records; any recorded reason it cannot class is counted, never dropped. The technical
+    report lists every recorded reason in full."""
+    state = str(m.get("execution_state") or "unknown")
+    head = {"completed_within_scope": "Completed within scope"}.get(state, state.replace("_", " ").capitalize())
+    coverage = m.get("coverage") or {}
+    reasons = stop_reasons(m.get("stop_reason"))
+    covered = [False] * len(reasons)
+    parts = []
+
+    def claim(pattern) -> list[str]:
+        found = []
+        for index, item in enumerate(reasons):
+            if re.search(pattern, item):
+                covered[index] = True
+                found.append(item)
+        return found
+
+    unreadable = [row for row in coverage.get("not_assessed") or []
+                  if "no recognized format" in str(row.get("reason"))
+                  and not str(row.get("count_scope") or "").startswith("summary")]
+    records = sum(row["records"] for row in unreadable if isinstance(row.get("records"), int))
+    if unreadable:
+        formats = len({row.get("dataset") or row.get("reason") for row in unreadable})
+        parts.append(f"{plural(records, 'record')} in {plural(formats, 'format')} {_were(records)} not readable")
+    errors = sum(int(value) for item in claim(_NORMALIZATION_ERRORS) for value in _NORMALIZATION_ERRORS.findall(item))
+    if errors:
+        parts.append(f"{plural(errors, 'record')} failed to normalize")
+    gaps = len(coverage.get("gaps") or [])
+    if gaps:
+        parts.append(f"{plural(gaps, 'source partition or link', 'source partitions or links')} {_were(gaps)} "
+                     "searched only in part")
+    if unreadable or gaps:
+        # a source partition's own reasons ("<target> <partition>: ...") are its coverage gaps, which the report
+        # lists in full
+        claim(r"unsupported_records=\d+")
+    if gaps:
+        claim(r"^[^\s:;()]+(?: [^\s;()]+)?: ")
+    claim(r"^(?:sweep coverage partial|frontier complete)")
+    anchors = (m.get("investigations") or {}).get("anchor_accounting") or {}
+    expansion = " ".join(claim(r"^expansion: "))
+    partial_anchors = [anchor for anchor in anchors.get("anchors") or [] if anchor.get("status") == "expanded_partial"]
+    if partial_anchors:
+        capped = any("cap" in str(reason) for anchor in partial_anchors for reason in anchor.get("reasons") or [])
+        parts.append(f"{plural(len(partial_anchors), 'expansion')} from the strongest findings stopped short"
+                     + (" at a record or query cap" if capped else ""))
+    for status, words in (("unexpanded", "chosen for expansion were not expanded"),
+                          ("pending", "chosen for expansion had not been expanded")):
+        count = sum(anchor.get("status") == status for anchor in anchors.get("anchors") or [])
+        if count:
+            parts.append(f"{plural(count, 'finding')} {words.replace('were', _were(count))}")
+    for count, why in _SEEDS_NOT_ANCHORED.findall(expansion):
+        parts.append(f"{plural(int(count), 'reported finding')} {_were(int(count))} not expanded ({why.strip()})")
+    for item in claim(r"^(?:packet|baseline) stage |^(?:packet|baseline)_stage:"):
+        stage = _STAGE.search(item)
+        if stage and stage.group(1) == "packet":
+            parts.append(f"packet analysis was {stage.group(2)}")
+        elif stage:
+            parts.append(f"the baseline stage was {stage.group(2)}")
+    if claim(r"^network-host join |^network_host_join:"):
+        parts.append("the network-host join failed")
+    if claim(r"^sweep summary missing"):
+        parts.append("the sweep's summary is missing")
+    if claim(r"^state budget"):
+        parts.append("a rule state budget was reached")
+    stop = (m.get("controls") or {}).get("stop") or {}
+    if claim(r"^stopped by analyst|^the hunt's worker stopped") or stop.get("state") not in (
+            None, "cleared", "unapplied", "requested"):
+        parts.append("the run was stopped before it finished")
+    for item in claim(_ERROR):
+        parts.append(f"the {_ERROR.search(item).group(1)} stage failed with an error")
+    if any(clause == "source_failure" for clause in _clauses(expansion)):
+        parts.append("an expansion source query failed")
+    # every reason no class accounts for, and every clause a classed reason carries beyond what its class says
+    other = sum(1 if not done else sum(not _CONTINUATION.match(clause) for clause in _clauses(item)[1:])
+                for item, done in zip(reasons, covered, strict=True))
+    if other:
+        parts.append(f"{plural(other, 'other recorded reason')}")
+    if not parts:
+        return f"{head}." if state == "completed_within_scope" else f"{head}: no reason was recorded."
+    return f"{head}: " + "; ".join(parts) + "."
+
+
+def open_ends_words(incident: dict) -> str:
+    """What an incident's expansion left open, in a few words ("none" when nothing is open)."""
+    ends = incident.get("open_ends") or {}
+    parts = [(len(ends.get("unexpanded_anchors") or []) + len(ends.get("pending_anchors") or []),
+              "anchor not expanded", "anchors not expanded"),
+             (len(ends.get("partial_anchors") or []), "anchor expanded in part", "anchors expanded in part"),
+             (len(ends.get("unresolved_links") or []), "link not resolved", "links not resolved")]
+    return "; ".join(plural(count, one, many) for count, one, many in parts if count) or "none"
 
 
 def _anchor(value: str) -> str:
@@ -249,7 +536,8 @@ def _indicators_section(m: dict) -> list[str]:
         for row in preview:
             agent = " (AI agent findings only, unconfirmed)" if row.get("agent_only") else ""
             out.append(f"| {cell(row['kind'])} | {cell(row['value'])}{agent} | {cell(row['scope'])} | {row['findings']} | "
-                       f"{cell(row['first_seen'] or 'not recorded')} | {cell(row['last_seen'] or 'not recorded')} | "
+                       f"{cell(display_time(row['first_seen']) or 'not recorded')} | "
+                       f"{cell(display_time(row['last_seen']) or 'not recorded')} | "
                        f"{cell('; '.join(row['roles']))} |")
         if counts["indicators"] > len(preview):
             out.append(f"| … | {counts['indicators'] - len(preview)} more value(s) in the export files | | | | | |")
@@ -268,7 +556,7 @@ def raw_time(raw: dict) -> str:
     """A raw record's time as shown: UTC when the source's time field held one inside the hunt window, else the
     field's text marked unparsed (its clock is not known), else not recorded."""
     if raw.get("time"):
-        return f"{raw['time']} UTC"
+        return display_time(raw["time"])
     if raw.get("time_text"):
         return f"source time text (unparsed): {raw['time_text']}"
     return "not recorded"
@@ -390,7 +678,8 @@ def _mentions_section(m: dict) -> list[str]:
         out.append(f"| {item['rank']} | {cell(pattern['strength'])} | {cell(item['headline'])} "
                    f"(`{cell(pattern['id'])}`{cell(also_text)}) | "
                    f"{cell(', '.join(pattern['attack']['techniques']) or 'none')} | "
-                   f"{cell(item['host'] or '(no host)')} | {item['count']} | {cell(item['first_seen'] or 'not recorded')} | "
+                   f"{cell(item['host'] or '(no host)')} | {item['count']} | "
+                   f"{cell(display_time(item['first_seen']) or 'not recorded')} | "
                    f"{cell(item['raw_id'])} | {cell(line)}{cut}{flag} |")
     rest = view["total"] - min(len(items), MARKDOWN_MENTIONS)
     if rest > 0:
@@ -541,6 +830,7 @@ def narrative_heading(paragraph: dict) -> str:
 
 def narrative_when(start: str, end: str, to: str = "to") -> str:
     """A time span as words: one time, a range, an open start or end, or that none was given."""
+    start, end = display_time(start), display_time(end)
     if start and end:
         return start if start == end else f"{start} {to} {end}"
     if start:
@@ -596,7 +886,7 @@ def _assessment_section(m: dict) -> list[str]:
     key_steps = []
     for step in body.get("key_steps") or []:
         item = dict(step.get("sentence") or {})
-        prefix = " · ".join(str(value) for value in (step.get("time"), step.get("tactic")) if value)
+        prefix = " · ".join(str(value) for value in (display_time(step.get("time")), step.get("tactic")) if value)
         if prefix:
             item["text"] = f"{prefix}: {item.get('text', '')}"
         key_steps.append(item)
@@ -609,8 +899,7 @@ def _assessment_section(m: dict) -> list[str]:
         if not values:
             continue
         out += [f"**{title}**", "", *[sentence(item) for item in values], ""]
-    checker = assessment.get("checker") or {}
-    out += [f"Checker changes: {code(json.dumps(checker, sort_keys=True) if checker else 'none')}.", ""]
+    out += [esc(checker_text(assessment.get("checker") or {})), ""]
     return out
 
 
@@ -681,17 +970,18 @@ def outcome_sentence(m: dict) -> str:
     if n and is_ranked(m):
         confirmed, reported, pool = ranked_sections({**m, "findings": deterministic})
         entities = sum(entity["reported"] for entity in m["entities"])
-        s = (f"ROMULUS reports {len(confirmed)} confirmed finding(s) and {len(reported)} finding(s) on {entities} "
-             f"reported entit{'y' if entities == 1 else 'ies'}; {len(pool)} more finding(s) are ranked for review.")
+        s = (f"ROMULUS reports {plural(len(confirmed), 'confirmed finding')} and {plural(len(reported), 'finding')} "
+             f"on {plural(entities, 'reported entity', 'reported entities')}; {plural(len(pool), 'more finding')} "
+             f"{'is' if len(pool) == 1 else 'are'} ranked for review.")
     elif n:
-        s = (f"ROMULUS reports {urgent_high} urgent/high finding(s) and {n - urgent_high} investigative lead(s) "
-             f"for review.")
+        s = (f"ROMULUS reports {plural(urgent_high, 'urgent/high finding')} and "
+             f"{plural(n - urgent_high, 'investigative lead')} for review.")
     else:
         s = ("ROMULUS found no qualifying behavior in what it searched, listed below. That does not mean nothing "
              "is there.")
     agent_count = sum(finding.get("provenance") == "agent" for finding in m["findings"])
     if agent_count:
-        s += f" The AI agent added {agent_count} unconfirmed finding(s)."
+        s += f" The AI agent added {plural(agent_count, 'unconfirmed finding')}."
     stopped = stop_sentence(m)
     if stopped:
         s += " " + stopped
@@ -699,7 +989,8 @@ def outcome_sentence(m: dict) -> str:
         s += f" The hunt is {m['execution_state']}: some sources, windows or tasks were not fully searched."
     unresolved = {rule for gap in (m.get("coverage") or {}).get("gaps") or [] for rule in gap["rules"]}
     if unresolved:
-        s += f" {len(unresolved)} rule(s) searched only part of their scope; see Coverage gaps."
+        s += (f" {plural(len(unresolved), 'rule')} searched only part of "
+              f"{'its' if len(unresolved) == 1 else 'their'} scope; see Coverage gaps.")
     return s
 
 
@@ -708,7 +999,7 @@ def stop_sentence(m: dict) -> str:
     stop = (m.get("controls") or {}).get("stop")
     if not stop or stop.get("state") in ("cleared", "unapplied"):
         return ""
-    who = f"{stop.get('requested_by')} at {stop.get('requested_at')}"
+    who = f"{stop.get('requested_by')} at {display_time(stop.get('requested_at')) or 'an unrecorded time'}"
     if stop.get("state") == "requested":
         return (f"A stop of the {'AI agent' if stop.get('scope') == 'agent' else 'hunt'} was requested by {who} "
                 "and had not taken effect when this revision was published.")
@@ -805,7 +1096,7 @@ def _ranked_summary(m: dict, out: list[str]) -> list[dict]:
         for f in rows:
             rank = "not ranked" if f.get("rank") is None else f"{f['rank']:g}"
             lines.append(f"| [{number[f['id']]}](#f-{f['id']}) | {rank} | {f['lane']} | {f['severity']} | "
-                         f"{esc(f['observed_at'][:19] if f['observed_at'] else 'Not recorded')} | "
+                         f"{esc(display_time(f['observed_at']) or 'Not recorded')} | "
                          f"{cell(_entity_text(f.get('entity')))} | {esc(f.get('rule_title') or f['rule_id'])} | "
                          f"{esc(labelled_claim(f, SUMMARY_CLAIM_CHARS))} |")
         if not rows:
@@ -860,8 +1151,8 @@ def _triage_section(m: dict) -> list[str]:
            (f"- Groups: {groups.get('total', 0)} in total, {groups.get('eligible', 0)} eligible, "
             f"{groups.get('triaged', 0)} triaged, {groups.get('not_triaged', 0)} not triaged (deterministic order "
             f"kept), {groups.get('excluded_agent', 0)} of agent proposals not triaged"),
-           f"- Assessments: {esc(json.dumps(groups.get('by_assessment') or {}, sort_keys=True))}",
-           f"- Dropped model output: {esc(json.dumps(view.get('dropped') or {}, sort_keys=True))}",
+           f"- Assessments: {esc(counts_text(groups.get('by_assessment') or {}))}",
+           f"- Dropped model output: {esc(counts_text(view.get('dropped') or {}))}",
            (f"- Model: {esc((view.get('provider') or {}).get('provider') or 'unknown')}/"
             f"{esc(view.get('model') or 'unknown')} · pass {esc(view.get('pass'))} · prompt digest "
             f"`{esc(str(view.get('prompt_digest') or '')[:16])}`"), ""]
@@ -892,6 +1183,66 @@ def _triage_section(m: dict) -> list[str]:
     return out
 
 
+def _open_ends_line(incident: dict, visible: set) -> str:
+    """What an incident's expansion left open, in words: each anchor (linked when shown; its reasons are under
+    Investigations, Anchor accounting) and each link not fully resolved, with its status and reasons."""
+    ends = incident.get("open_ends") or {}
+
+    def anchors(key: str, words: tuple[str, str]) -> str:
+        items = [str(item.get("anchor_id")) for item in ends.get(key) or []]
+        if not items:
+            return ""
+        named = ", ".join(f"[{esc(item)}](#f-{item})" if item in visible else code(item) for item in items)
+        return f"{len(items):,} {words[0] if len(items) == 1 else words[1]} ({named})"
+
+    parts = [anchors("unexpanded_anchors", ("anchor not expanded", "anchors not expanded")),
+             anchors("pending_anchors", ("anchor not yet expanded", "anchors not yet expanded")),
+             anchors("partial_anchors", ("anchor expanded only in part", "anchors expanded only in part"))]
+    parts = ["; ".join(part for part in parts if part)]
+    if parts[0]:
+        parts[0] += " (the reasons for each anchor are under Investigations, Anchor accounting)"
+    else:
+        parts = []
+    links = ends.get("unresolved_links") or []
+    if links:
+        listed = "; ".join(f"{code(link.get('link_id'))} ({esc(link.get('status') or 'unresolved')}: "
+                           f"{esc('; '.join(str(reason) for reason in link.get('reasons') or []) or 'no reason recorded')})"
+                           for link in links)
+        parts.append(f"{plural(len(links), 'link')} not fully resolved: {listed}")
+    return ". ".join(parts) + "." if parts else "none"
+
+
+def _gate_fact_lines(facts: dict, visible: set) -> list[str]:
+    """A finding's internal gate records, as the sentences an analyst needs (see `gate_facts`), each anchor linked
+    to its finding when the report shows it."""
+    def finding(value) -> str:
+        value = str(value)
+        return f"[{esc(value)}](#f-{value})" if value in visible else code(value)
+
+    lines = []
+    reaches, total = facts["reaches"], facts["reaches_total"]
+    if reaches:
+        listed = "; ".join(f"from {finding(reach.get('anchor_id'))} {esc(reach_text(reach))}" for reach in reaches)
+        counted = (f" ({len(reaches)} of {total} reaches listed; the JSON manifest counts them all)"
+                   if total > len(reaches) else "")
+        inferred = (" An inferred link is a hypothesis, not proof that the activity is the same actor's."
+                    if any(reach.get("strength") != "observed" for reach in reaches) else "")
+        lines.append(f"- Reached by expansion: {listed}{counted}.{inferred}")
+    origin = facts["origin"]
+    if origin:
+        named = [f"case {code(origin['source_case_id'])}" if origin.get("source_case_id") else "",
+                 f"anchor {finding(origin['source_anchor_id'])}" if origin.get("source_anchor_id") else "",
+                 f"link {code(origin['source_link_id'])}" if origin.get("source_link_id") else ""]
+        lines.append("- First discovered through: " + ", ".join(item for item in named if item))
+    if facts["citation_unavailable"]:
+        lines.append("- Citation unavailable: the records this finding rests on could not be cited.")
+    if facts["agent_claim_kind"]:
+        lines.append(f"- AI agent's claim kind: {esc(facts['agent_claim_kind'])}")
+    if facts["agent_rationale"]:
+        lines.append(f"- AI agent's rationale (AI-generated, unconfirmed): {esc(facts['agent_rationale'])}")
+    return [*lines, ""] if lines else []
+
+
 def _render_body(m: dict, banner: str = BANNER) -> str:
     h = m["hunt"]
     graph = m.get("incident_graph") or {"incidents": [], "links": [], "nodes": [], "edges": []}
@@ -911,18 +1262,23 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
            "| Item | Value |", "|---|---|",
            f"| Execution state | {esc(m['execution_state'])} |",
            f"| Detection result | {esc(m['detection_result'])} |",
-           f"| Window (UTC, half-open) | {esc(h['window']['start'])} → {esc(h['window']['end'])} |",
+           (f"| Window (UTC, half-open) | {esc(display_time(h['window']['start']))} → "
+            f"{esc(display_time(h['window']['end']))} |"),
            f"| Sources | {esc(', '.join(h['targets']))} |",
            f"| Internal networks | {cell(_internal_networks_cell(m))} |",
-           f"| Lane counts | {esc(json.dumps(m['lane_counts'], sort_keys=True))} |",
+           f"| Lane counts | {esc(lane_counts_text(m['lane_counts']))} |",
            *([f"| Model investigator | {esc(m['agent'].get('status'))}: {esc(m['agent'].get('stop_reason', ''))} |"]
              if m["agent"].get("stop_reason") or m["agent"].get("status") not in (None, "disabled") else []),
            f"| AI agent | {cell(_ai_agent_cell(m))} |",
            *([f"| AI agent budget | {cell(_agent_budget_cell(m))} |"] if _agent_budget_cell(m) else []),
            *([f"| Analyst stop | {cell(stop_sentence(m))} |"] if stop_sentence(m) else []),
-           f"| Stop reason | {esc(m['stop_reason'])} |",
+           (f"| Stop reason | {esc(partial_summary(m))}"
+            + (" Each recorded reason is listed below. |" if m.get("stop_reason") else " |")),
            f"| Broken citations | {m['integrity']['broken_citations']} |",
            f"| Broken investigation citations | {m['integrity'].get('broken_investigation_citations', 0)} |", ""]
+    if m.get("stop_reason"):
+        out += ["**Stop reason, as recorded**", "", *(f"- {esc(item)}" for item in stop_reasons(m["stop_reason"])),
+                ""]
     for egress in m.get("banners") or []:
         out += [f"> **Model egress:** {cell(egress)}", ""]
     if m.get("ranking") and not is_ranked(m):
@@ -945,10 +1301,13 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
                 "| # | Lane | Severity | Confidence | Time (UTC) | Rule | Claim |", "|---|---|---|---|---|---|---|"]
         for i, f in enumerate(m["findings"], 1):
             out.append(f"| [{i}](#f-{f['id']}) | {f['lane']} | {f['severity']} | {f['confidence']} | "
-                       f"{esc(f['observed_at'][:19] if f['observed_at'] else 'Not recorded')} | {esc(f.get('rule_title') or f['rule_id'])} | "
+                       f"{esc(display_time(f['observed_at']) or 'Not recorded')} | {esc(f.get('rule_title') or f['rule_id'])} | "
                        f"{esc(labelled_claim(f, SUMMARY_CLAIM_CHARS))} |")
         out.append("")
 
+    visible = {f["id"] for f in ordered}
+    if ordered:
+        out += [GATE_LEGEND, ""]
     for i, f in enumerate(ordered, 1):
         heading = f"rule estimate: {f['lane']}" if ranked else f["lane"]
         out += [f'<a id="f-{f["id"]}"></a>', "", f"### {i}. {esc(f.get('rule_title') or f['rule_id'])} ({heading})", ""]
@@ -957,7 +1316,7 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
         out += [
                 f"**Claim.** {esc(labelled_claim(f))}", "",
                 f"- Finding ID: `{f['id']}` · rule version {esc(f['rule_version'])} · claim type {esc(f['claim_type'])}",
-                f"- Observed at: {esc(f['observed_at']) + ' UTC' if f['observed_at'] else 'Not recorded'}",
+                f"- Observed at: {esc(display_time(f['observed_at'])) if f['observed_at'] else 'Not recorded'}",
                 (f"- Severity **{f['severity']}**, confidence **{f['confidence']}**, priority {f['priority']:.0f} "
                  f"({esc('; '.join(f['priority_reasons']))})"),
                 f"- Analyst status: {esc(f['analyst_status'])}"]
@@ -977,7 +1336,9 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
             v = json.dumps(p["value"], ensure_ascii=False)
             v = v if len(v) <= 200 else v[:199] + "…"
             out.append(f"| {esc(p['field'])} | {esc(v)} | {esc(p['origin'])} |")
-        out += ["", "**Admission gates**", "", ", ".join(f"{esc(k)}: {esc(v)}" for k, v in f["gates"].items()), ""]
+        if shown := gates_shown(f["gates"]):
+            out += ["", "**Admission gates**", "", ", ".join(f"{esc(k)}: {esc(v)}" for k, v in shown)]
+        out += ["", *_gate_fact_lines(gate_facts(f["gates"]), visible)]
         if f["notes"]:
             out += ["**Notes**", ""] + [f"- {esc(n)}" for n in f["notes"]] + [""]
         for group in (m.get("ai_agent") or {}).get("agent_notes") or []:
@@ -1037,7 +1398,7 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
     for incident in graph["incidents"]:
         timeline = " → ".join(f"[{esc(item)}](#f-{item})" for item in incident["timeline"])
         out += [f"- `{esc(incident['id'])}`: {timeline}",
-                f"  - Open ends: {esc(json.dumps(incident['open_ends'], sort_keys=True))}"]
+                f"  - Open ends: {_open_ends_line(incident, visible)}"]
     if not graph["incidents"]:
         out.append("- No reportable findings or leads formed an incident.")
     out += ["", "**Expansion links**", "",
@@ -1213,7 +1574,7 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
             "| Rule | Records evaluated | Search result | Cell states |", "|---|---|---|---|"]
     for r in m["coverage"]["rules"]:
         out.append(f"| {esc(r['rule_id'])} | {r['records_evaluated']} | {esc(r['search_result'])} | "
-                   f"{esc(json.dumps(r['states'], sort_keys=True))} |")
+                   f"{esc(counts_text(r['states']))} |")
     network_coverage = m["coverage"].get("internal_networks") or {}
     if coverage_shown(network_coverage):
         out +=["", "### Internal-network coverage", "", esc(network_coverage["summary"])]
@@ -1229,7 +1590,7 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
         for spec in baseline_specs:
             out.append(
                 f"| {esc(spec['id'])} | {esc(spec['status'])} | {spec['unresolved_count']} | "
-                f"{esc(json.dumps(spec['verdicts'], sort_keys=True))} |"
+                f"{esc(counts_text(spec['verdicts']))} |"
             )
     if baseline.get("history_held"):
         out += ["", f"**Baseline history held back:** {esc(baseline['history_held'])}"]

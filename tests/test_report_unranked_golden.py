@@ -10,15 +10,17 @@ from romulus.report.manifest import build_manifest
 from romulus.report.markdown import render
 from tests.test_report import T, _repo_with_finding
 
-# The digest of this hunt's Markdown report as rendered before evidence ranking existed (captured by rendering this
-# same hunt with the code before ranking), and of its executive document body in the current executive layout,
-# without the recommendations and indicator export sections: a manifest without them renders exactly as before.
-MARKDOWN_SHA256 = "916270762b901bf993ba001d5ee0f3ae6c6609fe69c7e3c5454e61f0a0b3ffd0"
-DOCX_SHA256 = "3bbb10c7fd1b6bf289e3d008e296c3748c5d3a67ba1d7f2f0450e258fcdbf25b"
+# The digest of this hunt's Markdown report and of its executive document body in the current layout, without the
+# recommendations and indicator export sections: a manifest without them renders exactly as before. The Markdown
+# was first captured before evidence ranking existed; both were re-recorded when the report text was worded for its
+# readers (one time format, lane counts and stop reason in words, gates shown only when they say more than pass,
+# open ends in words, proper plurals), which changed presentation only.
+MARKDOWN_SHA256 = "65f54f4bb9353153a61ee2c82db228d6525da5a9e1195b60f17c11016cca4a81"
+DOCX_SHA256 = "ea329557797aa9be8d6db0c0ea69c026447d057591870a4ff46fe6273a89e638"
 # The same hunt with those two sections: the Markdown gains its Recommendations and Indicators sections before
 # Coverage, the executive document its recommendations by priority and an indicator export paragraph; nothing else.
-MARKDOWN_WITH_PARTNER_SECTIONS_SHA256 = "3cda1573598a31e2d4c238b80f8cf4f936264add43bad7c4cb1466ba09cb4f36"
-DOCX_WITH_PARTNER_SECTIONS_SHA256 = "16189eb83f0df2afb46ce1ddd5b7ee0307dec09a19ee5ac5eaa5912726b5d523"
+MARKDOWN_WITH_PARTNER_SECTIONS_SHA256 = "8b2a1944ac39eb48cdfae8583e9227050fc507b688a1e8c198b0e60f0d1a94a4"
+DOCX_WITH_PARTNER_SECTIONS_SHA256 = "51d0984b517079f3ba30dd0875a49e2c5fd1158f85685a3c3d47e373a7d34066"
 PARTNER_SECTIONS = ("recommendations", "indicators")
 
 

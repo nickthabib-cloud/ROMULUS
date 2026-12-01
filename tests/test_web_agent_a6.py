@@ -184,7 +184,8 @@ def test_assessment_panel_validates_cites_and_crashed_run(setup):
     assert "Re-run assessment" in body and "AI-generated hypothesis" in body
     assert f'/findings/{cid}' in body and '#evidence-ev1' in body and "unresolved cite" in body
     assert "javascript:bad" not in body and "<script>" not in body and "&lt;script&gt;hostile" in body
-    assert "Checker changes and labels" in body and "no cites" in body
+    # the checker's changes read as a sentence; a change it has no words for keeps its name and value
+    assert "The checker recorded removed:" in body and "no cites" in body
     run = client.get("/hunts/h1/run").text
     assert "interrupted (lease expired)" in run and "cap:notes" in run
     # the overview carries the overall statements with their label, kind and citations, escaped
@@ -433,3 +434,48 @@ def test_timeline_handles_and_labels_agent_findings_and_hypothesis_edges(setup):
         connection.execute(t.candidate.update().where(t.candidate.c.id == "agent-timeline").values(ts=None))
     undated = client.get("/hunts/h1/timeline").text.split("Observation time not recorded", 1)[1]
     assert "AI agent · unconfirmed" in undated.split("</ul>", 1)[0]
+
+
+def test_hypothesis_history_reads_as_sentences_with_finding_links(setup):
+    client, repo, cid, _, _, _ = setup
+    now = utcnow()
+    repo.create_agent_hypothesis({"id": "hyp2", "hunt_id": "h1", "statement": "s", "techniques": [], "entity_ids": [],
+        "status": "open", "confidence": "low", "questions": [], "sessions_run": 0, "created_at": now,
+        "updated_at": now}, {"id": "he-a", "hunt_id": "h1", "hypothesis_id": "hyp2", "kind": "opened",
+                             "session_id": None, "payload": {"by": "controller", "finding_id": cid}, "created_at": now})
+    repo.update_agent_hypothesis("hyp2", "h1", {"status": "supported"}, {
+        "id": "he-b", "hunt_id": "h1", "hypothesis_id": "hyp2", "kind": "support_added", "session_id": None,
+        "payload": {"note": "the shadow read fits", "status": "supported",
+                    "add_support": [{"kind": "finding", "id": cid}, {"kind": "link", "id": "link-7"}],
+                    "something_new": {"x": 1}}, "created_at": now + timedelta(seconds=1)})
+    body = client.get("/hunts/h1/hypotheses/hyp2").text
+    history = body.split("<h2>History</h2>", 1)[1].split("<h2>Sessions</h2>", 1)[0]
+    assert "Opened by the controller for finding" in history and f'href="/findings/{cid}"' in history
+    assert "Note: the shadow read fits" in history and "Status set to supported." in history
+    assert "Support added:" in history and "link link-7" in history
+    # a key the view does not word is still shown, as escaped JSON
+    assert "something new: {&#34;x&#34;: 1}" in history
+    assert "&#34;by&#34;" not in history and "&#34;finding_id&#34;" not in history
+    assert " UTC</td>" in history
+
+
+def test_finding_page_shows_no_internal_gate_record_and_words_what_it_carries(setup):
+    client, repo, cid, _, _, _ = setup
+    gates = dict(repo.candidate(cid)["gate_results"])
+    gates.update({"_context_reaches": [{"anchor_id": "anchor-1", "link_id": "link-1", "link_type": "host_after_anchor",
+                                        "strength": "inferred"}],
+                  "_expansion_fold": {"reaches_total": 3, "base_claim": "x"},
+                  "_revision": {"digest": "d" * 64, "count": 2}, "_finalize_digest": "f" * 64,
+                  "_agent_rationale": "E84 is a typed record.", "_agent_claim_kind": "execution"})
+    with repo.engine.begin() as connection:
+        connection.execute(t.candidate.update().where(t.candidate.c.id == cid).values(gate_results=gates))
+    page = client.get(f"/findings/{cid}").text
+    shown = page.split("<h2>Admission gates</h2>", 1)[1].split("</ul>", 1)[0]
+    assert "observation" in shown and 'mono">_' not in shown
+    for key in ("_context_reaches", "_expansion_fold", "_revision", "_finalize_digest", "_agent_rationale"):
+        assert key not in page
+    assert ('From finding <a class="mono" href="/findings/anchor-1">anchor-1</a> by an inferred host after anchor '
+            "link (link-1): a hypothesis, not proof that the activity is the same actor's.") in page
+    assert "1 of 3 reaches listed" in page
+    assert "E84 is a typed record." in page and "Claim kind: execution" in page
+    assert " UTC" in page.split('class="label">Observed', 1)[1][:200]

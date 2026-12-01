@@ -52,7 +52,7 @@ def register_agent_routes(app, repo, need, page, hunt_page):
         events, events_more, events_after = view.page_rows(repo, t.agent_hypothesis_event, hunt_id,
             predicates=(t.agent_hypothesis_event.c.hypothesis_id == hid,), after=params.get("history_after", ""))
         for event in events:
-            event["shown_payload"] = view.json_text(event["payload"])
+            event["shown_parts"] = view.hypothesis_event_view(repo, hunt_id, event["payload"])
         sessions, sessions_more, sessions_after = view.page_rows(repo, t.agent_session, hunt_id,
             predicates=(t.agent_session.c.hypothesis_id == hid,), limit=25, after=params.get("sessions_after", ""))
         chosen = None

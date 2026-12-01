@@ -2,13 +2,15 @@
 
 Layout: a title page, the bottom line, the hunt's scope, key findings (confirmed or urgent ones first, on their own),
 the attack-path picture, the AI assessment and the AI triage view (each labelled as AI output), the mention pool
-(labelled as mentions, never as findings), recommendations, coverage limitations, and an index of every finding.
+(labelled as mentions, never as findings), recommendations, coverage limitations (summarised by class; the technical
+report lists every gap and row), and an index of every finding.
 
 It formats the manifest and never re-evaluates it. Nothing reportable is left out: sections that show a bounded
 selection say how many items they do not show and where those are, and the finding index lists every finding. All
 manifest text is untrusted and is written only as escaped text nodes (see `romulus.report.ooxml`).
 """
 import json
+import re
 from collections import Counter
 from typing import NamedTuple
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -23,8 +25,11 @@ from romulus.report.markdown import (
     NARRATIVE_NOTE,
     NARRATIVE_TITLE,
     PRIORITY_TITLES,
+    checker_text,
     cite_text,
     claim_text,
+    counts_text,
+    display_time,
     indicator_files,
     is_ranked,
     labelled_claim,
@@ -36,7 +41,10 @@ from romulus.report.markdown import (
     narrative_steps_more,
     narrative_support,
     narrative_weak_reason,
+    open_ends_words,
     outcome_sentence,
+    partial_summary,
+    plural,
     ranked_sections,
     recommendation_findings,
     recommendation_reasons,
@@ -67,6 +75,14 @@ ANALYST_FLAGS = 20
 FINDING_NOTES = 5
 # characters of a structured version value shown (the technical report holds it whole)
 VERSION_CHARS = 600
+# Coverage gaps and data not assessed are summarised here: counts by class (at most COVERAGE_CLASSES, the rest
+# counted together), then COVERAGE_ROWS example rows, each cell cut at COVERAGE_CELL_CHARS. The technical report
+# lists every row in full.
+COVERAGE_CLASSES = 8
+COVERAGE_ROWS = 5
+COVERAGE_CELL_CHARS = 300
+ANCHOR_STATUS = {"expanded_complete": "expanded in full", "expanded_partial": "expanded in part",
+                 "unexpanded": "not expanded", "pending": "not yet expanded"}
 FINDING_INDEX_TITLE = "Appendix A: every finding"
 ATTACK_PATH_TITLE = "Attack path"
 NO_ATTACK_PATH = "No reportable finding formed an incident, so there is no attack path to draw."
@@ -144,7 +160,7 @@ def _lane_badge(lane) -> Badge | str:
 
 
 def _time(value) -> str:
-    return str(value)[:19] if value else "not recorded"
+    return display_time(value) or "not recorded"
 
 
 def _where(finding: dict, ranked: bool) -> str:
@@ -195,7 +211,7 @@ def _title_page(body: _Body, m: dict, technical_name: str) -> None:
     body.p("ROMULUS executive report", style="Title")
     body.p(f"Hunt {hunt['id']} — revision {revision.get('number')}", style="Subtitle")
     window = hunt.get("window") or {}
-    rows = [("Hunt window (UTC)", f"{window.get('start')} to {window.get('end')}"),
+    rows = [("Hunt window (UTC)", f"{_time(window.get('start'))} to {_time(window.get('end'))}"),
             ("Sources", ", ".join(str(target) for target in hunt.get("targets") or []) or "none recorded"),
             ("Execution state", m.get("execution_state")), ("Detection result", m.get("detection_result")),
             ("Report revision", revision.get("id") or revision.get("number")),
@@ -241,24 +257,26 @@ def _bottom_line(body: _Body, m: dict, technical_name: str, sections, plan: dict
     first = next((findings for _title, _intro, findings in sections if findings), [])
     urgent = sum(finding["lane"] == "urgent" for finding in m["findings"])
     if urgent:
-        body.p(f"Act first on the {urgent} urgent or confirmed finding(s) under Key findings; each lists the checks "
-               "its rule recommends.")
+        body.p(f"Act first on the {plural(urgent, 'urgent or confirmed finding')} under Key findings; each lists the "
+               "checks its rule recommends.")
     elif first:
         body.p("Review the findings under Key findings in the order shown; each lists the checks its rule "
                "recommends.")
     body.p(f"Technical report: {technical_name}. This contains the full findings, citations and coverage gaps.")
 
 
-def _scope(body: _Body, m: dict) -> None:
+def _scope(body: _Body, m: dict, technical_name: str) -> None:
     hunt = m["hunt"]
     body.heading("Hunt scope")
     window = hunt.get("window") or {}
     body.p(f"ROMULUS searched {', '.join(str(target) for target in hunt.get('targets') or []) or 'no recorded source'} "
-           f"from {window.get('start')} to {window.get('end')} (UTC, half-open window).")
+           f"from {_time(window.get('start'))} to {_time(window.get('end'))} (half-open window).")
     if hunt.get("hypothesis"):
         body.p(f"Hunt hypothesis: {hunt['hypothesis']}")
-    if m.get("stop_reason"):
-        body.p(f"Stop reason: {m['stop_reason']}")
+    if m.get("stop_reason") or m.get("execution_state") != "completed_within_scope":
+        # the summary in classes with counts; the technical report lists every recorded reason in full
+        body.p(partial_summary(m) + f" {technical_name} lists every recorded reason under Outcome and every gap "
+               "under Coverage.")
     for egress in m.get("banners") or []:
         body.p(f"Model egress: {egress}", style="Muted")
     network = (m.get("internal_networks") or {})
@@ -269,19 +287,9 @@ def _scope(body: _Body, m: dict) -> None:
         body.heading("Internal-network coverage", 2)
         body.p(network_coverage["summary"])
     coverage = m.get("coverage") or {}
-    body.p(f"Not examined, or examined only in part: {len(coverage.get('gaps') or [])} coverage gap(s) and "
-           f"{len(coverage.get('not_assessed') or [])} row(s) of data not assessed. They are listed under Coverage "
-           "limitations; what was not searched is unknown, not absent.")
-
-
-def open_ends_text(incident: dict) -> str:
-    """What an incident's expansion left open, in a few words ("none" when nothing is open)."""
-    ends = incident.get("open_ends") or {}
-    parts = [(len(ends.get("unexpanded_anchors") or []) + len(ends.get("pending_anchors") or []),
-              "anchor(s) not expanded"),
-             (len(ends.get("partial_anchors") or []), "expanded in part"),
-             (len(ends.get("unresolved_links") or []), "link(s) not resolved")]
-    return "; ".join(f"{count} {words}" for count, words in parts if count) or "none"
+    body.p(f"Not examined, or examined only in part: {plural(len(coverage.get('gaps') or []), 'coverage gap')} and "
+           f"{plural(len(coverage.get('not_assessed') or []), 'row')} of data not assessed. Coverage limitations "
+           f"summarises them and {technical_name} lists every one; what was not searched is unknown, not absent.")
 
 
 def _finding_card(body: _Body, finding: dict, number: int, ranked: bool, technical_name: str) -> None:
@@ -393,10 +401,12 @@ def _attack_path(body: _Body, m: dict, plan: dict, technical_name: str, image_re
             if not_drawn.get(key):
                 body.p(f"{not_drawn[key]} {text}.", style="ListLine")
     by_id, numbers = plan["by_id"], plan["numbers"]
-    open_rows = [row for row in plan["rows"] if open_ends_text(row["incident"]) != "none"]
+    open_rows = [row for row in plan["rows"] if open_ends_words(row["incident"]) != "none"]
     if open_rows:
-        body.p(f"{len(open_rows)} drawn incident(s) have open ends: anchors not expanded, expanded only in part, or "
-               "links not fully resolved. Their accounts may be incomplete (Open ends column).", style="Callout")
+        body.p(f"{plural(len(open_rows), 'drawn incident')} {'has' if len(open_rows) == 1 else 'have'} open ends: "
+               "anchors not expanded, expanded only in part, or links not fully resolved. "
+               f"{'Its account' if len(open_rows) == 1 else 'Their accounts'} may be incomplete (Open ends column).",
+               style="Callout")
     body.heading("Incidents drawn", 2)
     body.table(["Row", "Incident", "Steps drawn", "Hosts", "Accounts", "ATT&CK tactics", "Observed / inferred links",
                 "Open ends"],
@@ -406,7 +416,7 @@ def _attack_path(body: _Body, m: dict, plan: dict, technical_name: str, image_re
                  ", ".join(row["incident"].get("accounts") or []) or "none",
                  ", ".join(row["incident"].get("attack_tactics") or []) or "none",
                  f"{row['incident'].get('observed_edges', 0)} / {row['incident'].get('inferred_edges', 0)}",
-                 open_ends_text(row["incident"])]
+                 open_ends_words(row["incident"])]
                 for row in plan["rows"]))
     body.heading("Steps drawn", 2)
     body.table(["Box", "Row", "Finding", "Lane", "Rule", "Time (UTC)"], [700, 600, 2000, 1000, 3260, 1800],
@@ -550,7 +560,7 @@ def _assessment(body: _Body, m: dict, technical_name: str) -> None:
     steps = []
     for step in assessment_body.get("key_steps") or []:
         sentence = dict(step.get("sentence") or {})
-        prefix = " · ".join(str(value) for value in (step.get("time"), step.get("tactic")) if value)
+        prefix = " · ".join(str(value) for value in (display_time(step.get("time")), step.get("tactic")) if value)
         if prefix:
             sentence["text"] = f"{prefix}: {sentence.get('text', '')}"
         steps.append(sentence)
@@ -565,8 +575,7 @@ def _assessment(body: _Body, m: dict, technical_name: str) -> None:
             body.heading(title, 3)
         for sentence in sentences:
             statement(sentence)
-    checker = assessment.get("checker") or {}
-    body.p(f"Checker changes: {json.dumps(checker, sort_keys=True) if checker else 'none'}.", style="Muted")
+    body.p(checker_text(assessment.get("checker") or {}), style="Muted")
     _agent_records(body, m, technical_name)
 
 
@@ -582,7 +591,7 @@ def _triage(body: _Body, m: dict) -> None:
     body.p(f"Status: {view.get('status') or 'unknown'}" + (f" ({view['reason']})" if view.get("reason") else "")
            + f". Groups: {groups.get('total', 0)} in total, {groups.get('eligible', 0)} eligible, "
            f"{groups.get('triaged', 0)} triaged, {groups.get('not_triaged', 0)} not triaged (deterministic order "
-           f"kept). Assessments: {json.dumps(groups.get('by_assessment') or {}, sort_keys=True)}. Model: "
+           f"kept). Assessments: {counts_text(groups.get('by_assessment') or {})}. Model: "
            f"{(view.get('provider') or {}).get('provider') or 'unknown'}/{view.get('model') or 'unknown'}.")
     if view.get("stale"):
         body.p("Stale: the hunt's findings or order changed after this triage pass.", style="Callout")
@@ -660,7 +669,7 @@ def _mentions(body: _Body, m: dict, technical_name: str) -> None:
                ([str(item.get("rank")), f"{item.get('headline')} [{(item.get('pattern') or {}).get('id')}]",
                  (item.get("pattern") or {}).get("strength") or "", pattern_source(item),
                  item.get("host") or "no host", record(item), str(item.get("count")),
-                 item.get("first_seen") or "not recorded", text_of(item)] for item in shown))
+                 _time(item.get("first_seen")), text_of(item)] for item in shown))
     if view["total"] > len(shown):
         body.p(f"{view['total'] - len(shown)} more mention(s) not listed here.", style="Muted")
 
@@ -748,6 +757,124 @@ def _indicators(body: _Body, m: dict, technical_name: str) -> None:
            f"values. Files: {files}. The preview and the counts by kind are in {technical_name}.")
 
 
+def _short(value) -> str:
+    text = "" if value is None else str(value)
+    return text if len(text) <= COVERAGE_CELL_CHARS else text[:COVERAGE_CELL_CHARS - 1] + "…"
+
+
+def gap_class(gap: dict) -> str:
+    """What kind of place a coverage gap is, from its target: the whole window, a source partition, an expansion
+    link of one type, baseline history or a packet stream."""
+    target = str(gap.get("target") or "")
+    if target == "*":
+        return "Whole hunt window"
+    kind, separator, rest = target.partition(":")
+    if not separator:
+        return "Source partitions"
+    return {"link": f"Expansion links ({rest.replace('_', ' ')})", "baseline": "Baseline history",
+            "arkime-pcap": "Packet capture streams"}.get(kind, f"{kind} partitions")
+
+
+def _gap_rules(gap: dict) -> str:
+    rules = gap.get("rules") or {}
+    if gap.get("every_rule_there"):
+        return f"every rule evaluated there ({len(rules)})"
+    return ", ".join(f"{rule} ({state})" for rule, state in rules.items())
+
+
+def _coverage_gaps(body: _Body, gaps: list[dict], technical_name: str) -> None:
+    """Coverage gaps as a summary: counts by class, the gaps that leave the most rules searched in part, and where
+    every gap is listed. The technical report lists each gap with every rule and reason."""
+    body.heading("Coverage gaps", 2)
+    body.p(f"{plural(len(gaps), 'source partition or link', 'source partitions or links')} where at least one rule "
+           f"was not fully searched. {technical_name} lists every one, with each rule and reason, under Coverage, "
+           "Coverage gaps.")
+    if not gaps:
+        return
+    if len(gaps) > COVERAGE_ROWS:
+        _gap_classes(body, gaps)
+    widest = sorted(range(len(gaps)), key=lambda index: (-len(gaps[index].get("rules") or {}), index))
+    shown = [gaps[index] for index in widest[:COVERAGE_ROWS]]
+    if len(gaps) > len(shown):
+        body.p(f"The {plural(len(shown), 'gap')} that leave the most rules searched in part ({len(gaps) - len(shown)} "
+               f"more in {technical_name}):", style="Muted")
+    body.table(["Target", "Partition", "Rules searched in part", "Reasons"], [1700, 1700, 2960, 3000],
+               ([_short(gap.get("target")), _short(gap.get("partition")), _short(_gap_rules(gap)),
+                 _short("; ".join(gap.get("reasons") or []))] for gap in shown))
+
+
+def _gap_classes(body: _Body, gaps: list[dict]) -> None:
+    classes: dict[str, list] = {}
+    for gap in gaps:
+        entry = classes.setdefault(gap_class(gap), [0, set()])
+        entry[0] += 1
+        entry[1].update(gap.get("rules") or {})
+    ordered = sorted(classes.items(), key=lambda item: (-item[1][0], item[0]))
+    rows = [[name, str(count), str(len(rules))] for name, (count, rules) in ordered[:COVERAGE_CLASSES]]
+    if len(ordered) > COVERAGE_CLASSES:
+        rest = ordered[COVERAGE_CLASSES:]
+        rows.append([f"{plural(len(rest), 'other class', 'other classes')}", str(sum(item[1][0] for item in rest)),
+                     ""])
+    body.table(["Where", "Gaps", "Rules searched in part"], [5360, 2000, 2000], rows)
+
+
+def _summary_row(row: dict) -> bool:
+    """A row that restates the counts of the rows above it (not additional records)."""
+    return str(row.get("count_scope") or "").startswith("summary")
+
+
+def not_assessed_class(row: dict) -> str:
+    """The kind of reason a not-assessed row has: its reason with quoted names folded ("journal identifier '…' is not
+    normalized") and, past a second clause, the last clause's name dropped ("…: text line in no recognized
+    format")."""
+    if _summary_row(row):
+        return "Summaries of the rows above (not additional records)"
+    reason = re.sub(r"'[^']*'", "'…'", str(row.get("reason") or "no reason recorded"))
+    clauses = reason.split(": ")
+    return ": ".join(clauses[:-1]) if len(clauses) > 2 else reason
+
+
+def _not_assessed(body: _Body, rows: list[dict], technical_name: str) -> None:
+    """Data not assessed as a summary: rows and counted records by reason class, the largest rows, and where every
+    row is listed."""
+    body.heading("Data not assessed", 2)
+    body.p(f"{plural(len(rows), 'row')} of data in scope that no rule evaluated. It was not searched and is not "
+           f"counted as evaluated. {technical_name} lists every row under Coverage, Data not assessed.")
+    if not rows:
+        return
+    if len(rows) > COVERAGE_ROWS:
+        _not_assessed_classes(body, rows)
+    largest = sorted(range(len(rows)), key=lambda index: (
+        _summary_row(rows[index]), not isinstance(rows[index].get("records"), int),
+        -(rows[index]["records"] if isinstance(rows[index].get("records"), int) else 0), index))
+    shown = [rows[index] for index in largest[:COVERAGE_ROWS]]
+    if len(rows) > len(shown):
+        body.p(f"The {plural(len(shown), 'largest row')} ({len(rows) - len(shown)} more in {technical_name}):",
+               style="Muted")
+    body.table(["Target", "Dataset", "Records", "Count scope", "Reason"], [1500, 1700, 1000, 2400, 2760],
+               ([_short(item.get("target")), _short(item.get("dataset") or "any"),
+                 "unknown" if item.get("records") is None else f"{item['records']:,}"
+                 if isinstance(item["records"], int) else str(item["records"]),
+                 _short(item.get("count_scope")), _short(item.get("reason"))] for item in shown))
+
+
+def _not_assessed_classes(body: _Body, rows: list[dict]) -> None:
+    classes: dict[str, list[int]] = {}
+    for row in rows:
+        entry = classes.setdefault(not_assessed_class(row), [0, 0])
+        entry[0] += 1
+        if isinstance(row.get("records"), int) and not _summary_row(row):
+            entry[1] += row["records"]
+    ordered = sorted(classes.items(), key=lambda item: (-item[1][1], -item[1][0], item[0]))
+    table = [[_short(name), str(count), "not additional" if name.startswith("Summaries") else f"{records:,}"]
+             for name, (count, records) in ordered[:COVERAGE_CLASSES]]
+    if len(ordered) > COVERAGE_CLASSES:
+        rest = ordered[COVERAGE_CLASSES:]
+        table.append([plural(len(rest), "other class", "other classes"), str(sum(item[1][0] for item in rest)),
+                      f"{sum(item[1][1] for item in rest):,}"])
+    body.table(["Reason", "Rows", "Records (where counted)"], [5360, 1500, 2500], table)
+
+
 def _coverage(body: _Body, m: dict, technical_name: str) -> None:
     coverage = m.get("coverage") or {}
     body.heading("Coverage limitations")
@@ -763,31 +890,15 @@ def _coverage(body: _Body, m: dict, technical_name: str) -> None:
         body.p("Report integrity: " + ", ".join(f"{key.replace('_', ' ')} {value}" for key, value in integrity.items()
                                                 if isinstance(value, int) and not isinstance(value, bool) and value),
                style="Callout")
-    results = Counter(str(row.get("search_result")) for row in coverage.get("rules") or [])
+    # each search result's class: its first clause ("searched in part", "none (rule matched)"); the technical
+    # report gives every rule's full result
+    results = Counter(str(row.get("search_result")).split(";", 1)[0].split(":", 1)[0].strip()
+                      for row in coverage.get("rules") or [])
     body.heading("Rules by search result", 2)
     body.table(["Search result", "Rules"], [7360, 2000], ([result, str(count)] for result, count in
                                                          sorted(results.items())))
-    gaps = coverage.get("gaps") or []
-    body.heading("Coverage gaps", 2)
-    body.p(f"{len(gaps)} source partition(s) where at least one rule was not fully searched, and why.")
-
-    def named(gap):
-        rules = gap.get("rules") or {}
-        if gap.get("every_rule_there"):
-            return f"every rule evaluated there ({len(rules)})"
-        return ", ".join(f"{rule} ({state})" for rule, state in rules.items())
-
-    body.table(["Target", "Partition", "Rules searched in part", "Reasons"], [1700, 1700, 2960, 3000],
-               ([gap.get("target"), gap.get("partition"), named(gap), "; ".join(gap.get("reasons") or [])]
-                for gap in gaps))
-    unassessed = coverage.get("not_assessed") or []
-    body.heading("Data not assessed", 2)
-    body.p(f"{len(unassessed)} row(s) of data in scope that no rule evaluated. It was not searched and is not counted "
-           "as evaluated.")
-    body.table(["Target", "Dataset", "Records", "Count scope", "Reason"], [1500, 1700, 1000, 2400, 2760],
-               ([item.get("target"), item.get("dataset") or "any",
-                 "unknown" if item.get("records") is None else str(item["records"]), item.get("count_scope"),
-                 item.get("reason")] for item in unassessed))
+    _coverage_gaps(body, coverage.get("gaps") or [], technical_name)
+    _not_assessed(body, coverage.get("not_assessed") or [], technical_name)
     if notes := coverage.get("notes"):
         body.heading("Coverage notes", 2)
         body.p("About records that were retrieved and evaluated. These are not gaps.", style="Muted")
@@ -819,12 +930,12 @@ def _coverage(body: _Body, m: dict, technical_name: str) -> None:
     anchors = ((m.get("investigations") or {}).get("anchor_accounting") or {}).get("anchors") or []
     if anchors:
         body.heading("Expansion from the strongest findings", 2)
-        body.p(f"{len(anchors)} finding(s) were expanded along typed links. An anchor not expanded, or expanded in "
-               f"part, leaves what it links to unknown. Each anchor and its reasons are in {technical_name} "
-               "(Investigations).")
+        body.p(f"{plural(len(anchors), 'finding')} {'was' if len(anchors) == 1 else 'were'} chosen to be expanded "
+               "along typed links. An anchor not expanded, or expanded in part, leaves what it links to unknown. Each "
+               f"anchor and its reasons are in {technical_name} (Investigations).")
         body.table(["Anchor status", "Anchors"], [7360, 2000],
-                   ([status, str(count)] for status, count in sorted(Counter(
-                       str(anchor.get("status")) for anchor in anchors).items())))
+                   ([ANCHOR_STATUS.get(status, status.replace("_", " ")), str(count)]
+                    for status, count in sorted(Counter(str(anchor.get("status")) for anchor in anchors).items())))
     if raw := m.get("raw_records"):
         body.p(f"Raw records kept for citation: {raw.get('stored', 0)} stored, {raw.get('refused_at_cap', 0)} not "
                f"stored at the cap, {len(raw.get('broken') or [])} cited but no longer kept.", style="Muted")
@@ -902,7 +1013,7 @@ def write(m, path, technical_name):
             body.add(ooxml.DOCUMENT_START)
             _title_page(body, m, technical_name)
             _bottom_line(body, m, technical_name, sections, plan)
-            _scope(body, m)
+            _scope(body, m, technical_name)
             _key_findings(body, m, sections, numbers, technical_name)
             _attack_path(body, m, plan, technical_name, "rIdAttackPath" if image is not None else None)
             _assessment(body, m, technical_name)

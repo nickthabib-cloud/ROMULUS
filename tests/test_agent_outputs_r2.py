@@ -71,7 +71,7 @@ def test_probe_merge_keeps_incidents_and_canonical_integrity_outside_ai(tmp_path
         k: v for k, v in canonical_after.items() if k != "ai"}
     assert after["lane_counts"] == {"high": 2}
     assert after["ai_agent"]["agent_findings"] == {"high": 1}
-    assert "The AI agent added 1 unconfirmed finding(s)." in outcome_sentence(after)
+    assert "The AI agent added 1 unconfirmed finding." in outcome_sentence(after)
     repo.engine.dispose()
 
 
