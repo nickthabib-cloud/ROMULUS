@@ -6,7 +6,7 @@ import itertools
 import json
 import re
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import groupby
 
 from romulus.baseline.carry import CarryInStore, PendingResolver
@@ -441,6 +441,11 @@ class SnapshotView:
             } for row in chunk])
         return written
 
+    def _history_end(self) -> datetime:
+        # the frozen history's end: the last hour boundary at or before the window start
+        plan = self.snapshot.get("plan") or {}
+        return datetime.fromisoformat(plan.get("window_start") or self.window.start.isoformat())
+
     def _whole_window(self) -> tuple[datetime, datetime, list[tuple[datetime, datetime]]]:
         start_floor = self.window.start.replace(minute=0, second=0, microsecond=0)
         end_floor = self.window.end.replace(minute=0, second=0, microsecond=0)
@@ -467,8 +472,7 @@ class SnapshotView:
         first = rows[0]
         coverage = self._history_coverage(playbook.id)
         reason = _coverage_failure(coverage, self.min_live_hours)
-        plan = self.snapshot.get("plan") or {}
-        history_end = datetime.fromisoformat(plan.get("window_start") or self.window.start.isoformat())
+        history_end = self._history_end()
         starts = [datetime.fromisoformat(str(item["effective_start"])) for item in coverage
                   if item.get("effective_start")]
         history_start = max(starts) if starts else history_end
@@ -707,7 +711,7 @@ class SnapshotView:
             f"Between {self.window.start.isoformat()} and {self.window.end.isoformat()}, "
             f"{total} {noun} in {scope} {'was' if total == 1 else 'were'} absent from "
             f"baseline {self.snapshot['digest']}: {keys}. "
-            f"The effective baseline spans {facts['effective_start']} to {self.window.start.isoformat()} "
+            f"The effective baseline spans {facts['effective_start']} to {self._history_end().isoformat()} "
             f"({facts['effective_hours']} hours), with {facts['live_hours']} live scope hours and "
             f"{facts['history_events']} scope events{peer_text}. "
         )
@@ -898,9 +902,13 @@ def run_baseline_stage(repo: Repo, hunt_id: str, window: Window, *, client=None,
     min_live_hours = int(config.get("min_live_hours", 48))
     budget = config.get("budget") or {}
     task_id = _task_id(hunt_id, config)
+    # History is stored and judged in whole hours, so it ends at the last hour boundary at or before the window
+    # start. A window that starts inside an hour leaves that hour's pre-window fraction out of history; the
+    # window's own fraction of it is an edge that is named as not assessed.
+    history_end = window.start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
     repo.upsert_task(task_id, hunt_id, "baseline", "baseline-stage", {
-        "start": (window.start - timedelta(days=history_days)).isoformat(),
-        "end": window.start.isoformat(), "specs": sorted(wanted),
+        "start": (history_end - timedelta(days=history_days)).isoformat(),
+        "end": history_end.isoformat(), "specs": sorted(wanted),
     }, task_id, owner_token=owner_token)
     heartbeat()
     snapshot = repo.baseline_snapshot(hunt_id)
@@ -939,7 +947,7 @@ def run_baseline_stage(repo: Repo, hunt_id: str, window: Window, *, client=None,
         try:
             result = writer.fill(
                 hunt_id=hunt_id, targets=targets,
-                start=window.start - timedelta(days=history_days), end=window.start,
+                start=history_end - timedelta(days=history_days), end=history_end,
             )
         except Exception as exc:
             repo.update_task(task_id, "failed", error=str(exc)[:300], attempt=True,
@@ -953,7 +961,7 @@ def run_baseline_stage(repo: Repo, hunt_id: str, window: Window, *, client=None,
     resolve_window_exec_pairs(repo, hunt_id, window)
     if snapshot is None:
         snapshot = SnapshotPlanner(repo).freeze(
-            hunt_id=hunt_id, window_start=window.start, lookback=timedelta(days=history_days),
+            hunt_id=hunt_id, window_start=history_end, lookback=timedelta(days=history_days),
             min_live_hours=min_live_hours, site=str(config["site"]),
             targets=targets, specs=specs, history_gaps=result.gaps,
             network_digest=network_record.get("digest") if networks_configured else None,

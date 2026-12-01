@@ -1190,3 +1190,28 @@ def test_a_complete_inapplicable_cell_still_allows_a_complete_negative():
     _, _summary, rollup = _with_inapplicable_edge_cell({"reasons": [], "retrieval_complete": True})
 
     assert rollup["state"] == "no_match_complete"
+
+class RecordingHistory(EmptyHistory):
+    def __init__(self):
+        super().__init__()
+        self.spans = []
+
+    def plan(self, target, start, end, *, query_budget):
+        self.spans.append((start, end))
+        return super().plan(target, start, end, query_budget=query_budget)
+
+
+@pytest.mark.parametrize("offset", [timedelta(minutes=5), timedelta(minutes=59, seconds=59, microseconds=1)])
+def test_a_window_starting_inside_an_hour_reads_history_up_to_the_hour_boundary(offset):
+    # Attack-window hunts start wherever the attack starts; history is stored in whole hours.
+    repo = _repo()
+    window = Window(start=START + offset, end=START + offset + timedelta(hours=3))
+    source = RecordingHistory()
+
+    summary = run_baseline_stage(repo, "h1", window, source=source)
+
+    assert summary["finished"]
+    assert source.spans and max(end for _, end in source.spans) == START
+    assert min(start for start, _ in source.spans) >= START - timedelta(days=7)
+    plan = repo.baseline_snapshot("h1")["plan"]
+    assert plan["window_start"] == START.isoformat() and plan["history_start"] == (START - timedelta(days=7)).isoformat()
