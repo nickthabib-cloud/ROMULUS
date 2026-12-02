@@ -23,6 +23,7 @@ from romulus.report.manifest import (
 )
 from romulus.report.markdown import (
     ATTACK_STEPS,
+    checker_text,
     narrative_context_reason,
     narrative_label,
     narrative_muted,
@@ -127,6 +128,59 @@ def cites_view(repo, hunt_id, cites, limit=20):
     return [resolved_cite(repo, hunt_id, cite) for cite in (cites or [])[:limit]]
 
 
+def hypothesis_event_view(repo, hunt_id, payload) -> list[dict]:
+    """What one hypothesis history event recorded, as sentences, each with its citations resolved to links (at
+    most 20 per sentence, the rest counted). A key this view does not word is shown as escaped JSON, so nothing
+    the event recorded is hidden."""
+    payload = payload if isinstance(payload, dict) else {"value": payload}
+    parts: list[dict] = []
+
+    def shown(cite):
+        resolved = resolved_cite(repo, hunt_id, cite)
+        if resolved["url"] is None and isinstance(cite, dict) and isinstance(cite.get("id"), str):
+            # a cite with no page of its own (an expansion or agent link) is named, not hidden
+            resolved = {"label": clip(f"{cite.get('kind') or 'cite'} {cite['id']}", 160), "url": None}
+        return resolved
+
+    def say(text, cites=()):
+        cites = list(cites or [])
+        more = max(0, len(cites) - 20)
+        parts.append({"text": clip(text, 2000), "cites": [shown(cite) for cite in cites[:20]],
+                      "more": f"{more} more citations" if more else ""})
+
+    done = {key for key, value in payload.items() if value in (None, "", [], {})}
+    by = payload.get("by")
+    if by == "controller" and isinstance(payload.get("finding_id"), str):
+        say("Opened by the controller for finding", [{"kind": "finding", "id": payload["finding_id"]}])
+        done |= {"by", "finding_id"}
+    elif isinstance(by, str):
+        say(f"Opened by the {'AI agent' if by == 'agent' else by}.")
+        done.add("by")
+    texts = (("statement", "Statement: {}"), ("note", "Note: {}"), ("status", "Status set to {}."),
+             ("confidence", "Confidence set to {}."),
+             ("statement_digest", ("The stored statement is the checked wording; the model's own wording has "
+                                   "digest {}.")))
+    for key, words in texts:
+        if isinstance(payload.get(key), str) and payload[key]:
+            cites = payload.get("cites") if key == "note" and isinstance(payload.get("cites"), list) else []
+            say(words.format(payload[key]), cites)
+            done |= {key, "cites"} if cites else {key}
+    for key, words in (("techniques", "Techniques"), ("entity_ids", "Entities"), ("questions", "Open questions")):
+        if isinstance(payload.get(key), list) and payload[key]:
+            say(f"{words}: " + "; ".join(str(item) for item in payload[key]))
+            done.add(key)
+    for key, words in (("supporting", "Supporting citations"), ("add_support", "Support added"),
+                       ("add_contradiction", "Contradiction added"), ("cites", "Cites")):
+        if key not in done and isinstance(payload.get(key), list) and payload[key]:
+            say(f"{words}:", payload[key])
+            done.add(key)
+    for key in sorted(set(payload) - done):
+        say(f"{str(key).replace('_', ' ')}: {json_text(payload[key])}")
+    if not parts:
+        say("No details recorded.")
+    return parts
+
+
 def assessment_view(repo, hunt_id):
     assessment = _ai_assessment(repo, hunt_id, stored_only=True)
     if not assessment:
@@ -151,7 +205,7 @@ def assessment_view(repo, hunt_id):
         result["narrative"] = narrative_view(repo, hunt_id, assessment["narrative"])
     confidence = body.get("confidence") or {}
     result["confidence"] = clip(confidence.get("overall"), 100)
-    result["checker_text"] = json_text(assessment.get("checker") or {})
+    result["checker_text"] = clip(checker_text(assessment.get("checker") or {}), 2048)
     return result
 
 

@@ -40,7 +40,7 @@ def test_old_hunt_docx_parts_match_their_pinned_digest(tmp_path, monkeypatch):
         for name in archive.namelist():
             if not name.startswith("word/media/"):
                 content.update(name.encode() + b"\0" + archive.read(name) + b"\0")
-    assert content.hexdigest() == "20a66b3a1dfffad43361ea829ec60bec10f792a67d667008c4dd3fed9d0a4ebf"
+    assert content.hexdigest() == "7f99074639297d2e434b77a398803e114d079d437ee1341f01b4756f0805dc54"
 
 
 def test_old_hunt_json_and_markdown_are_unchanged(monkeypatch):
@@ -58,7 +58,7 @@ def test_old_hunt_json_and_markdown_are_unchanged(monkeypatch):
     assert hashlib.sha256(json.dumps(result, indent=2, sort_keys=True).encode()).hexdigest() == (
         "385fcc8611505ba2c10fb36935040fc7711561e5a1834d18c3e90449e0c54d6e")
     assert hashlib.sha256(markdown.render(result).encode()).hexdigest() == (
-        "8e8fbc3e031a0dce83494cd40f31af8fc2324f1675eccf52d3954477a1a28902")
+        "aa2daee259d6d0b3f682487869e8add9f5cb98d2dc4181f0c8f00f7bf16de4c7")
 
 
 def test_docx_assessment_uses_plain_text_and_all_sentence_groups(tmp_path, monkeypatch):

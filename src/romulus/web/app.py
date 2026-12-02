@@ -27,6 +27,7 @@ from romulus.evidence.raw_citation import RAW_GATE, RAW_LABEL_PLURAL, raw_record
 from romulus.hunt.run import open_repo
 from romulus.report.bundle import write_reports
 from romulus.report.manifest import publish_revision
+from romulus.report.markdown import display_time, gate_facts, reach_text
 from romulus.site import SiteChangedError, SiteValidationError, load_site_facts, save_site_facts
 from romulus.store.db import compact, maintenance_lease
 from romulus.web import agent_views, hunt_views, site_form
@@ -53,6 +54,21 @@ SECURITY_HEADERS = {
 }
 
 
+def utc_filter(value, empty: str = "Not recorded") -> str:
+    """The `utc` template filter: one timestamp form on every analyst page, "2024-11-18 14:25:47.456 UTC"."""
+    return display_time(value) or empty
+
+
+def finding_gate_view(gates: dict) -> tuple[list, dict]:
+    """A finding page's admission gates as results, and what its internal gate records carry for an analyst. Keys
+    starting with an underscore are internal records, never shown as gates: their expansion reaches, discovery,
+    citation and AI agent facts are worded apart (see `romulus.report.markdown.gate_facts`)."""
+    rows = [(key, value) for key, value in gates.items() if not str(key).startswith("_") and key != "aggregate_summary"]
+    facts = gate_facts(gates)
+    facts["reaches"] = [{**reach, "words": reach_text(reach)} for reach in facts["reaches"]]
+    return rows, facts
+
+
 def create_app(s: Settings, env_file: Path | None = None) -> FastAPI:
     load_site_facts(s.home)
     repo = open_repo(s)
@@ -65,6 +81,8 @@ def create_app(s: Settings, env_file: Path | None = None) -> FastAPI:
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     tpl = Jinja2Templates(directory=HERE / "templates")
     tpl.env.autoescape = True
+    # one timestamp form on every analyst page: "2024-11-18 14:25:47.456 UTC" (display only)
+    tpl.env.filters["utc"] = utc_filter
     # sent only when the UI is reached over HTTPS (built-in TLS, or a TLS proxy declared by ROMULUS_COOKIE_SECURE=1)
     hsts = strict_transport_security(s)
 
@@ -284,7 +302,9 @@ def create_app(s: Settings, env_file: Path | None = None) -> FastAPI:
         linked_hypothesis = repo.agent_hypothesis(c["hunt_id"], c["agent_hypothesis_id"]) if c.get("agent_hypothesis_id") else None
         if linked_hypothesis and linked_hypothesis["hunt_id"] != c["hunt_id"]:
             linked_hypothesis = None
-        return page(request, "finding.html", u, c=c, gates=gates, notes=notes, events=events, raws=raws,
+        gate_rows, facts = finding_gate_view(gates)
+        return page(request, "finding.html", u, c=c, gates=gates, gate_rows=gate_rows, facts=facts,
+                    notes=notes, events=events, raws=raws,
                     fleet_hosts=fleet_hosts, fleet_next=fleet_next, fleet_after=host_after,
                     pred_fields=pred_fields, dispositions=repo.dispositions(cid), statuses=STATUSES,
                     agent_notes=agent_notes, agent_notes_more=notes_more, agent_notes_cursor=notes_cursor,

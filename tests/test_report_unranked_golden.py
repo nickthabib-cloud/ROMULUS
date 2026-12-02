@@ -1,4 +1,4 @@
-"""A hunt stored without evidence ranks renders exactly as it did before ranking existed."""
+"""A hunt stored without evidence ranks renders in the lane layout, with no ranked section, exactly as pinned."""
 import hashlib
 import tempfile
 import zipfile
@@ -10,15 +10,15 @@ from romulus.report.manifest import build_manifest
 from romulus.report.markdown import render
 from tests.test_report import T, _repo_with_finding
 
-# The digest of this hunt's Markdown report as rendered before evidence ranking existed (captured by rendering this
-# same hunt with the code before ranking), and of its executive document body in the current executive layout,
-# without the recommendations and indicator export sections: a manifest without them renders exactly as before.
-MARKDOWN_SHA256 = "916270762b901bf993ba001d5ee0f3ae6c6609fe69c7e3c5454e61f0a0b3ffd0"
-DOCX_SHA256 = "3bbb10c7fd1b6bf289e3d008e296c3748c5d3a67ba1d7f2f0450e258fcdbf25b"
+# The digest of this unranked hunt's Markdown report and of its executive document body in the current layout,
+# without the recommendations and indicator export sections: a hunt without ranks renders no ranked section, and a
+# manifest without the partner sections renders exactly as one that never had them.
+MARKDOWN_SHA256 = "2e8ba6821d051e26f6e21d365f013cb791c09a6b78477cfb6d1a4ff1b69a681b"
+DOCX_SHA256 = "75a05c81081810d4d117402f5f6bcbe94ce7e32fb24a87637a5bddbd868b44b8"
 # The same hunt with those two sections: the Markdown gains its Recommendations and Indicators sections before
 # Coverage, the executive document its recommendations by priority and an indicator export paragraph; nothing else.
-MARKDOWN_WITH_PARTNER_SECTIONS_SHA256 = "3cda1573598a31e2d4c238b80f8cf4f936264add43bad7c4cb1466ba09cb4f36"
-DOCX_WITH_PARTNER_SECTIONS_SHA256 = "16189eb83f0df2afb46ce1ddd5b7ee0307dec09a19ee5ac5eaa5912726b5d523"
+MARKDOWN_WITH_PARTNER_SECTIONS_SHA256 = "6f2917f7e69fea67615d2e2a43dba6a3488429138ac94c63d5677254227b5487"
+DOCX_WITH_PARTNER_SECTIONS_SHA256 = "1c708fd491329e56d8fdfea95eaf8c92c39353986a7e73795803bb97b1db7009"
 PARTNER_SECTIONS = ("recommendations", "indicators")
 
 

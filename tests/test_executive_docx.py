@@ -1,6 +1,7 @@
-"""The executive DOCX read back against its manifest: every finding, count and coverage row is in it, sections that
-show a selection say how much they leave out, the package is well formed, telemetry text stays inert, and the
-attack-path picture is bounded, labelled and reproducible."""
+"""The executive DOCX read back against its manifest: every finding and count is in it, coverage gaps and data not
+assessed are summarised with every row counted, sections that show a selection say how much they leave out and
+where it is, the package is well formed, telemetry text stays inert, and the attack-path picture is bounded,
+labelled and reproducible."""
 import itertools
 import os
 import shutil
@@ -211,6 +212,47 @@ def _sections(manifest: dict) -> dict[str, str]:
     return {finding["id"]: executive.LANE_TITLES[finding["lane"]] for finding in manifest["findings"]}
 
 
+def _tables_after(blocks, heading: str, count: int) -> list[list[list[str]]]:
+    start = next(index for index, block in enumerate(blocks)
+                 if block[0] == "p" and block[1] and block[1].startswith("Heading") and block[2] == heading)
+    return [block[1] for block in blocks[start + 1:] if block[0] == "tbl"][:count]
+
+
+def _assert_coverage_summary(blocks, manifest: dict) -> None:
+    """The executive coverage summary against its manifest: every gap and not-assessed row is counted in a class,
+    the example rows are the manifest's own, and each section names where every row is."""
+    gaps, rows = manifest["coverage"]["gaps"], manifest["coverage"]["not_assessed"]
+    text = _paragraphs(blocks)
+    assert any(value.startswith(f"{len(gaps):,} source partition") and "lists every one" in value for value in text)
+    assert any(value.startswith(f"{len(rows):,} row") and "lists every row under Coverage, Data not assessed" in value
+               for value in text)
+    # past COVERAGE_ROWS rows, a table of counts by class comes first; a short list is shown whole
+    if len(gaps) > executive.COVERAGE_ROWS:
+        classes, examples = _tables_after(blocks, "Coverage gaps", 2)
+        assert sum(int(row[1]) for row in classes[1:]) == len(gaps)
+        names = {executive.gap_class(gap) for gap in gaps}
+        assert all(row[0] in names or row[0].endswith("other classes") for row in classes[1:])
+    else:
+        examples = _table_after(blocks, "Coverage gaps")
+    shown = sorted(gaps, key=lambda gap: -len(gap["rules"]))[:executive.COVERAGE_ROWS]
+    assert [(row[0], row[1], row[3]) for row in examples[1:]] == [
+        (gap["target"], gap["partition"], "; ".join(gap["reasons"])) for gap in shown]
+    if len(rows) > executive.COVERAGE_ROWS:
+        classes, examples = _tables_after(blocks, "Data not assessed", 2)
+        assert sum(int(row[1]) for row in classes[1:]) == len(rows)
+        counted = sum(row["records"] for row in rows if isinstance(row["records"], int))
+        # a class whose rows have no count reads "unknown", one with some uncounted rows "at least N"
+        assert sum(0 if row[2] == "unknown" else int(row[2].removeprefix("at least ").replace(",", ""))
+                   for row in classes[1:]) == counted
+        assert any(row[2] in ("unknown", ) or row[2].startswith("at least ") for row in classes[1:]) == any(
+            row["records"] is None for row in rows)
+    else:
+        examples = _table_after(blocks, "Data not assessed")
+    largest = sorted(rows, key=lambda row: (row["records"] is None, -(row["records"] or 0)))[:executive.COVERAGE_ROWS]
+    assert [(row[0], row[1], row[4]) for row in examples[1:]] == [
+        (row["target"], row["dataset"], row["reason"]) for row in largest]
+
+
 @pytest.mark.parametrize("ranked", [False, True], ids=["lanes", "ranked"])
 def test_every_finding_count_and_coverage_row_reads_back(tmp_path, ranked):
     manifest = synthetic_manifest(ranked=ranked)
@@ -244,13 +286,9 @@ def test_every_finding_count_and_coverage_row_reads_back(tmp_path, ranked):
     assert glance["Mentions kept (text records contain, not findings)"].startswith(f"{manifest['mentions']['total']} ")
     assert glance["Coverage gaps (partitions not fully searched)"] == str(len(manifest["coverage"]["gaps"]))
     assert glance["Data not assessed (rows)"] == str(len(manifest["coverage"]["not_assessed"]))
-    # every coverage gap, not-assessed row and coverage note, cell for cell
-    gaps = _table_after(blocks, "Coverage gaps")[1:]
-    assert [(row[0], row[1], row[3]) for row in gaps] == [
-        (gap["target"], gap["partition"], "; ".join(gap["reasons"])) for gap in manifest["coverage"]["gaps"]]
-    unassessed = _table_after(blocks, "Data not assessed")[1:]
-    assert [(row[0], row[1], row[4]) for row in unassessed] == [
-        (row["target"], row["dataset"], row["reason"]) for row in manifest["coverage"]["not_assessed"]]
+    # coverage gaps and data not assessed are summarised (counts by class, then example rows, cell for cell) and
+    # point at the technical report, which lists every row (test_the_technical_report_keeps_every_coverage_row)
+    _assert_coverage_summary(blocks, manifest)
     text = _paragraphs(blocks)
     for note in manifest["coverage"]["notes"]:
         assert f"{note['target']}: {note['note']}" in text
@@ -319,7 +357,7 @@ def test_agent_records_flags_anchors_ranking_and_notes_are_shown_or_counted(tmp_
     assert "Note: note 0" in key and "1 more note(s) on this finding are in technical.md." in key
     assert any("where the notes of the 1 of them that carry notes are." in value for value in key)
     anchors = dict(tuple(row) for row in _table_after(blocks, "Expansion from the strongest findings")[1:])
-    assert anchors == {"expanded": "3", "expanded_partial": "2", "unexpanded": "2"}
+    assert anchors == {"expanded": "3", "expanded in part": "2", "not expanded": "2"}
 
 
 def test_structured_versions_are_shown_not_skipped(tmp_path):
@@ -413,9 +451,9 @@ def test_a_long_incident_account_keeps_its_hypothesis_and_gap_sentences(tmp_path
     assert f"{hidden} more observed step sentence(s) of this account are in technical.md." in text
     # open ends are a column of the incident table and a callout, and "drawn in full" never claims completeness
     drawn = next(block[1] for block in section if block[0] == "tbl")
-    assert drawn[0][-1] == "Open ends" and drawn[1][-1] == "1 expanded in part; 2 link(s) not resolved"
+    assert drawn[0][-1] == "Open ends" and drawn[1][-1] == "1 anchor expanded in part; 2 links not resolved"
     assert drawn[2][-1] == "none"
-    assert any(value.startswith("1 drawn incident(s) have open ends") for value in text)
+    assert any(value.startswith("1 drawn incident has open ends") for value in text)
     assert not any("is drawn." in value for value in text)
 
 
@@ -622,9 +660,11 @@ def test_large_manifest_renders_bounded_with_honest_overflow_notes(tmp_path):
     # mentions: the total and the remainder are stated exactly
     mentions = _paragraphs(_section(blocks, executive.MENTION_SECTION_TITLE))
     assert f"{123_456 - executive.EXECUTIVE_MENTIONS} more mention(s) not listed here." in mentions
-    # every coverage row is present
-    assert len(_table_after(blocks, "Coverage gaps")) == 401
-    assert len(_table_after(blocks, "Data not assessed")) == 151
+    # coverage is summarised: every row counted in a class, a bounded number of example rows, and a pointer to the
+    # technical report, which lists every row
+    _assert_coverage_summary(blocks, manifest)
+    assert len(_tables_after(blocks, "Coverage gaps", 2)[1]) == executive.COVERAGE_ROWS + 1
+    assert len(_tables_after(blocks, "Data not assessed", 2)[1]) == executive.COVERAGE_ROWS + 1
 
 
 def test_package_is_well_formed(tmp_path):

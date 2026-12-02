@@ -117,14 +117,15 @@ def test_labels_and_checker_counts_reach_every_rendered_sentence_group(repo, tmp
     manifest["revision"] = {"number": 1, "id": "h1-r1", "supersedes": None}
     rendered = markdown.render(manifest)
     assert rendered.count(LABEL) == 6
-    # the checker counts sit in a code span, which shows its text as it is (no Markdown escapes)
-    assert '"labelled_suspicious_only": 6' in rendered
+    # the checker's changes read as one sentence in every renderer
+    flagged = ("The checker flagged 6 sentences citing only content flagged as possible prompt injection.")
+    assert flagged in rendered
     path = _docx(tmp_path, monkeypatch, manifest)
     with ZipFile(path) as archive:
         document = ElementTree.fromstring(archive.read("word/document.xml"))
     words = "\n".join(node.text or "" for node in document.iter(f"{{{executive._WORD}}}t"))
     assert words.count(LABEL) == 6
-    assert '"labelled_suspicious_only": 6' in words
+    assert flagged in words
     view = assessment_view(repo, "h1")
     assert sum(item.get("suspicious_content", False)
                for section in view["sections"] for item in section["sentences"]) == 6
@@ -133,4 +134,4 @@ def test_labels_and_checker_counts_reach_every_rendered_sentence_group(repo, tmp
         ai_panel={"state": "completed", "run": {}, "usage": {}, "budgets": {}, "counts": {},
                   "assessment": view}, h={"id": "h1"}, user={"r": "analyst"})
     assert html.count(LABEL) == 6
-    assert "labelled_suspicious_only" in html
+    assert flagged in html

@@ -277,7 +277,7 @@ def test_the_outcome_sentence_points_at_partly_searched_rules():
     manifest, text = _report(repo)
     rules = {rule for gap in manifest["coverage"]["gaps"] for rule in gap["rules"]}
     outcome = text.split("## Outcome", 1)[1].split("| Item |", 1)[0]
-    assert rules and f"{len(rules)} rule(s) searched only part of their scope; see Coverage gaps." in outcome
+    assert len(rules) > 1 and f"{len(rules)} rules searched only part of their scope; see Coverage gaps." in outcome
     control_repo, control = _sweep("none")
     _finish(control_repo, sweep=control)
     assert "searched only part of their scope" not in _report(control_repo)[1]
