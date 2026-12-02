@@ -1,0 +1,125 @@
+{
+ "schema_version": 1,
+ "description": "Network views: talkers, fan-out by source and sessions per pair over time, over the connection-record shapes the network rules read. A view shows rows to look at and is never a negative.",
+ "flow_shapes": [
+  {
+   "name": "eve-typed",
+   "class": {
+    "bool": {
+     "filter": [
+      {
+       "term": {
+        "event.dataset": "suricata.eve"
+       }
+      },
+      {
+       "term": {
+        "suricata.eve.event_type": "flow"
+       }
+      }
+     ]
+    }
+   },
+   "source": "source.ip",
+   "destination": "destination.ip"
+  },
+  {
+   "name": "eve-datasets",
+   "class": {
+    "term": {
+     "event.dataset": "suricata.eve.flow"
+    }
+   },
+   "source": "source.ip",
+   "destination": "destination.ip"
+  },
+  {
+   "name": "arkime",
+   "class": {
+    "exists": {
+     "field": "firstPacket"
+    }
+   },
+   "source": "source.ip",
+   "destination": "destination.ip"
+  },
+  {
+   "name": "zeek-ecs",
+   "class": {
+    "bool": {
+     "should": [
+      {
+       "term": {
+        "event.dataset": "zeek.connection"
+       }
+      },
+      {
+       "term": {
+        "data_stream.dataset": "zeek.connection"
+       }
+      },
+      {
+       "bool": {
+        "filter": [
+         {
+          "term": {
+           "event.provider": "zeek"
+          }
+         },
+         {
+          "term": {
+           "event.dataset": "conn"
+          }
+         }
+        ]
+       }
+      },
+      {
+       "bool": {
+        "filter": [
+         {
+          "term": {
+           "event.module": "zeek"
+          }
+         },
+         {
+          "terms": {
+           "event.dataset": [
+            "conn",
+            "zeek.conn"
+           ]
+          }
+         }
+        ]
+       }
+      }
+     ],
+     "minimum_should_match": 1
+    }
+   },
+   "source": "source.ip",
+   "destination": "destination.ip"
+  },
+  {
+   "name": "zeek-plain",
+   "class": {
+    "bool": {
+     "filter": [
+      {
+       "exists": {
+        "field": "conn_state"
+       }
+      },
+      {
+       "exists": {
+        "field": "id.orig_h"
+       }
+      }
+     ]
+    }
+   },
+   "source": "id.orig_h",
+   "destination": "id.resp_h"
+  }
+ ]
+}

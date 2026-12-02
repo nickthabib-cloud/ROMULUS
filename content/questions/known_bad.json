@@ -1,0 +1,427 @@
+{
+ "schema_version": 1,
+ "description": "Known bad: the fields each indicator kind is looked up in, by the form that keeps the lookup a superset of the indicator rule's match, and the IDS alert record shapes stacked by signature.",
+ "indicator_rule": "ioc.indicator_match",
+ "indicator_fields": {
+  "ip": [
+   {
+    "field": "source.ip",
+    "form": "ip"
+   },
+   {
+    "field": "destination.ip",
+    "form": "ip"
+   },
+   {
+    "field": "client.ip",
+    "form": "ip"
+   },
+   {
+    "field": "server.ip",
+    "form": "ip"
+   },
+   {
+    "field": "id.orig_h",
+    "form": "ip"
+   },
+   {
+    "field": "id.resp_h",
+    "form": "ip"
+   },
+   {
+    "field": "src_addr",
+    "form": "ip"
+   },
+   {
+    "field": "dst_addr",
+    "form": "ip"
+   },
+   {
+    "field": "related.ip",
+    "form": "ip"
+   }
+  ],
+  "cidr": [
+   {
+    "field": "source.ip",
+    "form": "cidr"
+   },
+   {
+    "field": "destination.ip",
+    "form": "cidr"
+   },
+   {
+    "field": "client.ip",
+    "form": "cidr"
+   },
+   {
+    "field": "server.ip",
+    "form": "cidr"
+   },
+   {
+    "field": "id.orig_h",
+    "form": "cidr"
+   },
+   {
+    "field": "id.resp_h",
+    "form": "cidr"
+   },
+   {
+    "field": "src_addr",
+    "form": "cidr"
+   },
+   {
+    "field": "dst_addr",
+    "form": "cidr"
+   },
+   {
+    "field": "related.ip",
+    "form": "cidr"
+   }
+  ],
+  "domain": [
+   {
+    "field": "dns.question.name",
+    "form": "domain"
+   },
+   {
+    "field": "url.domain",
+    "form": "domain"
+   },
+   {
+    "field": "tls.client.server_name",
+    "form": "domain"
+   },
+   {
+    "field": "http.hostname",
+    "form": "domain"
+   },
+   {
+    "field": "destination.domain",
+    "form": "domain"
+   },
+   {
+    "field": "dns.host",
+    "form": "domain"
+   },
+   {
+    "field": "http.host",
+    "form": "domain"
+   },
+   {
+    "field": "query",
+    "form": "domain"
+   },
+   {
+    "field": "server_name",
+    "form": "domain"
+   }
+  ],
+  "ja3": [
+   {
+    "field": "tls.client.ja3",
+    "form": "exact_ci"
+   },
+   {
+    "field": "tls.ja3",
+    "form": "exact_ci"
+   },
+   {
+    "field": "suricata.eve.tls.ja3.hash",
+    "form": "exact_ci"
+   },
+   {
+    "field": "ja3",
+    "form": "exact_ci"
+   }
+  ],
+  "ja4": [
+   {
+    "field": "tls.client.ja4",
+    "form": "exact_ci"
+   },
+   {
+    "field": "tls.ja4",
+    "form": "exact_ci"
+   },
+   {
+    "field": "ja4",
+    "form": "exact_ci"
+   }
+  ],
+  "hassh": [
+   {
+    "field": "ssh.hassh",
+    "form": "exact_ci"
+   },
+   {
+    "field": "suricata.eve.ssh.client.hassh.hash",
+    "form": "exact_ci"
+   },
+   {
+    "field": "hassh",
+    "form": "exact_ci"
+   }
+  ],
+  "md5": [
+   {
+    "field": "file.hash.md5",
+    "form": "exact_ci"
+   },
+   {
+    "field": "hash.md5",
+    "form": "exact_ci"
+   },
+   {
+    "field": "process.hash.md5",
+    "form": "exact_ci"
+   },
+   {
+    "field": "md5",
+    "form": "exact_ci"
+   }
+  ],
+  "sha1": [
+   {
+    "field": "file.hash.sha1",
+    "form": "exact_ci"
+   },
+   {
+    "field": "hash.sha1",
+    "form": "exact_ci"
+   },
+   {
+    "field": "process.hash.sha1",
+    "form": "exact_ci"
+   },
+   {
+    "field": "sha1",
+    "form": "exact_ci"
+   }
+  ],
+  "sha256": [
+   {
+    "field": "file.hash.sha256",
+    "form": "exact_ci"
+   },
+   {
+    "field": "hash.sha256",
+    "form": "exact_ci"
+   },
+   {
+    "field": "process.hash.sha256",
+    "form": "exact_ci"
+   },
+   {
+    "field": "sha256",
+    "form": "exact_ci"
+   }
+  ],
+  "url": [
+   {
+    "field": "url.original",
+    "form": "exact_ci"
+   },
+   {
+    "field": "url.full",
+    "form": "exact_ci"
+   }
+  ],
+  "x509_sha1": [
+   {
+    "field": "tls.server.hash.sha1",
+    "form": "exact_ci"
+   },
+   {
+    "field": "tls.server.x509.hash.sha1",
+    "form": "exact_ci"
+   }
+  ],
+  "x509_sha256": [
+   {
+    "field": "tls.server.hash.sha256",
+    "form": "exact_ci"
+   },
+   {
+    "field": "tls.server.x509.hash.sha256",
+    "form": "exact_ci"
+   }
+  ],
+  "program_name": [
+   {
+    "field": "process.name",
+    "form": "exact_ci"
+   },
+   {
+    "field": "process.executable",
+    "form": "basename"
+   },
+   {
+    "field": "Image",
+    "form": "basename"
+   },
+   {
+    "field": "NewProcessName",
+    "form": "basename"
+   },
+   {
+    "field": "winlog.event_data.Image",
+    "form": "basename"
+   },
+   {
+    "field": "winlog.event_data.NewProcessName",
+    "form": "basename"
+   }
+  ]
+ },
+ "alerts": [
+  {
+   "name": "eve-typed",
+   "rule": "net.suricata_alert_stack",
+   "class": {
+    "bool": {
+     "filter": [
+      {
+       "term": {
+        "event.dataset": "suricata.eve"
+       }
+      },
+      {
+       "term": {
+        "suricata.eve.event_type": "alert"
+       }
+      }
+     ]
+    }
+   },
+   "signature": "suricata.eve.alert.signature_id",
+   "label": "suricata.eve.alert.signature",
+   "severity": "event.severity",
+   "source": "source.ip",
+   "destination": "destination.ip",
+   "notes": "Suricata EVE alerts as Filebeat's module and Elastic's integration write them (the module moves the alert severity to event.severity)."
+  },
+  {
+   "name": "eve-datasets",
+   "rule": "net.suricata_alert_stack",
+   "class": {
+    "term": {
+     "event.dataset": "suricata.eve.alert"
+    }
+   },
+   "signature": "suricata.alert.signature_id",
+   "label": "suricata.alert.signature",
+   "severity": "suricata.alert.severity",
+   "source": "source.ip",
+   "destination": "destination.ip",
+   "notes": "Suricata EVE alerts shipped with one dataset per event type."
+  },
+  {
+   "name": "zeek-notice-ecs",
+   "rule": "net.zeek_alert",
+   "class": {
+    "bool": {
+     "should": [
+      {
+       "term": {
+        "event.dataset": "zeek.notice"
+       }
+      },
+      {
+       "term": {
+        "data_stream.dataset": "zeek.notice"
+       }
+      },
+      {
+       "bool": {
+        "filter": [
+         {
+          "term": {
+           "event.provider": "zeek"
+          }
+         },
+         {
+          "term": {
+           "event.dataset": "notice"
+          }
+         }
+        ]
+       }
+      }
+     ],
+     "minimum_should_match": 1
+    }
+   },
+   "signature": "zeek.notice.note",
+   "source": "source.ip",
+   "destination": "destination.ip",
+   "notes": "Zeek notices of the ECS-named shipper shapes."
+  },
+  {
+   "name": "zeek-signatures-ecs",
+   "rule": "net.zeek_alert",
+   "class": {
+    "bool": {
+     "should": [
+      {
+       "term": {
+        "event.dataset": "zeek.signature"
+       }
+      },
+      {
+       "term": {
+        "data_stream.dataset": "zeek.signature"
+       }
+      },
+      {
+       "bool": {
+        "filter": [
+         {
+          "term": {
+           "event.provider": "zeek"
+          }
+         },
+         {
+          "term": {
+           "event.dataset": "signatures"
+          }
+         }
+        ]
+       }
+      }
+     ],
+     "minimum_should_match": 1
+    }
+   },
+   "signature": "rule.id",
+   "label": "rule.description",
+   "source": "source.ip",
+   "destination": "destination.ip",
+   "notes": "Zeek signature matches of the ECS-named shipper shapes."
+  },
+  {
+   "name": "zeek-notice-plain",
+   "rule": "net.zeek_alert",
+   "class": {
+    "bool": {
+     "filter": [
+      {
+       "exists": {
+        "field": "note"
+       }
+      },
+      {
+       "exists": {
+        "field": "msg"
+       }
+      }
+     ]
+    }
+   },
+   "signature": "note",
+   "source": "src",
+   "destination": "dst",
+   "notes": "Plain Zeek JSON notice records (note, msg, src, dst)."
+  }
+ ]
+}
