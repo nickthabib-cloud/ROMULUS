@@ -1,5 +1,6 @@
 """Where ROMULUS finds the content it ships with: the ATT&CK bundles (`attack`), the rule tags (`catalog`), the
-indicator lists (`indicators`), the mention patterns (`mentions`) and the network catalogs (`network`).
+indicator lists (`indicators`), the mention patterns (`mentions`), the network catalogs (`network`) and the question
+engine's questions (`questions`).
 
 A built wheel carries each of these directories inside the package, at `romulus/content/<name>` (the force-include
 table in pyproject.toml). A source checkout or an editable install has them in the repository's `content/<name>`,
@@ -14,7 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-NAMES = ("attack", "catalog", "indicators", "mentions", "network")
+NAMES = ("attack", "catalog", "indicators", "mentions", "network", "questions")
 
 _PACKAGE = Path(__file__).resolve().parent          # romulus/content, in a wheel the parent of the shipped copies
 # the directory the romulus package is imported from: src/ in a checkout, site-packages in a wheel install

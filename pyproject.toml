@@ -47,6 +47,7 @@ packages = ["src/romulus"]
 "content/indicators" = "romulus/content/indicators"
 "content/mentions" = "romulus/content/mentions"
 "content/network" = "romulus/content/network"
+"content/questions" = "romulus/content/questions"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
