@@ -395,9 +395,9 @@ def check_question(raw, family: str, source: str = "") -> Question:
         raise CatalogError(f"{qid}: a judgment view's variants share one key shape (the rule's group key)")
     for v in vs:
         if v.row_select is not None:
-            missing = row_select_fields(v.row_select) - set(v.stack_key)
-            if missing:
-                raise CatalogError(f"{qid}/{v.name}: row_select reads fields outside the stack key")
+            keyed = set(v.stack_key).union(*[set(ck) for ck in v.coarser_keys])
+            if row_select_fields(v.row_select) - keyed:
+                raise CatalogError(f"{qid}/{v.name}: row_select reads fields outside the stack and coarser keys")
     bad = site_values({"variants": variants, "notes": raw.get("notes"), "lane_basis": raw.get("lane_basis")})
     if bad:
         raise CatalogError(f"{qid}: names a site value ({len(bad)} found)")

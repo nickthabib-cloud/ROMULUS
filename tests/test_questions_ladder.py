@@ -1,0 +1,361 @@
+"""The refinement ladder, state by state, against the fake cluster. Budgets are shrunk so each state is reached with
+a few hundred documents; the logic is the same at full size."""
+import json
+
+import pytest
+from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
+
+from romulus.errors import SourceError
+from romulus.questions import budget
+from romulus.questions import ladder as L
+from romulus.questions.catalog import check_question
+from romulus.questions.ladder import Ladder, Part, emit
+from romulus.questions.reader import Reader
+
+IDX = "net-a"
+FLOW = {"term": {"event.dataset": "flow"}}
+
+
+@pytest.fixture(autouse=True)
+def small_budgets(monkeypatch):
+    for name, value in {"FETCH_CEILING": 20, "PROBE_PAGE": 11, "PROBE_FIT": 10, "REFINE_ROWS": 60,
+                        "STREAM_CEILING": 50, "ROW_ANSWER": 3, "BROAD_TOP": 4}.items():
+        monkeypatch.setattr(budget, name, value)
+    monkeypatch.setattr(L, "LOCATOR_PAGE", 7)
+
+
+def question(qid="net.port_scan/t", rule="net.port_scan", kind="view", strong=False, min_count=1, measure=None,
+             judgment=False, **variant):
+    v = {"name": "eve", "class": FLOW, "ask": {"exists": {"field": "source.ip"}}, "stack_key": ["source.ip"],
+         "required_fields": ["source.ip"], "host_field": "source.ip"}
+    v.update(variant)
+    raw = {"id": qid, "rules": [rule], "kind": kind, "strong": strong, "variants": [v], "judgment": judgment}
+    if kind == "view":
+        raw["min_count"] = min_count
+        if measure:
+            raw["measure"] = measure
+    return check_question(raw, "network")
+
+
+def flow(i, t, **f):
+    d = {"_id": f"SENTINEL_{i}", "@timestamp": t, "event.dataset": "flow"}
+    d.update({k.replace("__", "."): v for k, v in f.items()})
+    return d
+
+
+def run(docs, q, *, es=None, history=None, parts=1, fail=None, extra_index=None, target=IDX):
+    es = es or FakeES({IDX: docs, **(extra_index or {})}, fail=fail)
+    hb = budget.HuntBudget()
+    lad = Ladder(Reader(es, hb), hb, *WINDOW)
+    v = q.variants[0]
+    fields = tuple(dict.fromkeys(["@timestamp", "source.ip", *v.stack_key]))
+    p = Part(question=q, variant=v, target=target, contract=contract(IDX), host_field="source.ip", parts=parts,
+             history=history, fields=fields)
+    sink = Sink()
+    outcomes = lad.run_question([p])
+    for o in outcomes:
+        emit(o, sink, WINDOW)
+    return outcomes[0], sink, es, hb
+
+
+def only_entry(sink):
+    assert len(sink.entries) == 1, list(sink.entries)
+    return next(iter(sink.entries.values()))
+
+
+def assert_no_values_in_steps(sink):
+    assert "SENTINEL" not in json.dumps([r.steps for r in sink.runs], default=str)
+
+
+def window_clamped(body):
+    q = body["query"]
+    return any(c.get("range", {}).get("@timestamp", {}).get("gte") == WINDOW[0].isoformat()
+               for c in q.get("bool", {}).get("filter", []))
+
+
+# ---- states ------------------------------------------------------------------------------------------------------
+def test_small_answer_cites_every_record_within_the_window():
+    docs = [flow(i, T(i), source__ip=f"10.0.0.{i % 3}") for i in range(10)]
+    docs += [flow(100 + i, T(0, hour=9), source__ip="10.0.0.1") for i in range(5)]       # before the window
+    docs += [flow(200 + i, T(30), destination__ip="x") for i in range(2)]                 # no source: U
+    o, sink, es, _ = run(docs, question(kind="ask"))
+    run_ = sink.runs[0]
+    assert (run_.state, run_.n, run_.u) == ("small", 10, 2)
+    e = only_entry(sink)
+    assert e.kind == "answer" and e.n == 10 and e.n_cited == 10 and e.complete
+    assert len(sink.locs[e.key]) == 10 and sink.pages == [7, 3]
+    assert sum(r.count for r in e.rows) == 10 and all(len(r.exemplars) <= 5 for r in e.rows)
+    assert sink.order.index(("entry", e.key)) < sink.order.index(("run", run_.question_id, IDX))
+    for kind, _t, body in es.log:
+        if kind in ("search", "fetch"):
+            assert window_clamped(body)
+        if kind == "fetch":
+            assert body["_source"] and "docvalue_fields" not in body
+    assert es.pits_open == es.pits_closed
+    assert_no_values_in_steps(sink)
+
+
+def test_zero_is_a_negative_only_when_nothing_is_unjudgeable():
+    docs = [flow(i, T(i), destination__ip="x", source__ip="10.0.0.1") for i in range(3)]
+    q = question(kind="ask", ask={"term": {"destination.port": 445}}, required_fields=["destination.port"])
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.state == "unresolved" and r.n == 0 and r.u == 3 and not sink.entries
+    docs = [flow(i, T(i), destination__port=80, source__ip="10.0.0.1") for i in range(3)]
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert (r.state, r.n, r.u) == ("small", 0, 0) and not sink.entries
+
+
+def test_stack_selected_by_the_row_measure():
+    docs = [flow(i, T(i % 60), source__ip=f"10.0.0.{i % 6}", destination__port=i % 4) for i in range(60)]
+    docs += [flow(100 + i, T(i), source__ip="10.9.9.9", destination__port=1000 + i) for i in range(20)]
+    q = question(min_count=20, measure={"type": "distinct", "field": "destination.port"})
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.state == "stack_selected" and r.n == 80
+    e = only_entry(sink)
+    assert e.n == 20 and e.n_cited == 20 and [row.key for row in e.rows] == [{"source.ip": "10.9.9.9"}]
+    assert any(s.get("step") == "threshold" and s["asked_at"] == 19 for s in r.steps)
+
+
+def test_refined_by_a_coarser_key():
+    docs = [flow(i, T(i % 60), source__ip=f"10.0.0.{i}", proc="good" if i >= 3 else "evil") for i in range(30)]
+    q = question(kind="ask", stack_key=["source.ip"], coarser_keys=[["proc"]],
+                 row_select=["eq", "proc", "EVIL"])
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.state == "refined:coarser_keys"
+    assert r.steps[0]["fits"] is False and r.counters.rows_read == 11 + 2
+    e = only_entry(sink)
+    assert e.n_cited == 3
+
+
+def test_refined_by_doubling_the_view_threshold():
+    docs = []
+    for s in range(5):
+        docs += [flow(f"{s}-{i}", T(i % 60), source__ip=f"10.0.0.{s}") for i in range(8 + 2 * s)]
+    q = question(min_count=2)
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.state == "refined:min_count"
+    step = next(s for s in r.steps if s.get("step") == "min_count")
+    assert step["min_count"] == 16 and step["S"] == 16
+    assert only_entry(sink).n_cited == 16
+
+
+def test_exclude_known_needs_history_before_the_window():
+    docs = [flow(i, T(i % 60), source__ip=f"10.0.0.{i % 12}", image="known") for i in range(40)]
+    docs += [flow(100 + i, T(i), source__ip="10.0.0.1", image="new") for i in range(3)]
+    docs += [flow(200 + i, T(i, hour=9), source__ip="10.0.0.1", image="known") for i in range(4)]
+    q = question(kind="ask", history_key=["image"])
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.state == "broad" and {"step": "exclude_known", "skipped": "no history before the window"} in r.steps
+    _o, sink, _es, _ = run(docs, q, history=(WINDOW[0].replace(hour=8), WINDOW[0]))
+    r = sink.runs[0]
+    assert r.state == "refined:exclude_known"
+    assert only_entry(sink).n_cited == 3
+
+
+def test_fleet_rarity_keeps_values_seen_on_few_hosts():
+    docs = []
+    for h in range(8):
+        docs += [flow(f"{h}-{i}", T(i), source__ip=f"10.0.0.{h}", tool="common", dst=f"d{h}-{i}") for i in range(4)]
+    docs += [flow("rare", T(50), source__ip="10.0.0.1", tool="rare", dst="dz")]
+    q = question(kind="ask", stack_key=["dst"], rarity_key=["tool"])
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.state == "refined:fleet_rarity"
+    assert only_entry(sink).n_cited == 1
+
+
+def test_judgment_rows_reproduce_and_bound_exemplars():
+    docs = []
+    for s in range(2):
+        docs += [flow(f"{s}-{i}", T(i % 60), source__ip=f"10.0.0.{s}", destination__port=i) for i in range(30)]
+    docs += [flow(f"q-{i}", T(i), source__ip="10.0.0.9", destination__port=1) for i in range(5)]
+    q = question(min_count=25, measure={"type": "distinct", "field": "destination.port"}, judgment=True)
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.state == "rows_judged"
+    e = only_entry(sink)
+    assert e.kind == "rows" and not e.complete and e.n == 60
+    assert len(e.rows) == 2 and all(row.count == 30 for row in e.rows)
+    assert all(row.measure == {"type": "distinct", "field": "destination.port", "value": 30, "approximate": True}
+               for row in e.rows)
+    per = budget.exemplars_per_row(2)
+    assert all(len(row.exemplars) == per for row in e.rows) and e.n_cited == 2 * per
+    assert all(len(ex.fields) <= 40 for row in e.rows for ex in row.exemplars)
+    es = FakeES({IDX: docs})
+    for row in e.rows:                                   # each row's query re-counts to its count
+        assert es.search(IDX, {"size": 0, "track_total_hits": True, "timeout": budget.TIMEOUT,
+                               "query": row.query})["hits"]["total"]["value"] == row.count
+        assert row.first_ts is not None and row.hosts
+
+
+def test_a_row_that_does_not_reproduce_is_not_an_answer():
+    docs = [flow(f"m-{i}", T(i), source__ip="10.0.0.1", destination__port=i) for i in range(30)]
+    docs += [flow(f"n-{i}", T(i), source__ip="10.0.0.2", destination__port=i) for i in range(30)]
+
+    def recount_differs(kind, target, body):
+        if kind == "search" and "first" in (body.get("aggs") or {}) and "10.0.0.2" in json.dumps(body["query"]):
+            return {"timed_out": False, "_shards": {"failed": 0}, "hits": {"total": {"value": 31, "relation": "eq"}},
+                    "aggregations": {}}
+        return None
+    q = question(min_count=25, measure={"type": "distinct", "field": "destination.port"}, judgment=True)
+    o, sink, _es, _ = run(docs, q, fail=recount_differs)
+    assert o.state == "rows_judged" and [r.key["source.ip"] for r in o.rows] == ["10.0.0.1"]
+    assert any("did not re-count" in n for n in o.notes)
+
+
+def test_broad_entry_when_refinement_cannot_reach_the_ceiling():
+    docs = [flow(i, T(i % 60), source__ip=f"10.0.0.{i % 30}") for i in range(90)]
+    q = question(kind="ask")
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.state == "broad"
+    e = only_entry(sink)
+    assert e.kind == "broad" and not e.complete and e.n == 90 and e.n_cited == 0 and e.key not in sink.locs
+    assert len(e.rows) == min(budget.BROAD_TOP, budget.ROW_ANSWER) and e.rows_total == 11
+    assert all(row.query and not row.exemplars for row in e.rows)
+
+
+def test_strong_question_streams_every_match_within_the_ceiling():
+    docs = [flow(i, T(i % 60), source__ip=f"10.0.0.{i % 30}") for i in range(45)]
+    _o, sink, _es, hb = run(docs, question(kind="ask", strong=True, rule="net.c2_default_certificate"))
+    r = sink.runs[0]
+    assert r.state == "stream_complete" and r.counters.stream_records == 45 and hb.stream == 45
+    e = only_entry(sink)
+    assert e.kind == "stream" and e.complete and e.n_cited == 45 and e.strong and e.lane == "lead"
+    assert L.STRONG_NOTE in e.notes
+
+
+def test_strong_stream_past_the_ceiling_says_what_was_not_reached():
+    docs = [flow(i, T(i % 60), source__ip=f"10.0.0.{i % 30}") for i in range(80)]
+    _o, sink, _es, _ = run(docs, question(kind="ask", strong=True, rule="net.c2_default_certificate"))
+    r = sink.runs[0]
+    assert r.state == "stream_partial" and "30 narrow matches were not reached" in r.reason
+    e = only_entry(sink)
+    assert not e.complete and e.n == 80 and e.n_cited == 50 and all(row.query is None for row in e.rows)
+
+
+SWEEP = dict(qid="net.horizontal_sweep/strong-tcp", rule="net.horizontal_sweep", strong=True, judgment=True,
+             min_count=64, measure={"type": "distinct", "field": "destination.ip"},
+             stack_key=["source.ip", "destination.port"], ask={"term": {"network.transport": "tcp"}},
+             required_fields=["network.transport"])
+
+
+def sweep_docs(src, n, port=445, start=0, prefix="10.1"):
+    return [flow(f"{src}-{port}-{i}", T((start + i) % 60, i % 60), source__ip=src, destination__ip=f"{prefix}.{i // 250}.{i % 250}",
+                 destination__port=port, network__transport="tcp") for i in range(n)]
+
+
+def test_strong_sweep_answers_with_bounded_rows_not_a_stream():
+    docs = sweep_docs("10.0.0.5", 400) + sweep_docs("10.0.0.6", 70, port=22) + sweep_docs("10.0.0.7", 30)
+    o, sink, _es, hb = run(docs, question(**SWEEP))
+    r = sink.runs[0]
+    assert r.state == "rows_judged" and r.n == 500 and r.counters.stream_records == 0 and hb.stream == 0
+    e = only_entry(sink)
+    assert e.kind == "rows" and e.strong and not e.complete and e.n == 470
+    assert {tuple(row.key.values()) for row in e.rows} == {("10.0.0.5", 445), ("10.0.0.6", 22)}
+    assert e.n_cited <= budget.FETCH_CEILING and L.STRONG_NOTE in e.notes
+    # the rows do not grow with the sweep's sessions
+    more = docs + sweep_docs("10.0.0.5", 4000, prefix="10.2")
+    _o, sink2, _es, _ = run(more, question(**SWEEP))
+    e2 = only_entry(sink2)
+    assert len(e2.rows) == 2 and e2.n_cited == e.n_cited
+
+
+def test_strong_sweep_with_nothing_at_its_threshold_has_no_entry():
+    docs = sweep_docs("10.0.0.5", 60) + sweep_docs("10.0.0.6", 50)
+    _o, sink, _es, _ = run(docs, question(**SWEEP))
+    assert sink.runs[0].state == "stack_selected" and not sink.entries
+
+
+def test_strong_sweep_falls_back_to_a_stream_when_too_many_rows_qualify():
+    docs = []
+    for s in range(4):                                   # 4 rows at the threshold, more than the 3-row answer
+        docs += sweep_docs(f"10.0.0.{s}", 64, port=s + 1)
+    _o, sink, _es, _ = run(docs, question(**SWEEP))
+    r = sink.runs[0]
+    assert r.state == "stream_partial" and only_entry(sink).kind == "stream"
+
+
+def test_shared_threshold_and_completion_across_sources():
+    # one sweep split across two sensors: 40 destinations seen by each (64 together)
+    a = sweep_docs("10.0.0.5", 40)
+    b = [dict(d, _id=d["_id"] + "b") for d in sweep_docs("10.0.0.5", 64)[24:]]
+    b += [dict(d, _id=d["_id"] + "c") for d in sweep_docs("10.0.0.8", 20)]
+    es = FakeES({"net-a": a, "net-b": b})
+    q = question(**SWEEP)
+    hb = budget.HuntBudget()
+    lad = Ladder(Reader(es, hb), hb, *WINDOW)
+    parts = [Part(question=q, variant=q.variants[0], target=t, contract=contract(t), host_field="source.ip", parts=2,
+                  fields=("@timestamp", "source.ip", "destination.port")) for t in ("net-a", "net-b")]
+    outs = lad.run_question(parts)
+    assert [o.state for o in outs] == ["rows_judged", "rows_judged"]
+    assert all(o.selected_keys == [("10.0.0.5", 445)] for o in outs)
+    # alone each sensor holds 40 < ceil(0.95 x 64): only the shared threshold ceil(0.95 x 32) selects them
+    assert any(s.get("asked_at") == 31 for s in outs[0].steps)
+    # a key selected on one source only gets its rows from the other
+    a2 = sweep_docs("10.0.0.5", 40)
+    b2 = [dict(d, _id=f"{d['_id']}b{k}") for k in range(3) for d in sweep_docs("10.0.0.5", 10)]
+    es = FakeES({"net-a": a2, "net-b": b2})
+    hb = budget.HuntBudget()
+    lad = Ladder(Reader(es, hb), hb, *WINDOW)
+    outs = lad.run_question([Part(question=q, variant=q.variants[0], target=t, contract=contract(t),
+                                  host_field="source.ip", parts=2, fields=("@timestamp", "source.ip"))
+                             for t in ("net-a", "net-b")])
+    assert outs[0].state == "rows_judged" and outs[1].state == "stack_selected"
+    assert outs[1].kind == "rows" and [r.count for r in outs[1].rows] == [30]
+    assert any("selected on another source" in n for n in outs[1].notes)
+
+
+# ---- failures ----------------------------------------------------------------------------------------------------
+def timed_out(kind, target, body):
+    return {"timed_out": True, "_shards": {"failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}}}
+
+
+def test_a_timeout_is_unresolved_never_zero():
+    docs = [flow(i, T(i), source__ip="10.0.0.1") for i in range(3)]
+    _o, sink, es, _ = run(docs, question(kind="ask"), fail=timed_out)
+    r = sink.runs[0]
+    assert r.state == "unresolved" and r.n is None and r.reason == "timed out" and not sink.entries
+    assert sum(1 for k, *_ in es.log if k == "search") == 1          # no retry
+
+
+@pytest.mark.parametrize("status,state", [(400, "not_askable"), (503, "unresolved"), (500, "unresolved")])
+def test_request_errors(status, state):
+    def fail(kind, target, body):
+        raise SourceError(f"HTTP {status} secret-value", status=status)
+    docs = [flow(i, T(i), source__ip="10.0.0.1") for i in range(3)]
+    _o, sink, _es, _ = run(docs, question(kind="ask"), fail=fail)
+    r = sink.runs[0]
+    assert r.state == state and "secret-value" not in (r.reason or "") and not sink.entries
+
+
+def test_a_failed_fetch_leaves_no_entry_and_no_locators():
+    def fail(kind, target, body):
+        return SourceError("lost", status=502) if kind == "fetch" else None
+    docs = [flow(i, T(i), source__ip="10.0.0.1") for i in range(3)]
+    _o, sink, es, _ = run(docs, question(kind="ask"), fail=fail)
+    assert sink.runs[0].state == "unresolved" and not sink.entries and not sink.locs
+    assert es.pits_open == es.pits_closed
+
+
+def test_a_shard_failure_is_unresolved():
+    def fail(kind, target, body):
+        return {"timed_out": False, "_shards": {"failed": 1}, "hits": {"total": {"value": 5, "relation": "eq"}}}
+    _o, sink, _es, _ = run([flow(1, T(1), source__ip="x")], question(kind="ask"), fail=fail)
+    assert sink.runs[0].state == "unresolved" and sink.runs[0].reason == "shard failure"
+
+
+def test_hunt_fetch_cap_makes_the_answer_unresolved():
+    docs = [flow(i, T(i), source__ip="10.0.0.1") for i in range(5)]
+    es = FakeES({IDX: docs})
+    hb = budget.HuntBudget(fetched=budget.HUNT_FETCH)
+    lad = Ladder(Reader(es, hb), hb, *WINDOW)
+    q = question(kind="ask")
+    o = lad.ask(Part(question=q, variant=q.variants[0], target=IDX, contract=contract(IDX), host_field="source.ip"))
+    assert o.state == "unresolved" and "hunt cap reached" in o.reason
