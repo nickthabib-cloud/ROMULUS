@@ -27,6 +27,17 @@
   <span>Page limit: 100. {% if next_url %}More runs follow.{% else %}No more runs after this page.{% endif %}</span>
   <span class="links">{% if first_url %}<a class="btn ghost sm" href="{{ first_url }}">← First page</a>{% endif %}{% if next_url %}<a class="btn ghost sm" href="{{ next_url }}">Next runs →</a>{% endif %}</span>
 </div>
+{% if deferred_total %}
+<section class="panel">
+  <div class="panel-head"><h2>Not assessed in this engine yet ({{ deferred_total }})</h2></div>
+  <div class="panel-body">
+  <p class="help small">{{ deferred_label }}.</p>
+  <div class="table-wrap"><table class="grid"><thead><tr><th>Question</th><th>Rules</th><th>Source</th><th>Reason</th></tr></thead><tbody>
+  {% for d in deferred %}<tr><td class="mono small">{{ d.question_id }}</td><td class="mono small">{{ d.rule_ids | join(', ') }}</td><td class="mono small">{{ d.target }}</td><td class="small">{{ d.reason }}</td></tr>{% endfor %}
+  </tbody></table></div>
+  </div>
+</section>
+{% endif %}
 {% if not_askable_total %}
 <section class="panel">
   <div class="panel-head"><h2>Not askable at orient ({{ not_askable_total }})</h2></div>

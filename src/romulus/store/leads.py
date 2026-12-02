@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from itertools import islice
 from typing import Any
 
-from sqlalchemy import Engine, delete, func, select, tuple_
+from sqlalchemy import Engine, delete, func, or_, select, tuple_
 from sqlalchemy.dialects.sqlite import insert
 
 from romulus.store import schema as t
@@ -260,6 +260,36 @@ class LeadStore:
         with self.engine.connect() as c:
             return {str(kind): int(n) for kind, n in c.execute(
                 select(e.c.kind, func.count()).where(e.c.hunt_id == hunt_id).group_by(e.c.kind).order_by(e.c.kind))}
+
+    @staticmethod
+    def _undone(prefixes: tuple[str, ...]):
+        q = t.question_run
+        return or_(q.c.reason.is_(None), q.c.reason == "",
+                   *(q.c.reason.startswith(prefix, autoescape=True) for prefix in prefixes))
+
+    def not_asked_split(self, hunt_id: str, undone_prefixes: tuple[str, ...]) -> tuple[int, int]:
+        """(not_asked runs left undone: reason missing or starting with one of `undone_prefixes`, the other
+        not_asked runs)."""
+        q = t.question_run
+        base = select(func.count()).select_from(q).where(q.c.hunt_id == hunt_id, q.c.state == "not_asked")
+        with self.engine.connect() as c:
+            total = int(c.execute(base).scalar_one())
+            undone = int(c.execute(base.where(self._undone(undone_prefixes))).scalar_one())
+        return undone, total - undone
+
+    def deferred_runs(self, hunt_id: str, undone_prefixes: tuple[str, ...], *, limit: int = 1_000) -> list[dict]:
+        """The not_asked runs that are not undone work (see `not_asked_split`), in recorded order."""
+        q = t.question_run
+        with self.engine.connect() as c:
+            return [dict(row) for row in c.execute(
+                select(q).where(q.c.hunt_id == hunt_id, q.c.state == "not_asked", ~self._undone(undone_prefixes))
+                .order_by(q.c.seq).limit(limit)).mappings()]
+
+    def partial_view_count(self, hunt_id: str) -> int:
+        v = t.view_result
+        with self.engine.connect() as c:
+            return int(c.execute(select(func.count()).select_from(v).where(
+                v.c.hunt_id == hunt_id, v.c.partial.is_(True))).scalar_one())
 
     def question_runs(self, hunt_id: str, *, after_seq: int = -1, limit: int = 100,
                       states: tuple[str, ...] = ()) -> list[dict]:

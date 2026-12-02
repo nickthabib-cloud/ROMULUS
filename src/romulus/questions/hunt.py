@@ -19,6 +19,7 @@ from romulus.questions.pin import (
     ENGINE_VERSION,
     STAGES_NOT_RUN,
     SUMMARY_ACTION,
+    UNDONE_REASON_PREFIXES,
     is_question_hunt,
 )
 from romulus.store.leads import LeadStore, plain
@@ -37,9 +38,10 @@ __all__ = [
     "run_question_hunt",
     "status_text",
 ]
-# question states that leave the hunt partial: an answer cut at a cap, a question that could not be answered, and one
-# a hunt cap left unasked
-PARTIAL_STATES = ("stream_partial", "unresolved", "not_asked")
+# question states that leave the hunt partial: an answer cut at its stream cap and a question that could not be
+# answered. A `not_asked` run leaves it partial only when a hunt cap or a stop left it unasked (pin.UNDONE_REASON_
+# PREFIXES); a question this engine does not ask yet (a catalog deferral) is listed as not assessed, not partial.
+PARTIAL_STATES = ("stream_partial", "unresolved")
 AGENT_REFUSED = ("the question engine runs without the AI agent: start the hunt without --agent (or use the default "
                  "engine for an agent hunt)")
 
@@ -112,7 +114,10 @@ def create_question_hunt(s: Settings, start: datetime, end: datetime, created_by
     return hid
 
 
-def _partial_reasons(summary: dict, states: dict[str, int], stopped: str | None) -> list[str]:
+def _partial_reasons(summary: dict, states: dict[str, int], stopped: str | None, *, undone: int = 0,
+                     cut_views: int = 0) -> list[str]:
+    """Why the hunt is partial (empty: it is not). `undone`: not_asked runs a cap or a stop left unasked;
+    `cut_views`: network views cut at their row limit."""
     reasons = []
     if stopped:
         reasons.append(f"stopped by an analyst ({stopped}); resuming the hunt asks every question again")
@@ -127,6 +132,10 @@ def _partial_reasons(summary: dict, states: dict[str, int], stopped: str | None)
     for state in PARTIAL_STATES:
         if states.get(state):
             reasons.append(f"{states[state]} question(s) {state.replace('_', ' ')}")
+    if undone:
+        reasons.append(f"{undone} question(s) not asked: a hunt cap or a stop left them unasked")
+    if cut_views:
+        reasons.append(f"{cut_views} network view(s) cut at their row limit")
     # the engine's own words for why its run was partial, after the counts (repeats left out)
     reasons += [item for item in engine_reasons if item not in reasons and (not stopped or stopped not in item)]
     return reasons
@@ -202,7 +211,9 @@ def run_question_hunt(s: Settings, hunt_id: str, *, claimed_owner: str | None = 
         raise
     board_counts = board.finish()
     totals = store.question_totals(hunt_id)
-    reasons = _partial_reasons(summary, totals["states"], stopped)
+    undone, _deferred = store.not_asked_split(hunt_id, UNDONE_REASON_PREFIXES)
+    reasons = _partial_reasons(summary, totals["states"], stopped, undone=undone,
+                               cut_views=store.partial_view_count(hunt_id))
     state = "partial" if reasons else "completed_within_scope"
     result = "leads_only" if board_counts["entries"] else "no_qualifying_observation_in_assessed_scope"
     repo.audit("system", SUMMARY_ACTION, hunt_id, {

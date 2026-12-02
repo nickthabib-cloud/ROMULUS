@@ -11,7 +11,13 @@ from __future__ import annotations
 
 import json
 
-from romulus.questions.pin import ORIENT_ACTION, STAGES_NOT_RUN, SUMMARY_ACTION
+from romulus.questions.pin import (
+    NOT_ASSESSED_YET,
+    ORIENT_ACTION,
+    STAGES_NOT_RUN,
+    SUMMARY_ACTION,
+    UNDONE_REASON_PREFIXES,
+)
 from romulus.store.leads import COUNTER_FIELDS, LeadStore, plain
 
 # what the manifest carries (the web pages show every entry, row, exemplar and locator)
@@ -39,6 +45,9 @@ MENTION_NOTE = "a mention: the tool is named in text a record contains; it is no
 COVERAGE_MEANING = ("N counts documents matching the question in the window (documents, not events: a duplicate "
                     "shipper can count one event twice); U counts documents the question cannot judge. A question "
                     "that is broad, unresolved, not askable or not asked is not a negative")
+NOT_ASSESSED_YET_LABEL = ("Not assessed in this engine yet: questions the engine does not ask yet (they need pivot "
+                          "questions or history, or their question is not written yet). Their behaviour was not "
+                          "searched by this hunt; that is not a negative")
 VIEWS_LABEL = ("Network views: rows to look at, never a negative. A view cut at its row limit is partial")
 NOT_RUN_NOTE = ("The question engine does not run these stages, so this report has nothing from them: "
                 + ", ".join(STAGES_NOT_RUN))
@@ -156,11 +165,21 @@ def lead_board(repo, hunt_id: str) -> dict:
     }
 
 
-def _not_askable(orient: dict) -> tuple[list, int]:
-    items = orient.get("not_askable") if isinstance(orient, dict) else None
-    if not isinstance(items, list):
+def not_askable_at_orient(orient: dict) -> tuple[list, int]:
+    """Orient's list of questions it could not ask (as much as it recorded) and how many there were."""
+    if not isinstance(orient, dict):
         return [], 0
-    return items[:MANIFEST_NOT_ASKABLE], len(items)
+    items = orient.get("not_askable_runs")
+    if not isinstance(items, list):
+        items = orient.get("not_askable") if isinstance(orient.get("not_askable"), list) else []
+    total = orient.get("not_askable")
+    total = total if isinstance(total, int) and not isinstance(total, bool) else len(items)
+    return items[:MANIFEST_NOT_ASKABLE], max(total, len(items))
+
+
+def deferred_view(run: dict) -> dict:
+    return {"question_id": run["question_id"], "rule_ids": run["rule_ids"] or [], "target": run["target"],
+            "family": run["family"], "reason": run["reason"], "status": NOT_ASSESSED_YET}
 
 
 def question_coverage(repo, hunt_id: str) -> dict:
@@ -168,8 +187,15 @@ def question_coverage(repo, hunt_id: str) -> dict:
     totals = store.question_totals(hunt_id)
     runs = store.question_runs(hunt_id, limit=MANIFEST_QUESTION_RUNS)
     orient_audit = repo.latest_audit(hunt_id, ORIENT_ACTION)
-    not_askable, not_askable_total = _not_askable((orient_audit or {}).get("detail") or {})
+    not_askable, not_askable_total = not_askable_at_orient((orient_audit or {}).get("detail") or {})
+    undone, deferred = store.not_asked_split(hunt_id, UNDONE_REASON_PREFIXES)
     return {
+        # questions this engine does not ask yet (catalog deferrals): not assessed, never a negative, and not a
+        # reason the hunt is partial
+        "not_assessed_yet": [deferred_view(run) for run in store.deferred_runs(
+            hunt_id, UNDONE_REASON_PREFIXES, limit=MANIFEST_NOT_ASKABLE)],
+        "not_assessed_yet_total": deferred, "not_assessed_yet_label": NOT_ASSESSED_YET_LABEL,
+        "not_asked_undone": undone,
         "meaning": COVERAGE_MEANING, "total": totals["questions"], "states": totals["states"],
         "families": totals["families"], "shown": len(runs), "stages_not_run": list(STAGES_NOT_RUN),
         "not_run_note": NOT_RUN_NOTE,

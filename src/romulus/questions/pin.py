@@ -16,3 +16,17 @@ def is_question_hunt(hunt: dict | None) -> bool:
 
 def is_question_manifest(hunt_manifest: dict | None) -> bool:
     return ((hunt_manifest or {}).get("engine") or {}).get("name") == ENGINE_NAME
+
+
+# A `not_asked` question run is either work this hunt left undone (a hunt cap was reached, or the run was stopped:
+# the hunt is partial) or a question this engine does not ask yet (a catalog deferral: it needs pivot questions or
+# history, its question is not written yet, ...): listed as not assessed in this engine yet, never a reason for
+# partial on its own. The engine marks the first kind by these reason prefixes; a not_asked run without a reason is
+# counted as undone work.
+UNDONE_REASON_PREFIXES = ("hunt cap reached", "stopped:")
+NOT_ASSESSED_YET = "not assessed in this engine yet"
+
+
+def is_deferral(state: str | None, reason: str | None) -> bool:
+    """Whether a question run is a question this engine does not ask yet (not work the hunt left undone)."""
+    return state == "not_asked" and bool(reason) and not str(reason).startswith(UNDONE_REASON_PREFIXES)

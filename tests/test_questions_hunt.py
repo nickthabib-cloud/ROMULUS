@@ -68,7 +68,7 @@ def _entry(key: str, kind: str = "answer") -> LeadEntry:
                      strong=False, n=2, n_cited=2, entities={"host": ("web01",)}, first_ts=START)
 
 
-def _answering(states=("small",), summary=None, keys=("e1",), calls=None):
+def _answering(states=("small",), summary=None, keys=("e1",), calls=None, reasons=None, cut_view=False):
     def run(client, manifest, targets, contracts, window, sink, *, stop_check=None, heartbeat=None):
         if calls is not None:
             calls.append({"targets": targets, "window": window, "engine": manifest["engine"],
@@ -80,9 +80,11 @@ def _answering(states=("small",), summary=None, keys=("e1",), calls=None):
             sink.locators(key, (Locator("idx", f"{key}-{i}", START) for i in range(3)))
         for number, state in enumerate(states):
             sink.question_run(QuestionRun(f"q{number}", ("r",), "idx", "network", False, state, n=3, u=0,
-                                          reason=None if state == "small" else "too broad",
+                                          reason=(reasons or {}).get(state, None if state == "small" else
+                                                                     "too broad"),
                                           counters=Counters(requests=1, rows_read=2)))
-        sink.view(ViewResult("talkers", "idx", "Talkers", rows=(), rows_total=0, partial=False))
+        sink.view(ViewResult("talkers", "idx", "Talkers", rows=(), rows_total=500 if cut_view else 0,
+                             partial=cut_view))
         return dict(summary or {"questions": len(states)})
     return run
 
@@ -131,12 +133,13 @@ def test_a_run_that_answers_every_question_completes_with_a_ranked_board(env, mo
 
 @pytest.mark.parametrize("states, summary, reason", [
     (("small", "unresolved"), None, "1 question(s) unresolved"),
-    (("small", "not_asked", "not_asked"), None, "2 question(s) not asked"),
+    (("small", "not_asked", "not_asked"), None, "2 question(s) not asked: a hunt cap or a stop left them"),
     (("stream_partial",), None, "1 question(s) stream partial"),
     (("small",), {"caps_reached": ["stream_records"]}, "hunt cap reached: stream_records"),
 ])
 def test_a_run_with_anything_unanswered_is_partial_and_says_why(env, monkeypatch, states, summary, reason):
-    _engine(monkeypatch, _answering(states=states, summary=summary))
+    _engine(monkeypatch, _answering(states=states, summary=summary,
+                                    reasons={"not_asked": "hunt cap reached: questions"}))
     hid = qhunt.create_question_hunt(env.settings, START, END, created_by="t")
     result = qhunt.run_question_hunt(env.settings, hid)
     assert result["execution_state"] == "partial"
@@ -283,3 +286,60 @@ def test_an_engine_that_returns_on_a_stop_leaves_the_hunt_partial_with_the_stop_
     assert result["execution_state"] == "partial" and result["stopped"]
     assert "stopped before the mentions" in env.repo.get_hunt(hid)["stop_reason"]
     assert env.repo.latest_stop(hid)["state"] == "honored"
+
+
+def test_a_question_hunt_runs_the_real_engine_end_to_end_on_a_fake_cluster(env, monkeypatch):
+    """The real engine, through the lead board into the store and the report: ranked entries with their locators,
+    every question run recorded, catalog deferrals listed as not assessed (never a reason for partial)."""
+    from romulus.report.manifest import build_manifest
+    from romulus.report.markdown import render
+    from tests.questions_fake import WINDOW, FakeES
+    from tests.test_questions_engine import hunt_docs
+    docs, contracts = hunt_docs()
+
+    class Resolving(_Client):
+        def resolve(self, _pattern):
+            return sorted(docs)
+    monkeypatch.setattr(hunt_run, "ElasticClient", Resolving)
+    monkeypatch.setattr(es_module, "ElasticClient", Resolving)
+    hid = qhunt.create_question_hunt(env.settings, *WINDOW, created_by="t")
+    monkeypatch.setattr(es_module, "ElasticClient", lambda _s: FakeES(docs))
+    monkeypatch.setattr(hunt_run, "_contracts", lambda *_a, **_k: contracts)
+    result = qhunt.run_question_hunt(env.settings, hid)
+    store = LeadStore(env.repo.engine)
+    states = result["questions"]["states"]
+    assert result["board"]["entries"] > 0 and result["board"]["locators"] > 0
+    assert store.entry(hid, rank=1) is not None and states.get("not_asked")
+    sweep = store.entry(hid, entry_key="net.horizontal_sweep/strong-tcp/arkime|sess-1,sess-2|answer")
+    assert sweep is not None and sweep["n_cited"] == 80 and sweep["entities"]
+    assert store.locator_count(hid, sweep["entry_key"]) == 80
+    undone, deferred = store.not_asked_split(hid, qhunt.UNDONE_REASON_PREFIXES)
+    assert undone == 0 and deferred == states["not_asked"]
+    # deferrals alone never make the hunt partial; anything left partial says why
+    expected = "partial" if (states.get("unresolved") or states.get("stream_partial")
+                             or store.partial_view_count(hid)) else "completed_within_scope"
+    assert result["execution_state"] == expected
+    assert not any("not asked" in reason for reason in result["partial_reasons"])
+    m = build_manifest(env.repo, hid, "test")
+    m["revision"] = {"number": 1, "id": f"{hid}-r1", "supersedes": None}
+    coverage = m["question_coverage"]
+    assert coverage["not_assessed_yet_total"] == deferred and coverage["not_asked_undone"] == 0
+    assert m["lead_board"]["entries"][0]["rank"] == 1 and m["integrity"]["finalizable"]
+    assert "Not assessed in this engine yet" in render(m)
+
+
+def test_questions_the_engine_does_not_ask_yet_never_make_the_hunt_partial(env, monkeypatch):
+    _engine(monkeypatch, _answering(states=("small", "not_asked", "not_asked"),
+                                    reasons={"not_asked": "needs pivot questions"}))
+    hid = qhunt.create_question_hunt(env.settings, START, END, created_by="t")
+    assert qhunt.run_question_hunt(env.settings, hid)["execution_state"] == "completed_within_scope"
+    assert LeadStore(env.repo.engine).not_asked_split(hid, qhunt.UNDONE_REASON_PREFIXES) == (0, 2)
+
+
+def test_a_not_asked_run_with_no_reason_and_a_cut_view_each_leave_the_hunt_partial(env, monkeypatch):
+    _engine(monkeypatch, _answering(states=("not_asked",), reasons={"not_asked": None}, cut_view=True))
+    hid = qhunt.create_question_hunt(env.settings, START, END, created_by="t")
+    result = qhunt.run_question_hunt(env.settings, hid)
+    assert result["execution_state"] == "partial"
+    assert "1 network view(s) cut at their row limit" in result["partial_reasons"]
+    assert any(reason.startswith("1 question(s) not asked") for reason in result["partial_reasons"])

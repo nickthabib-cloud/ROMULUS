@@ -914,6 +914,13 @@ def _question_coverage_section(m: dict) -> list[str]:
         if coverage["total"] > len(runs):
             out.append(f"| … | {coverage['total'] - len(runs)} more run(s) on the web | | | | | | | | | | | |")
         out.append("")
+    if coverage.get("not_assessed_yet_total"):
+        out += [f"**Not assessed in this engine yet** ({coverage['not_assessed_yet_total']})", "",
+                cell(coverage["not_assessed_yet_label"]) + ".", "", "| Question | Rules | Source | Reason |",
+                "|---|---|---|---|"]
+        out += [f"| {code(item['question_id'])} | {cell(', '.join(item['rule_ids']))} | {cell(item['target'])} | "
+                f"{cell(item['reason'] or '')} |" for item in coverage.get("not_assessed_yet") or []]
+        out.append("")
     if coverage.get("not_askable_total"):
         out += [f"**Not askable at orient** ({coverage['not_askable_total']})", ""]
         out += [f"- {code(_json_text(item)[:300])}" for item in coverage.get("not_askable") or []] + [""]

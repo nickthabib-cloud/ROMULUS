@@ -10,7 +10,7 @@ import json
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from romulus.questions.pin import ORIENT_ACTION, is_question_hunt
+from romulus.questions.pin import ORIENT_ACTION, UNDONE_REASON_PREFIXES, is_question_hunt
 from romulus.report import questions as report_questions
 from romulus.store.leads import LeadStore
 
@@ -105,11 +105,15 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
         page = rows[:QUESTION_PAGE]
         totals = store.question_totals(hunt_id)
         orient = (repo.latest_audit(hunt_id, ORIENT_ACTION) or {}).get("detail") or {}
-        not_askable = orient.get("not_askable") if isinstance(orient.get("not_askable"), list) else []
+        not_askable, not_askable_total = report_questions.not_askable_at_orient(orient)
+        _undone, deferred_total = store.not_asked_split(hunt_id, UNDONE_REASON_PREFIXES)
         return hunt_page(request, "hunt_questions.html", u, h, "leads", runs=page, totals=totals, state=state,
                          meaning=report_questions.COVERAGE_MEANING, not_run_note=report_questions.NOT_RUN_NOTE,
-                         not_askable=[_json(item) for item in not_askable[:report_questions.MANIFEST_NOT_ASKABLE]],
-                         not_askable_total=len(not_askable),
+                         not_askable=[_json(item) for item in not_askable],
+                         not_askable_total=not_askable_total,
+                         deferred=[report_questions.deferred_view(run) for run in store.deferred_runs(
+                             hunt_id, UNDONE_REASON_PREFIXES, limit=report_questions.MANIFEST_NOT_ASKABLE)],
+                         deferred_total=deferred_total, deferred_label=report_questions.NOT_ASSESSED_YET_LABEL,
                          views=store.views(hunt_id, limit=report_questions.MANIFEST_VIEWS),
                          next_url=(hunt_url(hunt_id, "/questions", after=page[-1]["seq"], state=state)
                                    if len(rows) > QUESTION_PAGE else ""),

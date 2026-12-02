@@ -726,6 +726,10 @@ def _lead_board(body: _Body, m: dict, technical_name: str) -> None:
         body.p(f"{coverage['meaning']}.", style="Muted")
         body.table(["Question state", "Runs"], [6200, 3160],
                    ([state, str(count)] for state, count in (coverage.get("states") or {}).items()))
+        if coverage.get("not_assessed_yet_total"):
+            body.p(f"{coverage['not_assessed_yet_total']} question(s) are not assessed in this engine yet (they need "
+                   f"pivot questions or history, or are not written yet); {technical_name} lists them with their "
+                   "reasons. Their behaviour was not searched; that is not a negative.")
         if coverage.get("not_askable_total"):
             body.p(f"{coverage['not_askable_total']} question(s) could not be asked on a source at orient; "
                    f"{technical_name} lists them.")
