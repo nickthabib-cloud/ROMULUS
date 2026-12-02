@@ -176,7 +176,7 @@ def cmd_hunt(args) -> int:
         return EXIT_USAGE
     if args.action in ("stop", "extend"):
         return _hunt_control(args, s)
-    if args.action == "start" and args.engine == "questions":
+    if args.action == "start" and getattr(args, "engine", None) == "questions":
         return _start_question_hunt(args, s)
     if args.action == "resume" and _is_question_hunt(s, args.hunt_id):
         return _resume_question_hunt(args, s)
@@ -331,7 +331,7 @@ def _resume_question_hunt(args, s) -> int:
     from romulus.hunt.controls import ControlRefused, worker
     from romulus.hunt.run import open_repo
     from romulus.questions.hunt import resume_question_hunt
-    if args.agent or args.no_agent or args.agent_only:
+    if args.agent or args.no_agent or getattr(args, "agent_only", False):
         print(f"hunt {args.hunt_id} is a question hunt: it runs without the AI agent, so there is no agent to "
               "request or continue", file=sys.stderr)
         return EXIT_FAIL
