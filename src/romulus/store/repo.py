@@ -503,6 +503,19 @@ def _rank_state(connection, hunt_id: str) -> list[int]:
     return [int(summary or 0), rows]
 
 
+def _rank_row(row: dict) -> dict:
+    """A finding rank row with its reasons as a list. A row that holds its reasons as an encoded JSON string inside
+    the JSON column is decoded, so every reader gets the reasons line by line."""
+    reasons = row.get("reasons")
+    if isinstance(reasons, str):
+        try:
+            decoded = json.loads(reasons)
+        except ValueError:
+            decoded = [reasons]
+        row["reasons"] = [str(item) for item in decoded] if isinstance(decoded, list) else [reasons]
+    return row
+
+
 def _rank_on(hunt_id: str):
     return and_(t.finding_rank.c.hunt_id == hunt_id, t.finding_rank.c["pass"] == FINAL_RANK_PASS,
                 t.finding_rank.c.candidate_id == t.candidate.c.id)
@@ -3222,7 +3235,7 @@ class Repo:
         if confirmed_entity:
             query = query.where(_on_confirmed_entity())
         with self.engine.connect() as connection:
-            return [dict(row) for row in connection.execute(
+            return [_rank_row(dict(row)) for row in connection.execute(
                 query.order_by(t.finding_rank.c.position).limit(limit)).mappings()]
 
     def detection_result(self, hunt_id: str) -> tuple[dict[str, int], str]:
@@ -3258,7 +3271,7 @@ class Repo:
                     select(t.finding_rank).where(
                         t.finding_rank.c.hunt_id == hunt_id, t.finding_rank.c["pass"] == pass_no,
                         t.finding_rank.c.candidate_id.in_(ids[offset:offset + ID_CHUNK]))).mappings())
-        return out
+        return {key: _rank_row(row) for key, row in out.items()}
 
     def entity_ranks_page(self, hunt_id: str, pass_no: int, *, after_position: int = 0,
                           limit: int = 500) -> list[dict]:
