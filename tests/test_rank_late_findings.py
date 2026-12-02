@@ -2,6 +2,7 @@
 it when the agent's run ends, scored from the pass's stored entity scores, without recomputing the pass."""
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 
 import pytest
@@ -65,7 +66,10 @@ def test_late_findings_are_placed_and_every_earlier_rank_and_entity_is_unchanged
     assert entities_after == entities_before
     assert after["zz-pivot-urgent"]["section"] == 0
     assert after["z-agent"]["section"] in {1, 2}
-    assert all("after the last ranking pass" in after[cid]["reasons"] for cid in ("z-agent", "zz-pivot-urgent"))
+    for cid in ("z-agent", "zz-pivot-urgent"):
+        # stored as a list of lines, never a JSON string inside the JSON column
+        assert isinstance(after[cid]["reasons"], list) and all(isinstance(line, str) for line in after[cid]["reasons"])
+        assert after[cid]["reasons"][-1] == "ranked from the stored entity scores after the last ranking pass"
     assert summary["late_findings_placed"] == 2
     assert summary["ranked_findings"] == len(after)
     assert summary["reported_findings"] == sum(bool(row["reported"]) for row in after.values())
@@ -221,3 +225,19 @@ def test_a_large_hunt_places_many_late_findings_in_batches():
     assert entities_after == entities_before
     ids = [row["id"] for row in _walk(repo, 200)[0]]
     assert len(ids) == len(set(ids)) == len(after)
+
+
+def test_a_rank_row_with_reasons_stored_as_a_json_string_is_read_back_as_lines():
+    """A row whose reasons were written as an encoded string reads back as its lines, so the report never prints
+    the string one character at a time."""
+    repo = _late_repo()
+    place_late_findings(repo, "h1")
+    lines = ["best entity host:a score 5 (+5)", "rule prior (+0.25)"]
+    with repo.engine.begin() as connection:
+        connection.execute(t.finding_rank.update().where(
+            t.finding_rank.c.hunt_id == "h1", t.finding_rank.c.candidate_id == "z-agent").values(
+            reasons=json.dumps(lines)))
+    assert repo.finding_ranks_for("h1", PASS_FINAL, ["z-agent"])["z-agent"]["reasons"] == lines
+    page = repo.finding_ranks_page("h1", PASS_FINAL, limit=10_000)
+    assert next(row for row in page if row["candidate_id"] == "z-agent")["reasons"] == lines
+

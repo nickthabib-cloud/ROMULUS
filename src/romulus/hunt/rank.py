@@ -346,7 +346,7 @@ def place_late_findings(repo: Repo, hunt_id: str, *, owner_token: str | None = N
             ranks = rank_unranked(repo, hunt_id, page)
             rows = [{"candidate_id": row["id"], "score": ranks[row["id"]]["score"],
                      "reported": bool(ranks[row["id"]]["reported"]), "entity_kind": ranks[row["id"]]["entity_kind"],
-                     "entity": ranks[row["id"]]["entity"], "reasons": _json_list(ranks[row["id"]]["reasons"]),
+                     "entity": ranks[row["id"]]["entity"], "reasons": list(ranks[row["id"]]["reasons"]),
                      "section": 0 if row["lane"] == model.CONFIRMED_LANE else 1 if ranks[row["id"]]["reported"] else 2}
                     for row in page]
             summary = repo.place_late_ranks(hunt_id, rows, {
