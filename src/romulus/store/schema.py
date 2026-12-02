@@ -1711,6 +1711,111 @@ agent_budget_grant = Table(
     Column("choice", JSON, nullable=False),
 )
 
+# The question engine's per-hunt state (romulus.questions; written by romulus.store.leads). Every table is keyed by
+# hunt first and its hunt foreign key cascades, so hunt deletion removes its rows in bounded batches like any other
+# per-hunt table. Telemetry values in these rows (key values, exemplar fields, query literals) are untrusted data.
+# One question asked on one source: its state, exact counts, why it ended as it did, and what it cost.
+question_run = Table(
+    "question_run", metadata,
+    Column("hunt_id", String, ForeignKey("hunt.id", ondelete="CASCADE"), primary_key=True),
+    Column("question_id", String, primary_key=True),
+    Column("target", String, primary_key=True),
+    Column("seq", Integer, nullable=False),             # the order the engine recorded it in
+    Column("rule_ids", JSON, nullable=False),
+    Column("family", String, nullable=False),
+    Column("strong", Boolean, nullable=False),
+    Column("state", String, nullable=False),
+    Column("n", Integer),
+    Column("u", Integer),
+    Column("reason", Text),
+    Column("steps", JSON, nullable=False),
+    Column("requests", Integer, nullable=False),
+    Column("rows_read", Integer, nullable=False),
+    Column("records_fetched", Integer, nullable=False),
+    Column("stream_records", Integer, nullable=False),
+    Column("elapsed_ms", Integer, nullable=False),
+)
+Index("ix_question_run_seq", question_run.c.hunt_id, question_run.c.seq)
+
+# A hit as a list entry. `sort_key` orders the board (kind tier, severity, fewer hosts, smaller count, earlier time,
+# key); `rank` is the position the board assigned when the run finished (null while it runs).
+lead_entry = Table(
+    "lead_entry", metadata,
+    Column("hunt_id", String, ForeignKey("hunt.id", ondelete="CASCADE"), primary_key=True),
+    Column("entry_key", String, primary_key=True),
+    Column("seq", Integer, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("question_id", String, nullable=False),
+    Column("rule_ids", JSON, nullable=False),
+    Column("target", String, nullable=False),
+    Column("title", Text, nullable=False),
+    Column("strong", Boolean, nullable=False),
+    Column("lane", String, nullable=False),
+    Column("severity", String, nullable=False),
+    Column("n", Integer, nullable=False),
+    Column("n_cited", Integer, nullable=False),
+    Column("complete", Boolean, nullable=False),
+    Column("row_count", Integer, nullable=False),
+    Column("rows_total", Integer),
+    Column("hosts", Integer),                          # distinct hosts the entry names (null: not known)
+    Column("query", JSON),
+    Column("first_ts", DateTime(timezone=True)),
+    Column("last_ts", DateTime(timezone=True)),
+    Column("entities", JSON, nullable=False),
+    Column("attack", JSON, nullable=False),
+    Column("benign", JSON, nullable=False),
+    Column("next_checks", JSON, nullable=False),
+    Column("notes", JSON, nullable=False),
+    Column("sort_key", String, nullable=False),
+    Column("rank", Integer),
+)
+Index("ix_lead_entry_sort", lead_entry.c.hunt_id, lead_entry.c.sort_key)
+Index("ix_lead_entry_rank", lead_entry.c.hunt_id, lead_entry.c.rank)
+
+# An entry's answer rows (at most 200 per entry), each with its bounded exemplars.
+lead_row = Table(
+    "lead_row", metadata,
+    Column("hunt_id", String, ForeignKey("hunt.id", ondelete="CASCADE"), primary_key=True),
+    Column("entry_key", String, primary_key=True),
+    Column("ordinal", Integer, primary_key=True),
+    Column("key", JSON, nullable=False),
+    Column("count", Integer, nullable=False),
+    Column("measure", JSON),
+    Column("hosts", JSON, nullable=False),
+    Column("hosts_total", Integer),
+    Column("first_ts", DateTime(timezone=True)),
+    Column("last_ts", DateTime(timezone=True)),
+    Column("query", JSON),
+    Column("exemplars", JSON, nullable=False),
+)
+
+# One per cited record of an entry: where the record is (source index, document id) and its time. Disk-backed: a hunt
+# may hold hundreds of thousands; nothing reads them all at once.
+lead_locator = Table(
+    "lead_locator", metadata,
+    Column("hunt_id", String, ForeignKey("hunt.id", ondelete="CASCADE"), primary_key=True),
+    Column("entry_key", String, primary_key=True),
+    Column("doc_index", String, primary_key=True),
+    Column("doc_id", String, primary_key=True),
+    Column("ts", DateTime(timezone=True)),
+    sqlite_with_rowid=False,
+)
+
+# A network view: rows to look at (never a negative), cut at its row limit.
+view_result = Table(
+    "view_result", metadata,
+    Column("hunt_id", String, ForeignKey("hunt.id", ondelete="CASCADE"), primary_key=True),
+    Column("view_id", String, primary_key=True),
+    Column("target", String, primary_key=True),
+    Column("seq", Integer, nullable=False),
+    Column("title", Text, nullable=False),
+    Column("rows", JSON, nullable=False),
+    Column("rows_total", Integer),
+    Column("partial", Boolean, nullable=False),
+    Column("query", JSON),
+)
+Index("ix_view_result_seq", view_result.c.hunt_id, view_result.c.seq)
+
 # Deleting a hunt runs in short batches whose cost must not grow with other hunts' data: every column it selects or
 # deletes by, and every foreign key SQLite checks when a parent row it removes goes, leads an index.
 DELETION_INDEXES = {
