@@ -624,12 +624,13 @@ def _hypotheses_section(m: dict) -> list[str]:
     notes = {(item["target_kind"], item["target_id"]): item.get("notes") or []
              for item in ai.get("agent_notes") or []}
     out = ["## Hypotheses", ""]
+    refs, numbers = (m.get("ai_assessment") or {}).get("references") or {}, ai_refs.report_numbers(m)
     if not hypotheses:
         out += ["No agent hypotheses were recorded.", ""]
     for hypothesis in hypotheses:
         hid = hypothesis["id"]
         out += [f"### {esc(hid)} · {esc(hypothesis['status'])} · {esc(hypothesis['confidence'])}", "",
-                esc(hypothesis["statement"]), "",
+                ai_refs.markdown(hypothesis["statement"], refs, numbers, esc, code), "",
                 f"- Techniques: {esc(', '.join(hypothesis.get('techniques') or []) or 'none')}",
                 f"- Entities: {esc(', '.join(hypothesis.get('entity_ids') or []) or 'none')}",
                 f"- Sessions run: {hypothesis.get('sessions_run', 0)}",
@@ -1062,8 +1063,10 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
         out += ["**Agent hypothesis edges**", "",
                 "These proposed relationships are hypotheses; they never join or alter incidents.", "",
                 "| From | To | Relation | Style | Rationale |", "|---|---|---|---|---|"]
+        refs, numbers = (m.get("ai_assessment") or {}).get("references") or {}, ai_refs.report_numbers(m)
         out += [f"| `{esc(link['from'])}` | `{esc(link['to'])}` | {esc(link['relation'])} | "
-                f"Agent hypothesis | {cell(link['rationale'])}{cell(_raw_cites_suffix(link.get('cites')))} |"
+                f"Agent hypothesis | {ai_refs.markdown(link['rationale'], refs, numbers, cell, code)}"
+                f"{cell(_raw_cites_suffix(link.get('cites')))} |"
                 for link in graph["agent_links"]]
         out.append("")
 

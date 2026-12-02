@@ -5,6 +5,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from datetime import UTC
+from itertools import chain
 
 from sqlalchemy import func, select
 
@@ -551,7 +552,8 @@ SUMMARY_TEXT = 300
 COVERAGE_SUMMARY_MEANING = (
     "gap_count counts every (target, partition) where a rule could not fully evaluate, and every hunt target with no "
     "coverage recorded; the report lists each one. Only the first rows are shown here: a gap or not-assessed row not "
-    "shown is still one. Coverage is complete only when the sweep finished and both counts are zero.")
+    "shown is still one. Coverage is complete only when the sweep finished and both counts are zero. Zero counts "
+    "are necessary but not sufficient; rules searched only in part are not gap rows.")
 
 
 def _clip(value, limit: int = SUMMARY_TEXT):
@@ -1021,6 +1023,14 @@ def build_manifest(repo: Repo, hunt_id: str, actor: str, *, settings=None) -> di
                      **({"pack_digest": hm["pack"]["digest"]} if hm["pack"].get("digest") else {})},
         "generated_by": actor,
     }
+    if (assessment := m["ai_assessment"]) is not None:
+        # the findings the aliases name in every model-written text the report shows: the assessment, hypothesis
+        # statements and agent-link rationales
+        refs = ai_refs.references(repo, hunt_id, chain(
+            ai_refs.assessment_texts(assessment.get("body"), assessment.get("narrative")), ai_refs.agent_texts(m)))
+        assessment.pop("references", None)
+        if refs:
+            assessment["references"] = refs
     controls = hunt_controls(repo, hunt_id, hm)
     if controls["stop"] or controls["agent_budget"]["pinned"] or controls["agent_budget"]["extensions"]:
         # a hunt nobody stopped, created before budgets were pinned, keeps the manifest it always had

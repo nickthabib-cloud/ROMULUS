@@ -144,6 +144,39 @@ def test_the_assess_input_and_the_incident_tool_count_the_report_s_incidents():
     repo.engine.dispose()
 
 
+def test_hypotheses_and_agent_link_rationales_render_report_numbers(hunt, tmp_path, monkeypatch):
+    repo, first, aliases = hunt
+    late = aliases["late-urgent"]
+    now = utcnow()
+    repo.save_agent_session({"id": "as-1", "hunt_id": "h1", "hypothesis_id": None, "purpose": "orient",
+                             "state": "finished", "tool_calls": 0, "summary": "", "started_at": now,
+                             "ended_at": now})
+    repo.save_agent_hypothesis({
+        "id": "hyp-1", "hunt_id": "h1", "statement": f"{late} began the intrusion.", "techniques": [],
+        "entity_ids": [], "status": "open", "confidence": "low", "questions": [], "created_session_id": None,
+        "sessions_run": 0, "created_at": now, "updated_at": now})
+    with repo.engine.begin() as connection:
+        connection.execute(t.agent_link.insert().values(
+            id="al-1", hunt_id="h1", session_id="as-1", hypothesis_id=None, from_kind="finding",
+            from_id="late-urgent", to_kind="finding", to_id=first, relation="precedes", cites=[],
+            rationale=f"{late} came before {aliases[first]}.", created_at=now))
+    # the assessment names no alias: the references come from the hypothesis and the link alone
+    _store(repo, "The findings are related.", [first])
+    manifest = build_manifest(repo, "h1", "test")
+    manifest["revision"] = {"number": 1, "id": "h1-r1", "supersedes": None}
+    assert manifest["ai_assessment"]["references"] == {late: "late-urgent", aliases[first]: first}
+    rendered = markdown.render(manifest)
+    headings = _headings(rendered)
+    number, other = headings["late-urgent"], headings[first]
+    assert f"[F{number}](#f-late-urgent) began the intrusion." in rendered
+    assert f"| [F{number}](#f-late-urgent) came before [F{other}](#f-{first}). |" in rendered
+    path = _docx(tmp_path, monkeypatch, manifest)
+    with ZipFile(path) as archive:
+        document = ElementTree.fromstring(archive.read("word/document.xml"))
+    words = "\n".join(node.text or "" for node in document.iter(f"{{{executive._WORD}}}t"))
+    assert f"F{number} began the intrusion." in words and f"{late} began" not in words
+
+
 def test_web_assessment_links_each_reference_to_its_finding_page(hunt):
     repo, _first, aliases = hunt
     _store(repo, f"{aliases['late-urgent']} then F999.", ["late-urgent"])
@@ -158,6 +191,8 @@ def test_web_assessment_links_each_reference_to_its_finding_page(hunt):
         ai_panel={"state": "completed", "run": {}, "usage": {}, "budgets": {}, "counts": {}, "assessment": view},
         h={"id": "h1"}, user={"r": "analyst"})
     assert html.count('href="/findings/late-urgent"') >= 7
+    # the sentence and its citations stay apart
+    assert html.count('. <span class="cites">') == 6
     assert aliases["late-urgent"] not in re.sub(r'title="[^"]*"', "", html)
 
 
@@ -172,12 +207,55 @@ def test_ranges_are_listed_one_by_one_or_shown_unmapped():
 
 def test_only_whole_alias_tokens_are_references():
     refs, numbers = {"F3": "a", "F1": "b"}, {"a": 1, "b": 2}
-    values = ("AF3, F3x, F3_1, 0xF3, 00:50:56:F1:0A:2B, fe80::F1, /tmp/F1/x, C:\\F1\\y, F1.exe, x-F1, F1-x, "
-              "F1@host, #F1, `F1 and F3`, \"F3\", \u201cF1\u201d")
+    values = ("AF3, F3x, F3_1, 0xF3, 00:50:56:F1:0A:2B, fe80::F1, /tmp/F1/x, C:\\F1\\y, F1.exe, x-F1, "
+              "F1@host, #F1, `F1 and F3`")
     # values keep their text; a reference at a sentence's end, before a comma or in brackets is one
     assert ai_refs.plain(values, refs, numbers) == values
     assert ai_refs.plain("(F3), F3; F3. F1's", refs, numbers) == "(F1), F1; F1. F2's"
     assert ai_refs.finding_aliases([values, None, "F7 and F7, F3."]) == ["F7", "F3"]
+
+
+# Map F<n> to a finding numbered 100 + n, so an alias left as written can never pass for a report number.
+SHAPE_REFS = {f"F{n}": f"id{n}" for n in range(1, 30)}
+SHAPE_NUMBERS = {f"id{n}": 100 + n for n in range(1, 30)}
+
+
+@pytest.mark.parametrize(("text", "shown"), [
+    ("Key step F12: the attacker ran x", "Key step F112: the attacker ran x"),
+    ("F12/F13 show lateral movement", "F112/F113 show lateral movement"),
+    ("(F12/F13) show lateral movement", "(F112/F113) show lateral movement"),
+    ("F12-related activity", "F112-related activity"),
+    ("F1-x and F3.", "F101-x and F103."),
+    ("F3\u20137 are scanning", "[unmapped: agent alias F3\u20137] are scanning"),
+    ('The 5" disk and F3 and 3" disk', 'The 5" disk and F103 and 3" disk'),
+    ('"F3" and \u201cF1\u201d are quoted', '"F103" and \u201cF101\u201d are quoted'),
+    # a spaced dash separates two references; only an unspaced one is a range
+    ("F3 \u2014 F7 confirms it", "F103 \u2014 F107 confirms it"),
+    ("F3 - F7 confirms it", "F103 - F107 confirms it"),
+    ("F3 \u2013 F7 confirms it", "F103 \u2013 F107 confirms it"),
+    ("F3-F5 are one burst", "F103, F104, F105 are one burst"),
+    ("F3\u2013F5 are one burst", "F103, F104, F105 are one burst"),
+    ("An F5 BIG-IP and F5 Networks gear; F5 itself is a finding.",
+     "An F5 BIG-IP and F5 Networks gear; F105 itself is a finding."),
+    ("`F3 in code` and F3.", "`F3 in code` and F103."),
+])
+def test_prose_shapes_render_as_report_numbers_or_unmapped(text, shown):
+    assert ai_refs.plain(text, SHAPE_REFS, SHAPE_NUMBERS) == shown
+
+
+def test_no_alias_reaches_the_output_unlabelled():
+    """Backstop: outside inline code and the value shapes, every standalone alias token in any of these texts is
+    rendered as a report number (here 101 or above) or labelled unmapped."""
+    texts = ["Key step F12: x", "F12/F13", "F12-related", "F3\u20137", "F3\u20147x", "F3 \u2014F7", "F3/ F4",
+             "F2:", "F2.", "F2,F3", "F2;F3", "(F2)", "[F2]", "{F2}", "F2's", "F2\u2019s", "F2?", "F2!", "F2*",
+             "F2+F3", "F2=F3", "F2|F3", "F2~", "F2^", "F2&F3", "'F2'", "<F2>", "F2-", "-F2", "F2\u2014", "F99999"]
+    for text in texts:
+        for part in ai_refs.parts(text, SHAPE_REFS, SHAPE_NUMBERS):
+            if "text" in part:
+                leftover = ai_refs.TOKEN.findall(part["text"])
+                assert not leftover, (text, part)
+    # a token the reference pass left inside a plain run is only ever one of the value shapes
+    assert ai_refs.plain("x-F1 and F1.exe", SHAPE_REFS, SHAPE_NUMBERS) == "x-F1 and F1.exe"
 
 
 def test_a_reference_without_an_alias_table_is_never_shown_as_a_number():

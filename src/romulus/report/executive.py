@@ -477,9 +477,11 @@ def _agent_records(body: _Body, m: dict, technical_name: str) -> None:
     if hypotheses:
         body.heading("Agent hypotheses (AI-generated, unconfirmed)", 3)
         shown = hypotheses[:AGENT_HYPOTHESES]
+        # each finding alias in a statement as that finding's number in this report's finding index
+        refs, numbers = (m.get("ai_assessment") or {}).get("references") or {}, _numbers(report_order(m))
         body.table(["Hypothesis", "Status", "Confidence", "Statement (AI)"], [1500, 1300, 1200, 5360],
                    ([str(item.get("id")), str(item.get("status")), str(item.get("confidence")),
-                     str(item.get("statement") or "")] for item in shown))
+                     ai_refs.plain(str(item.get("statement") or ""), refs, numbers)] for item in shown))
         if len(hypotheses) > len(shown):
             body.p(f"{len(hypotheses) - len(shown)} more agent hypothesis(es) are in {technical_name} (Hypotheses).",
                    style="Muted")
