@@ -9,6 +9,7 @@ Telemetry values (row keys, exemplar fields, query literals) are stored as data 
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
@@ -26,6 +27,13 @@ LOCATOR_BATCH = 1_000           # locators per write transaction
 CLEAR_BATCH = 500               # rows removed per write transaction when a run starts again
 RANK_BATCH = 1_000              # entries ranked per write transaction
 COUNTER_FIELDS = ("requests", "rows_read", "records_fetched", "stream_records", "elapsed_ms")
+# a lone UTF-16 surrogate (telemetry can carry one) cannot be stored as UTF-8 text or served: it is replaced
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def text(value: Any) -> Any:
+    """A text value as stored: lone surrogates replaced with U+FFFD (anything else unchanged)."""
+    return _SURROGATE.sub("\N{REPLACEMENT CHARACTER}", value) if isinstance(value, str) else value
 
 
 def utc(value: datetime | None) -> datetime | None:
@@ -41,8 +49,10 @@ def plain(value: Any) -> Any:
         value = asdict(value)
     if isinstance(value, datetime):
         return utc(value).isoformat().replace("+00:00", "Z")
+    if isinstance(value, str):
+        return text(value)
     if isinstance(value, dict):
-        return {str(key): plain(item) for key, item in value.items()}
+        return {text(str(key)): plain(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [plain(item) for item in value]
     return value
@@ -88,9 +98,10 @@ class LeadStore:
     def save_question_run(self, hunt_id: str, run, seq: int, *, owner_token: str | None = None) -> None:
         counters = run.counters
         values = {
-            "hunt_id": hunt_id, "question_id": run.question_id, "target": run.target, "seq": seq,
-            "rule_ids": list(run.rule_ids), "family": run.family, "strong": bool(run.strong), "state": run.state,
-            "n": run.n, "u": run.u, "reason": run.reason, "steps": plain(list(run.steps)),
+            "hunt_id": hunt_id, "question_id": text(run.question_id), "target": text(run.target), "seq": seq,
+            "rule_ids": plain(list(run.rule_ids)), "family": text(run.family), "strong": bool(run.strong),
+            "state": text(run.state), "n": run.n, "u": run.u, "reason": text(run.reason),
+            "steps": plain(list(run.steps)),
             **{name: int(getattr(counters, name)) for name in COUNTER_FIELDS},
         }
         with write_txn(self.engine) as c:
@@ -104,19 +115,22 @@ class LeadStore:
                    owner_token: str | None = None) -> None:
         """Store one entry and replace its rows (an entry handed again replaces the earlier copy)."""
         values = {
-            "hunt_id": hunt_id, "entry_key": entry.key, "seq": seq, "kind": entry.kind,
-            "question_id": entry.question_id, "rule_ids": list(entry.rule_ids), "target": entry.target,
-            "title": entry.title, "strong": bool(entry.strong), "lane": entry.lane, "severity": entry.severity,
+            "hunt_id": hunt_id, "entry_key": text(entry.key), "seq": seq, "kind": text(entry.kind),
+            "question_id": text(entry.question_id), "rule_ids": plain(list(entry.rule_ids)),
+            "target": text(entry.target), "title": text(entry.title), "strong": bool(entry.strong),
+            "lane": text(entry.lane), "severity": text(entry.severity),
             "n": int(entry.n), "n_cited": int(entry.n_cited), "complete": bool(entry.complete),
             "row_count": len(entry.rows), "rows_total": entry.rows_total, "hosts": hosts,
             "query": plain(entry.query), "first_ts": utc(entry.first_ts), "last_ts": utc(entry.last_ts),
-            "entities": {str(kind): [str(v) for v in values] for kind, values in (entry.entities or {}).items()},
-            "attack": list(entry.attack), "benign": list(entry.benign), "next_checks": list(entry.next_checks),
-            "notes": list(entry.notes), "sort_key": sort_key, "rank": None,
+            "entities": plain({str(kind): [str(v) for v in values]
+                               for kind, values in (entry.entities or {}).items()}),
+            "attack": plain(list(entry.attack)), "benign": plain(list(entry.benign)),
+            "next_checks": plain(list(entry.next_checks)), "notes": plain(list(entry.notes)),
+            "sort_key": text(sort_key), "rank": None,
         }
         rows = [{
-            "hunt_id": hunt_id, "entry_key": entry.key, "ordinal": ordinal, "key": plain(row.key),
-            "count": int(row.count), "measure": plain(row.measure), "hosts": [str(h) for h in row.hosts],
+            "hunt_id": hunt_id, "entry_key": text(entry.key), "ordinal": ordinal, "key": plain(row.key),
+            "count": int(row.count), "measure": plain(row.measure), "hosts": plain([str(h) for h in row.hosts]),
             "hosts_total": row.hosts_total, "first_ts": utc(row.first_ts), "last_ts": utc(row.last_ts),
             "query": plain(row.query), "exemplars": plain(list(row.exemplars)),
         } for ordinal, row in enumerate(entry.rows)]
@@ -126,7 +140,7 @@ class LeadStore:
                 index_elements=["hunt_id", "entry_key"],
                 set_={key: value for key, value in values.items() if key not in ("hunt_id", "entry_key")}))
             c.execute(t.lead_row.delete().where(t.lead_row.c.hunt_id == hunt_id,
-                                                t.lead_row.c.entry_key == entry.key))
+                                                t.lead_row.c.entry_key == values["entry_key"]))
             if rows:
                 c.execute(t.lead_row.insert(), rows)
 
@@ -140,8 +154,8 @@ class LeadStore:
             chunk = list(islice(iterator, batch))
             if not chunk:
                 return handed
-            rows = [{"hunt_id": hunt_id, "entry_key": entry_key, "doc_index": str(item.index),
-                     "doc_id": str(item.doc_id), "ts": utc(item.ts)} for item in chunk]
+            rows = [{"hunt_id": hunt_id, "entry_key": text(entry_key), "doc_index": text(str(item.index)),
+                     "doc_id": text(str(item.doc_id)), "ts": utc(item.ts)} for item in chunk]
             with write_txn(self.engine) as c:
                 _fence(c, hunt_id, owner_token)
                 c.execute(insert(t.lead_locator).on_conflict_do_nothing(), rows)
@@ -151,8 +165,8 @@ class LeadStore:
             del chunk, rows
 
     def save_view(self, hunt_id: str, view, seq: int, *, owner_token: str | None = None) -> None:
-        values = {"hunt_id": hunt_id, "view_id": view.view_id, "target": view.target, "seq": seq,
-                  "title": view.title, "rows": plain(list(view.rows)), "rows_total": view.rows_total,
+        values = {"hunt_id": hunt_id, "view_id": text(view.view_id), "target": text(view.target), "seq": seq,
+                  "title": text(view.title), "rows": plain(list(view.rows)), "rows_total": view.rows_total,
                   "partial": bool(view.partial), "query": plain(view.query)}
         with write_txn(self.engine) as c:
             _fence(c, hunt_id, owner_token)

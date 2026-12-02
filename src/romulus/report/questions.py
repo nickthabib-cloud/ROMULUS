@@ -127,6 +127,17 @@ def entry_view(entry: dict, rows: list[dict], *, locators: int | None = None) ->
     }
 
 
+QUESTION_COVERAGE_NOTE = ("This hunt was run by the question engine: it evaluates no rule over every record, so its "
+                          "coverage is recorded per question and source under Question coverage (state, N, U and "
+                          "reason for each), not per rule here")
+
+
+def rule_coverage_stand_in(hunt_manifest: dict) -> dict:
+    """What a question hunt's rule coverage says: no rule rows and no per-source gaps (the engine records no rule
+    cells), and a note naming where its coverage is."""
+    return {"rules": [], "gaps": [], "notes": [{"target": "all sources", "records": 0, "note": QUESTION_COVERAGE_NOTE}]}
+
+
 def lead_board(repo, hunt_id: str) -> dict:
     store = LeadStore(repo.engine)
     entries = store.entries(hunt_id, limit=MANIFEST_ENTRIES)
@@ -195,6 +206,15 @@ def sections(repo, hunt_id: str) -> dict:
     """The manifest sections of a question hunt (JSON-safe)."""
     return plain({"lead_board": lead_board(repo, hunt_id), "question_coverage": question_coverage(repo, hunt_id),
                   "network_views": network_views(repo, hunt_id), "question_cost": question_cost(repo, hunt_id)})
+
+
+def partial_text(head: str, reasons: list[str], coverage: dict) -> str:
+    """How a question hunt ended, as one sentence: its recorded reasons (already plain words) or, when complete,
+    that every question asked was answered within its budget."""
+    if reasons and head != "Completed within scope":
+        return f"{head}: " + "; ".join(reasons) + ". Question coverage lists every question by state."
+    return (f"{head}: {coverage.get('total', 0)} question run(s) ended within their budgets; broad questions "
+            "(unresolved for negatives) and questions not askable on a source are listed under Question coverage.")
 
 
 def outcome_text(board: dict) -> str:

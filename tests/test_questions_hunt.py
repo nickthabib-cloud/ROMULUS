@@ -121,7 +121,8 @@ def test_a_run_that_answers_every_question_completes_with_a_ranked_board(env, mo
     store = LeadStore(env.repo.engine)
     assert [store.entry(hid, rank=rank)["entry_key"] for rank in (1, 2)] == ["e1", "e2"]
     summary = env.repo.latest_audit(hid, qhunt.SUMMARY_ACTION)["detail"]
-    assert summary["questions"] == {"total": 1, "states": {"small": 1}}
+    assert summary["question_runs"] == {"total": 1, "states": {"small": 1}}
+    assert summary["questions"] == 1                # the engine's own summary is kept as it returned it
     assert summary["board"]["entries"] == 2 and summary["board"]["locators"] == 6
     assert summary["run"] == {"finished": True, "stopped": None, "partial_reasons": []}
     assert env.repo.latest_audit(hid, "hunt.agent_summary")["detail"]["status"] == "disabled"
@@ -270,3 +271,15 @@ def test_resume_of_a_sweep_hunt_still_goes_to_the_sweep_engine(cli_env, monkeypa
 def test_the_parser_offers_the_engine_option():
     with pytest.raises(SystemExit):
         cli.main(["hunt", "start", "--start", "a", "--end", "b", "--engine", "other"])
+
+
+def test_an_engine_that_returns_on_a_stop_leaves_the_hunt_partial_with_the_stop_honoured(env, monkeypatch):
+    def returns_on_stop(client, manifest, targets, contracts, window, sink, *, stop_check=None, heartbeat=None):
+        request_stop(env.repo, hid, scope="hunt", actor="cli:t", role="lead")
+        return {"stopped": stop_check(), "partial": True, "partial_reasons": ["stopped before the mentions"]}
+    _engine(monkeypatch, returns_on_stop)
+    hid = qhunt.create_question_hunt(env.settings, START, END, created_by="t")
+    result = qhunt.run_question_hunt(env.settings, hid)
+    assert result["execution_state"] == "partial" and result["stopped"]
+    assert "stopped before the mentions" in env.repo.get_hunt(hid)["stop_reason"]
+    assert env.repo.latest_stop(hid)["state"] == "honored"

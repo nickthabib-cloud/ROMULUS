@@ -121,11 +121,14 @@ def _partial_reasons(summary: dict, states: dict[str, int], stopped: str | None)
         caps = [name for name, reached in caps.items() if reached]
     if caps:
         reasons.append("hunt cap reached: " + ", ".join(str(cap) for cap in caps))
-    elif summary.get("partial") is True:
-        reasons.append("the engine reported its run partial")
+    engine_reasons = [str(item) for item in summary.get("partial_reasons") or [] if item]
+    if summary.get("partial") is True and not caps and not engine_reasons and not stopped:
+        engine_reasons.append("the engine reported its run partial")
     for state in PARTIAL_STATES:
         if states.get(state):
             reasons.append(f"{states[state]} question(s) {state.replace('_', ' ')}")
+    # the engine's own words for why its run was partial, after the counts (repeats left out)
+    reasons += [item for item in engine_reasons if item not in reasons and (not stopped or stopped not in item)]
     return reasons
 
 
@@ -205,7 +208,7 @@ def run_question_hunt(s: Settings, hunt_id: str, *, claimed_owner: str | None = 
     repo.audit("system", SUMMARY_ACTION, hunt_id, {
         **plain(summary),
         "run": {"finished": stopped is None, "stopped": stopped, "partial_reasons": reasons},
-        "board": board_counts, "questions": {"total": totals["questions"], "states": totals["states"]},
+        "board": board_counts, "question_runs": {"total": totals["questions"], "states": totals["states"]},
     }, owner_token=owner)
     # the report's agent record: this engine runs without the agent
     repo.audit("system", "hunt.agent_summary", hunt_id, {"status": "disabled", "mode": "off"}, owner_token=owner)

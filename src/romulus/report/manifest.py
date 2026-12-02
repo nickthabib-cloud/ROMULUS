@@ -531,6 +531,10 @@ def coverage_for_hunt(repo: Repo, hunt_id: str) -> dict:
     coverage["not_assessed"] = _not_assessed(hm, detail)
     if notes := _coverage_notes(detail):
         coverage["notes"] = notes
+    if is_question_manifest(hm):
+        # a question hunt records no rule cells: its coverage is per question and source (question_coverage), so
+        # the rule table would only list every source as unrecorded
+        coverage.update(report_questions.rule_coverage_stand_in(hm))
     coverage["baseline"] = _baseline_coverage(repo, hunt_id, hm)
     if network_coverage := (hm.get("internal_networks") or {}).get("coverage"):
         coverage["internal_networks"] = network_coverage

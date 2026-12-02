@@ -10,6 +10,7 @@ from romulus.evidence.mentions import MENTION_LABEL_SHORT
 from romulus.report import ai_refs
 from romulus.report.mentions import coverage_lines, snippet
 from romulus.report.questions import outcome_text as question_outcome_text
+from romulus.report.questions import partial_text as question_partial_text
 
 BANNER = "UNCLASSIFIED // FOR TRAINING USE"
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]<>#|~])")
@@ -339,6 +340,9 @@ def partial_summary(m: dict) -> str:
     report lists every recorded reason in full."""
     state = str(m.get("execution_state") or "unknown")
     head = {"completed_within_scope": "Completed within scope"}.get(state, state.replace("_", " ").capitalize())
+    if m.get("question_coverage") is not None:
+        # a question hunt's stop reason is already in plain words: what was left unanswered, by question state
+        return question_partial_text(head, stop_reasons(m.get("stop_reason")), m["question_coverage"])
     coverage = m.get("coverage") or {}
     reasons = stop_reasons(m.get("stop_reason"))
     # per reason: the patterns of the clauses after its first that its classes account for (none: not accounted for)

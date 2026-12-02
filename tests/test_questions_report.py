@@ -22,6 +22,7 @@ from romulus.report import questions as report_questions
 from romulus.report.manifest import build_manifest, publish_revision
 from romulus.report.markdown import render
 from romulus.store.db import make_engine, migrate
+from romulus.store.leads import LeadStore
 from romulus.store.repo import Repo
 from tests.test_delete import _login, env  # noqa: F401 - the web fixture
 from tests.test_report import _repo_with_finding
@@ -208,3 +209,64 @@ def test_the_web_leads_tab_entry_and_coverage_pages_escape_telemetry(env):  # no
     # a hunt the question engine did not run has no Leads tab and no lead pages
     assert "/hunts/h1/leads" not in client.get("/hunts/h1").text
     assert client.get("/hunts/h1/leads").status_code == 404
+
+
+def test_the_report_files_of_a_question_hunt_are_all_written(seeded, tmp_path):
+    from romulus.report.bundle import write_reports
+    repo, hunt_id = seeded
+    m = publish_revision(repo, hunt_id, actor="test")
+    paths = write_reports(repo, m, tmp_path)
+    assert not {key for key in paths if key.endswith("_error")}
+    for key in ("json", "md", "docx"):
+        assert Path(paths[key]).is_file(), key
+    assert "## Lead board" in Path(paths["md"]).read_text(encoding="utf-8")
+
+
+def test_a_complete_question_hunt_reads_complete_and_points_coverage_at_its_questions():
+    engine = make_engine(":memory:")
+    migrate(engine)
+    repo = Repo(engine)
+    repo.create_hunt("q-done", MANIFEST, "d", "test")
+    repo.set_hunt_state("q-done", "running")
+    board = LeadBoard(repo, "q-done")
+    board.entry(LeadEntry(key="e", kind="answer", question_id="q", rule_ids=(), target="logs-a", title="t",
+                          strong=False, n=1, n_cited=1))
+    board.question_run(QuestionRun("q", (), "logs-a", "network", False, "small", n=1, u=0))
+    board.finish()
+    repo.set_hunt_state("q-done", "completed_within_scope", detection_result="leads_only",
+                        stop_reason="every question asked was answered within its budget")
+    m = _manifest(repo, "q-done")
+    assert m["coverage"]["gaps"] == [] and m["coverage"]["rules"] == []
+    assert report_questions.QUESTION_COVERAGE_NOTE in m["coverage"]["notes"][0]["note"]
+    text = render(m)
+    assert "no coverage was recorded" not in text and "other recorded reason" not in text
+    assert "| Stop reason | Completed within scope: 1 question run(s) ended within their budgets" in text
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "executive.docx"
+        executive.write(m, path, "technical.md")
+        with zipfile.ZipFile(path) as archive:
+            document = archive.read("word/document.xml").decode("utf-8")
+    assert "no coverage was recorded" not in document
+
+
+def test_a_lone_surrogate_in_telemetry_is_stored_replaced_and_every_page_still_renders(env):  # noqa: F811
+    client, repo, _settings, password = env
+    bad = "evil\ud800text"
+    repo.create_hunt("q-bad", MANIFEST, "d", "test")
+    board = LeadBoard(repo, "q-bad")
+    board.entry(LeadEntry(key="e" + bad, kind="answer", question_id="q" + bad, rule_ids=(bad,), target="logs-a",
+                          title=bad, strong=False, n=1, n_cited=1, entities={"host": (bad,)},
+                          rows=(LeadRow(key={bad: bad}, count=1, hosts=(bad,),
+                                        exemplars=(Exemplar("logs-a", bad, T, {bad: bad}),)),)))
+    board.locators("e" + bad, [Locator("logs-a", bad, T)])
+    board.question_run(QuestionRun("q" + bad, (), "logs-a", "network", False, "unresolved", reason=bad))
+    board.view(ViewResult("v" + bad, "logs-a", bad, rows=(), rows_total=0, partial=False))
+    board.finish()
+    entry = LeadStore(repo.engine).entry("q-bad", rank=1)
+    assert entry["title"] == "evil\N{REPLACEMENT CHARACTER}text" and "\ud800" not in json.dumps(entry, default=str,
+                                                                                                    ensure_ascii=False)
+    assert LeadStore(repo.engine).locator_count("q-bad", entry["entry_key"]) == 1
+    _login(client, "analyst1", password)
+    for url in ("/hunts/q-bad/leads", "/hunts/q-bad/leads/1", "/hunts/q-bad/questions"):
+        assert client.get(url).status_code == 200, url
+    render(_manifest(repo, "q-bad"))
