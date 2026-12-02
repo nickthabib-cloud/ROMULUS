@@ -1,0 +1,139 @@
+"""The whole run: run_questions' summary, per-hunt caps, stops, views, and the order and bounds of what reaches the
+sink, on a hunt with an EVE flow index and Arkime daily session indices."""
+import json
+
+from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
+
+from romulus.questions import budget
+from romulus.questions.engine import run_questions
+from romulus.sources.models import Window
+
+W = Window(start=WINDOW[0], end=WINDOW[1])
+
+
+def hunt_docs():
+    eve, n = [], 0
+
+    def flow(t, src, dst, port, proto="tcp"):
+        nonlocal n
+        n += 1
+        return {"_id": f"SENTINEL_e{n}", "@timestamp": t, "event.dataset": "suricata.eve",
+                "suricata.eve.event_type": "flow", "source.ip": src, "destination.ip": dst,
+                "destination.port": port, "network.transport": proto, "destination.packets": 0}
+    eve += [flow(T(5, i % 60), "10.0.0.5", f"10.1.{i // 200}.{i % 200}", 445) for i in range(300)]
+    eve += [flow(T(10 + i % 200), f"10.0.2.{i % 7}", "10.0.0.1", 443) for i in range(700)]
+    eve += [{"_id": f"SENTINEL_a{i}", "@timestamp": T(30, i), "event.dataset": "suricata.eve",
+             "suricata.eve.event_type": "alert", "suricata.eve.alert.signature_id": 7,
+             "suricata.eve.alert.signature": "ET SCAN", "event.severity": 1, "source.ip": "10.0.0.5",
+             "destination.ip": "10.1.0.1"} for i in range(3)]
+    ark = {}
+    for day, hour in ((1, 11), (2, 13)):
+        ark[f"sess-{day}"] = [{"_id": f"SENTINEL_s{day}-{i}", "firstPacket": T(i % 60, hour=hour),
+                               "source.ip": "10.0.0.5", "destination.ip": f"10.1.0.{i}", "destination.port": 445,
+                               "ipProtocol": 6, "destination.packets": 0} for i in range(40)]
+    docs = {"net-eve": eve, **ark}
+    contracts = {"net-eve": contract("net-eve"), **{t: contract(t, time_field="firstPacket") for t in ark}}
+    return docs, contracts
+
+
+def run(**kw):
+    docs, contracts = hunt_docs()
+    es = FakeES(docs)
+    sink = Sink()
+    summary = run_questions(es, {"indicator_lists": {"applied": [{"id": "x"}]}}, list(docs), contracts, W, sink,
+                            **kw)
+    return summary, sink, es
+
+
+def test_summary_totals_by_source_and_family():
+    summary, sink, es = run()
+    assert summary["engine"]["name"] == "questions" and not summary["partial"] and summary["caps_reached"] == []
+    assert set(summary["per_family"]) >= {"network", "alert", "indicator", "mention"}
+    assert set(summary["per_target"]) >= {"net-eve", "sess-1,sess-2", "*"}
+    totals = summary["totals"]
+    assert totals["requests"] == sum(c["requests"] for c in summary["per_target"].values())
+    assert summary["questions"] == len(sink.runs) and sum(summary["states"].values()) == len(sink.runs)
+    assert summary["hunt_use"]["records_fetched"] <= budget.HUNT_FETCH
+    assert summary["requests"] >= totals["requests"]
+    assert sink.orients and sink.orients[0]["sources"][0]["target"] == "net-eve"
+    json.dumps(summary)       # the summary is plain data (the audit record stores it)
+    imported = sink.run("ioc.indicator_match/imported-lists", "*")
+    assert imported.state == "not_asked" and "shipped lists" in imported.reason
+
+
+def test_the_sweep_is_one_question_over_both_sensors_and_the_daily_indices():
+    _summary, sink, _es = run()
+    eve = sink.run("net.horizontal_sweep/strong-tcp/eve-typed", "net-eve")
+    ark = sink.run("net.horizontal_sweep/strong-tcp/arkime", "sess-1,sess-2")
+    assert eve.state == "rows_judged"
+    # each sensor alone holds 300 and 80 destinations; asked at ceil(0.95 x 32) as one of two sources
+    assert any(s.get("asked_at") == 31 for s in eve.steps)
+    assert ark.state == "small" and ark.n == 80       # both days' sessions, within the fetch ceiling
+    entry = sink.entries["net.horizontal_sweep/strong-tcp/arkime|sess-1,sess-2|answer"]
+    assert entry.rows[0].count == 80 and entry.n_cited == 80
+
+
+def test_order_known_bad_then_strong_then_the_rest_then_mentions():
+    _summary, sink, _es = run()
+    ids = [x[1] for x in sink.order if x[0] == "run"]
+    first_alert = ids.index("net.suricata_alert_stack/alerts/eve-typed")
+    first_strong = ids.index("net.horizontal_sweep/strong-tcp/arkime")
+    first_lead = ids.index("net.horizontal_sweep/view/eve-typed")
+    assert first_alert < first_strong < first_lead
+    assert ids.index("mention/all") > first_lead
+
+
+def test_every_entry_is_bounded_and_carries_no_engine_fault():
+    _summary, sink, _es = run()
+    for e in sink.entries.values():
+        assert e.lane == "lead" and len(e.rows) <= budget.ROW_ANSWER
+        assert all(len(r.exemplars) <= budget.EXEMPLARS for r in e.rows)
+        assert e.n_cited == len(sink.locs.get(e.key, []))
+    assert not any("engine error" in (r.reason or "") for r in sink.runs)
+    steps = json.dumps([r.steps for r in sink.runs], default=str)
+    assert "SENTINEL" not in steps
+
+
+def test_views_rows_reproduce():
+    _summary, sink, es = run()
+    views = {(v.view_id, v.target): v for v in sink.views}
+    talkers = views[("view.talkers/eve-typed", "net-eve")]
+    assert talkers.rows and len(talkers.rows) <= budget.ROW_ANSWER and not talkers.partial
+    for v in sink.views:
+        for row in v.rows[:5]:
+            n = es.search(v.target, {"size": 0, "track_total_hits": True, "timeout": budget.TIMEOUT,
+                                     "query": row.query})["hits"]["total"]["value"]
+            assert n == row.count
+    fan = views[("view.fanout/arkime", "sess-1,sess-2")]
+    assert fan.rows[0].measure["value"] == 40
+
+
+def test_a_hunt_cap_leaves_the_rest_not_asked_and_the_run_partial(monkeypatch):
+    monkeypatch.setattr(budget, "HUNT_QUESTIONS", 3)
+    summary, sink, _es = run()
+    assert summary["partial"] and "questions" in summary["caps_reached"]
+    not_asked = [r for r in sink.runs if r.state == "not_asked" and "hunt cap reached" in (r.reason or "")]
+    assert not_asked and all(r.target != "*" for r in not_asked)
+
+
+def test_a_stop_ends_the_run_at_a_safe_point():
+    calls = []
+
+    def stop():
+        calls.append(1)
+        return "analyst stop" if len(calls) > 3 else None
+    summary, sink, _es = run(stop_check=stop)
+    assert summary["stopped"] == "analyst stop" and summary["partial"]
+    assert any(r.state == "not_asked" and "stopped" in (r.reason or "") for r in sink.runs)
+
+
+def test_protected_targets_are_never_read():
+    docs, contracts = hunt_docs()
+    docs["dedale-net-1"] = docs["net-eve"][:5]
+    contracts["dedale-net-1"] = contract("dedale-net-1")
+    es = FakeES(docs)
+    sink = Sink()
+    summary = run_questions(es, {}, list(docs), contracts, W, sink)
+    assert summary["orient"]["sources"] == 3
+    assert not any("dedale" in (t or "") for _k, t, _b in es.log)
+    assert sink.run("orient", "dedale-net-1").state == "not_asked"

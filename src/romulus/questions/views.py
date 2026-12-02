@@ -29,6 +29,12 @@ HOUR = 3600
 
 
 @dataclass(frozen=True)
+class _Group:
+    target: str
+    contract: object
+
+
+@dataclass(frozen=True)
 class FlowShape:
     name: str
     cls: dict
@@ -70,16 +76,18 @@ class Views:
         acct = Acct()
         shown = 0
         for shape in shapes:
-            for target, s in sorted(self.o.sources.items()):
-                if s.error or not s.records or orienter.class_count(s, shape.cls) == 0:
-                    continue
-                if not (s.aggregatable(shape.source) and s.aggregatable(shape.destination)):
-                    continue
+            sources = [s for _t, s in sorted(self.o.sources.items())
+                       if not s.error and s.records and orienter.class_count(s, shape.cls) > 0
+                       and s.aggregatable(shape.source) and s.aggregatable(shape.destination)]
+            # the sources of one shape that share a time field are one view (daily indices of one pattern)
+            for group in orienter._groups(sources):
+                target = ",".join(s.target for s in group)
+                src = _Group(target, group[0].contract)
                 for view in (self.talkers, self.fanout, self.pairs):
                     if caps_reached():
                         return {"views": shown, "counters": acct.counters(), "stopped": "hunt cap reached"}
                     try:
-                        result = view(acct, shape, s)
+                        result = view(acct, shape, src)
                     except (NotAskable, Unresolved, GuardError) as e:
                         result = ViewResult(view_id=f"view.{view.__name__}/{shape.name}", target=target,
                                             title=f"{view.__name__}: not available ({e})"[:200], rows=(),
