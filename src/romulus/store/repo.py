@@ -3041,6 +3041,58 @@ class Repo:
             "present_rule_targets": int(present), "incomplete": int(bad),
         }
 
+    def rule_cell_gap_summary(self, hunt_id: str, states: Iterable[str], targets: Iterable[str], *,
+                              top_targets: int, top_gaps: int) -> dict:
+        """Coverage gaps aggregated in SQL, without loading the hunt's rule cells: a gap is one (target, partition)
+        with a cell in `states`, or one of `targets` with no cell at all (packet cells are written as
+        "arkime-pcap:<target>"). Returns the gap total, the unresolved cells and gaps by cell state, the gaps on the
+        `top_targets` targets with the most, and the first `top_gaps` gaps in (target, partition) order, each with
+        its unresolved cells (rule, state, detail), as `cells_at`."""
+        states = sorted(set(states))
+        unresolved = and_(t.rule_run.c.hunt_id == hunt_id, t.rule_run.c.state.in_(states))
+        pair = t.rule_run.c.target + literal_column("char(31)") + t.rule_run.c.partition
+        pcap_free = func.replace(t.rule_run.c.target, "arkime-pcap:", "")
+        wanted = sorted(set(targets))
+        with self.engine.connect() as connection:
+            keyed = select(t.rule_run.c.target, t.rule_run.c.partition).where(unresolved).distinct().subquery()
+            cell_gaps = int(connection.execute(select(func.count()).select_from(keyed)).scalar_one())
+            by_state = {str(state): {"cells": int(cells), "gaps": int(gaps)} for state, cells, gaps in
+                        connection.execute(select(t.rule_run.c.state, func.count(), func.count(func.distinct(pair)))
+                                           .where(unresolved).group_by(t.rule_run.c.state))}
+            covered: set[str] = set()
+            for offset in range(0, len(wanted), ID_CHUNK):
+                chunk = wanted[offset:offset + ID_CHUNK]
+                covered.update(str(value) for value in connection.execute(
+                    # a split cell is superseded by its children, so it alone does not cover a target
+                    select(pcap_free).where(t.rule_run.c.hunt_id == hunt_id, t.rule_run.c.state != "split",
+                                            pcap_free.in_(chunk)).distinct()
+                ).scalars())
+            per_target = func.count(func.distinct(t.rule_run.c.partition))
+            target_rows = connection.execute(
+                select(t.rule_run.c.target, per_target).where(unresolved).group_by(t.rule_run.c.target)
+                .order_by(per_target.desc(), t.rule_run.c.target).limit(max(0, top_targets))).all()
+            target_total = int(connection.execute(
+                select(func.count(func.distinct(t.rule_run.c.target))).where(unresolved)).scalar_one())
+            first = connection.execute(
+                select(t.rule_run.c.target, t.rule_run.c.partition).where(unresolved).distinct()
+                .order_by(t.rule_run.c.target, t.rule_run.c.partition).limit(max(0, top_gaps))).all()
+            cells_at: dict[tuple[str, str], list[dict]] = {(str(a), str(b)): [] for a, b in first}
+            keys = sorted(cells_at)
+            for offset in range(0, len(keys), ID_CHUNK):
+                chunk = keys[offset:offset + ID_CHUNK]
+                query = (select(t.rule_run.c.target, t.rule_run.c.partition, t.rule_run.c.rule_id,
+                                t.rule_run.c.state, t.rule_run.c.detail)
+                         .where(unresolved, tuple_(t.rule_run.c.target, t.rule_run.c.partition).in_(chunk))
+                         .order_by(t.rule_run.c.target, t.rule_run.c.partition, t.rule_run.c.rule_id))
+                for row in connection.execute(query).mappings():
+                    cells_at[(row["target"], row["partition"])].append(
+                        {"rule_id": row["rule_id"], "state": row["state"], "detail": row["detail"]})
+        missing = [target for target in wanted if target not in covered]
+        return {"gap_count": cell_gaps + len(missing), "by_state": by_state, "missing_targets": missing,
+                "targets_with_gaps": target_total,
+                "by_target": [{"target": str(target), "gaps": int(count)} for target, count in target_rows],
+                "cells_at": cells_at}
+
     def candidate_page(self, hunt_id: str, *, offset: int, limit: int,
                        lane: str | None = None, rule_id: str | None = None) -> list[dict]:
         """Return one stable finding page without materializing the hunt's candidate table."""
@@ -3424,6 +3476,17 @@ class Repo:
         with self.engine.connect() as c:
             row = c.execute(query).mappings().first()
             return dict(row) if row else None
+
+    def agent_alias_rows(self, hunt_id: str, aliases: Iterable[str]) -> dict[str, dict]:
+        """The hunt's alias rows for the given alias names, by name; a name the hunt never issued is absent."""
+        names = sorted(set(aliases))
+        out: dict[str, dict] = {}
+        with self.engine.connect() as c:
+            for offset in range(0, len(names), ID_CHUNK):
+                query = select(t.agent_alias).where(t.agent_alias.c.hunt_id == hunt_id,
+                                                    t.agent_alias.c.alias.in_(names[offset:offset + ID_CHUNK]))
+                out.update((row["alias"], dict(row)) for row in c.execute(query).mappings())
+        return out
 
     def agent_alias_target_hunts(self, kind: str, target_id: str,
                                  *, hunt_id: str | None = None) -> list[str]:

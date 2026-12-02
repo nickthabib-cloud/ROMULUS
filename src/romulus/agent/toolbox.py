@@ -23,13 +23,9 @@ from romulus.agent.aliases import (
     UnknownAlias,
 )
 from romulus.agent.dossier import (
-    MATERIALIZE_COVERAGE_LIMIT,
-    MATERIALIZE_ENTITY_LIMIT,
-    MATERIALIZE_FINDING_LIMIT,
-    MATERIALIZE_LINK_BYTES_LIMIT,
-    MATERIALIZE_LINK_LIMIT,
-    REPORTABLE_LANES,
     _report_key,
+    incident_input_counts,
+    incident_inputs_over_cap,
     rank_label,
 )
 from romulus.agent.models import EntityRef, PivotResult
@@ -1244,10 +1240,8 @@ class Toolbox:
                        data={"evidence": data}, more=False)
 
     def _incident_graph(self) -> tuple[dict, dict[str, dict]]:
-        candidates = sorted(
-            (row for row in self.repo.candidates(self.hunt_id) if row["lane"] in {"urgent", "high", "lead"}),
-            key=_candidate_key,
-        )
+        # the reportable lanes only, read in SQL: the incident cap counts these, not the context lane
+        candidates = sorted(self.repo.candidates(self.hunt_id, ["urgent", "high", "lead"]), key=_candidate_key)
         findings = [{
             "id": row["id"], "lane": row["lane"], "rule_id": row["rule_id"],
             "observed_at": str(row["ts"]) if row["ts"] is not None else None, "entities": row.get("entities") or [],
@@ -1295,27 +1289,17 @@ class Toolbox:
         """The hunt's incident index as a stored page plan (the same snapshot for the same graph), or, past the
         bounded materialization cap, None and the partial result that says incident correlation is unassessed."""
         identity = {"kind": "incident_index"}
-        counts = {
-            "reportable_findings": self.repo.candidate_count_lanes(self.hunt_id, REPORTABLE_LANES),
-            "expansion_links": self.repo.expansion_link_count(self.hunt_id),
-            "coverage_cells": self.repo.rule_cell_count(self.hunt_id),
-            "entities": self.repo.entity_count(self.hunt_id),
-            "expansion_link_payload_bytes": self.repo.expansion_link_payload_bytes(self.hunt_id),
-        }
-        over_cap = (
-            counts["reportable_findings"] > MATERIALIZE_FINDING_LIMIT
-            or counts["expansion_links"] > MATERIALIZE_LINK_LIMIT
-            or counts["coverage_cells"] > MATERIALIZE_COVERAGE_LIMIT
-            or counts["entities"] > MATERIALIZE_ENTITY_LIMIT
-            or counts["expansion_link_payload_bytes"] > MATERIALIZE_LINK_BYTES_LIMIT
-        )
-        if over_cap:
+        # only what the incident graph reads: the reportable findings and the expansion links between them
+        counts = incident_input_counts(self.repo, self.hunt_id)
+        if incident_inputs_over_cap(counts):
             return None, _result(
                 "partial", coverage={"status": "partial", "gaps": [{
                     "reason": "incident correlation exceeded the bounded materialization cap",
                 }]}, counts={"returned": 0, "total": None}, data={"incidents": [],
                     "assessment": {
                         "status": "unassessed_at_materialization_cap", "counts": counts,
+                        "meaning": ("the incidents were not built at this size; the empty list is not an absence "
+                                    "of incidents"),
                         "omission": "incident membership and links were not materialized",
                         "fetch": ("use list_findings page=1 for the complete finding index; "
                                   "incident correlation remains explicitly unassessed"),

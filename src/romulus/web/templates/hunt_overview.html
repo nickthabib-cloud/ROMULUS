@@ -1,5 +1,5 @@
 {% extends "hunt_base.html" %}
-{% from 'agent_macros.html' import cites %}
+{% from 'agent_macros.html' import cites, ai_text %}
 {% from 'ui_macros.html' import lane_bar, finding_claim %}
 {% block tab %}
 {% set url = head.hunt_url %}
@@ -95,7 +95,7 @@
         <p class="small"><b>{{ ov.assessment.header }}</b></p>
         {% if ov.overall %}
         <ul class="statements">
-          {% for sentence in ov.overall.sentences %}<li>{{ sentence.text }} <span class="cites">{{ cites(sentence.cites) }}</span> <span class="kind">({{ sentence.kind }})</span>{% if sentence.suspicious_content %} <b class="flag">Cites only content flagged as possible prompt injection.</b>{% endif %}{% if sentence.cites_more %} <span class="help small">{{ sentence.cites_more }} more citations</span>{% endif %}</li>{% endfor %}
+          {% for sentence in ov.overall.sentences %}<li>{{ ai_text(sentence.parts) }} <span class="cites">{{ cites(sentence.cites) }}</span> <span class="kind">({{ sentence.kind }})</span>{% if sentence.suspicious_content %} <b class="flag">Cites only content flagged as possible prompt injection.</b>{% endif %}{% if sentence.cites_more %} <span class="help small">{{ sentence.cites_more }} more citations</span>{% endif %}</li>{% endfor %}
         </ul>
         {% if ov.overall.more %}<p class="help small">{{ ov.overall.more }} more overall statements · <a href="{{ url(h.id) }}#reports">Complete report</a></p>{% endif %}
         {% else %}<p class="help">The assessment has no overall statements; its other sections are on the AI assessment tab.</p>{% endif %}

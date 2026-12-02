@@ -15,7 +15,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import IntegrityError
 
 from romulus.agent.aliases import AliasBook
-from romulus.agent.dossier import build_dossier
 from romulus.agent.grounding import (
     SUPPORT_CATEGORIES,
     EvidenceStrength,
@@ -40,7 +39,12 @@ from romulus.agent.toolbox import argument_schema
 from romulus.detect.metadata import ATTACK_TACTICS
 from romulus.evidence.raw_citation import RAW_GATE, RAW_LABEL_PLURAL
 from romulus.report.incidents import build_incident_graph
-from romulus.report.manifest import NARRATIVE_PARAGRAPHS, NARRATIVE_SENTENCES, coverage_for_hunt
+from romulus.report.manifest import (
+    NARRATIVE_PARAGRAPHS,
+    NARRATIVE_SENTENCES,
+    coverage_for_hunt,
+    coverage_summary,
+)
 from romulus.report.markdown import (
     ATTACK_STEPS,
     CONTEXT_PHASE,
@@ -771,7 +775,6 @@ def _assessment_input(repo, hunt_id: str, token_budget: int, *, owner_token=None
     else of the ranking."""
     triage = triage if triage is not None else stored_triage_context(repo, hunt_id, enabled=True)
     evidence = EvidenceStrength(repo, hunt_id, triage)
-    dossier = build_dossier(repo, hunt_id, token_budget=token_budget, owner_token=owner_token)
     hypotheses = repo.agent_hypotheses(hunt_id)
     order = {"supported": 0, "open": 1, "weakened": 2, "refuted": 3, "abandoned": 4}
     aliases = AliasBook(repo, hunt_id, owner_token=owner_token)
@@ -786,7 +789,7 @@ def _assessment_input(repo, hunt_id: str, token_budget: int, *, owner_token=None
                           aliases.alias_for({"finding": "F", "evidence": "E", "link": "L", "agent_link": "A",
                                              "raw_record": "Q"}[c["target_kind"]],
                                             c["target_id"]) for c in cites]})
-    from romulus.report.incidents import build_incident_graph
+    # incidents group deterministic findings only (the report's graph keeps agent findings out of them too)
     graph = build_incident_graph(repo, hunt_id, _report_findings(repo, hunt_id))
     candidate_by_id = {row["id"]: row for row in repo.candidates(hunt_id)
                        if row.get("provenance", "deterministic") != "agent"}
@@ -851,10 +854,16 @@ def _assessment_input(repo, hunt_id: str, token_budget: int, *, owner_token=None
             if not strength.deterministic:
                 # an agent proposal never supports the narrative: it is not presented as Reported evidence
                 entry.pop("reported")
+    # coverage as the report counts it: exact totals, never trimmed (the prompt says how to read them), and the
+    # first gap rows, trimmable like the other sections
+    coverage = coverage_summary(repo, hunt_id)
+    gap_rows = coverage.pop("gaps")
+    coverage.pop("meaning")
     output = {"triage": triage.view(), "hypotheses": cards,
               "agent_findings": agent_findings,
               "agent_links": agent_link_cards, "incidents": incident_cards,
-              "coverage_gaps": dossier.payload.get("scope", {}).get("coverage", {}).get("gaps", [])}
+              "incident_count": len(graph.get("incidents", [])),
+              "coverage": coverage, "coverage_gaps": gap_rows}
     caps = getattr(repo, "agent_source_query_caps", None)
     reached = caps(hunt_id, limiting_only=True) if caps is not None else {}
     if reached:

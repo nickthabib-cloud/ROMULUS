@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 from romulus.detect.netdef import coverage_shown
 from romulus.evidence.mentions import MENTION_LABEL_SHORT
+from romulus.report import ai_refs
 from romulus.report.mentions import coverage_lines, snippet
 
 BANNER = "UNCLASSIFIED // FOR TRAINING USE"
@@ -928,6 +929,8 @@ def _assessment_section(m: dict) -> list[str]:
         return []
     body = assessment.get("body") or {}
     out = ["## AI assessment", "", esc(assessment.get("header") or "Template narrative."), ""]
+    # each finding alias in the model's text is shown as that finding's number in this report
+    refs, numbers = assessment.get("references") or {}, ai_refs.report_numbers(m)
 
     def sentence(item: dict) -> str:
         cites = ", ".join(code(value) + (f" ({RAW_CITE_LABEL})" if cite_text(None, value) != str(value) else "")
@@ -937,7 +940,8 @@ def _assessment_section(m: dict) -> list[str]:
                   if item.get("suspicious_content") else "")
         # in a context paragraph, a sentence citing a lifted finding is set apart from the muted prose
         strong = f" **({STRONG_SENTENCE_LABEL})**" if item.get("strong_support") else ""
-        return f"- *{esc(item.get('kind', 'inferred'))}:* {esc(item.get('text', ''))}{suffix}{strong}{marker}"
+        text = ai_refs.markdown(item.get("text", ""), refs, numbers, esc, code)
+        return f"- *{esc(item.get('kind', 'inferred'))}:* {text}{suffix}{strong}{marker}"
 
     visible = {finding["id"] for finding in m.get("findings") or []}
 
@@ -993,12 +997,13 @@ def _hypotheses_section(m: dict) -> list[str]:
     notes = {(item["target_kind"], item["target_id"]): item.get("notes") or []
              for item in ai.get("agent_notes") or []}
     out = ["## Hypotheses", ""]
+    refs, numbers = (m.get("ai_assessment") or {}).get("references") or {}, ai_refs.report_numbers(m)
     if not hypotheses:
         out += ["No agent hypotheses were recorded.", ""]
     for hypothesis in hypotheses:
         hid = hypothesis["id"]
         out += [f"### {esc(hid)} · {esc(hypothesis['status'])} · {esc(hypothesis['confidence'])}", "",
-                esc(hypothesis["statement"]), "",
+                ai_refs.markdown(hypothesis["statement"], refs, numbers, esc, code), "",
                 f"- Techniques: {esc(', '.join(hypothesis.get('techniques') or []) or 'none')}",
                 f"- Entities: {esc(', '.join(hypothesis.get('entity_ids') or []) or 'none')}",
                 f"- Sessions run: {hypothesis.get('sessions_run', 0)}",
@@ -1508,8 +1513,10 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
         out += ["**Agent hypothesis edges**", "",
                 "These proposed relationships are hypotheses; they never join or alter incidents.", "",
                 "| From | To | Relation | Style | Rationale |", "|---|---|---|---|---|"]
+        refs, numbers = (m.get("ai_assessment") or {}).get("references") or {}, ai_refs.report_numbers(m)
         out += [f"| `{esc(link['from'])}` | `{esc(link['to'])}` | {esc(link['relation'])} | "
-                f"Agent hypothesis | {cell(link['rationale'])}{cell(_raw_cites_suffix(link.get('cites')))} |"
+                f"Agent hypothesis | {ai_refs.markdown(link['rationale'], refs, numbers, cell, code)}"
+                f"{cell(_raw_cites_suffix(link.get('cites')))} |"
                 for link in graph["agent_links"]]
         out.append("")
 

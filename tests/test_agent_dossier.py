@@ -501,9 +501,13 @@ def test_materialization_cap_switches_before_unbounded_graph_and_coverage_reads(
     assert dossier.payload["incidents_status"]["status"] == unassessed
     assert dossier.payload["incidents_status"]["omission"]
     assert dossier.payload["incidents_status"]["fetch"]
-    for name in ("rules", "gaps", "not_assessed"):
+    status = dossier.payload["scope"]["coverage"]["collections"]["rules"]
+    assert status["status"] == unassessed and status["omission"] and status["fetch"]
+    # gaps and not-assessed rows: exact totals from SQL aggregates and the first rows, at any size
+    summary = dossier.payload["scope"]["coverage"]["summary"]
+    for name, total in (("gaps", "gap_count"), ("not_assessed", "not_assessed_count")):
         status = dossier.payload["scope"]["coverage"]["collections"][name]
-        assert status["status"] == unassessed and status["omission"] and status["fetch"]
+        assert status["total"] == summary[total] and status["shown"] <= status["total"] and status["fetch"]
     for name in ("unfinished_anchors", "link_tiers_not_reached", "partial_links"):
         status = dossier.payload["expansion"]["collections"][name]
         assert status["status"] == unassessed and status["omission"] and status["fetch"]

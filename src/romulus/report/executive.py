@@ -17,7 +17,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from romulus.detect.netdef import coverage_shown
 from romulus.evidence.raw_citation import RAW_LABEL_PLURAL
-from romulus.report import attack_path, ooxml
+from romulus.report import ai_refs, attack_path, ooxml
 from romulus.report.markdown import (
     BANNER,
     MENTION_SECTION_TITLE,
@@ -488,9 +488,11 @@ def _agent_records(body: _Body, m: dict, technical_name: str) -> None:
     if hypotheses:
         body.heading("Agent hypotheses (AI-generated, unconfirmed)", 3)
         shown = hypotheses[:AGENT_HYPOTHESES]
+        # each finding alias in a statement as that finding's number in this report's finding index
+        refs, numbers = (m.get("ai_assessment") or {}).get("references") or {}, _numbers(report_order(m))
         body.table(["Hypothesis", "Status", "Confidence", "Statement (AI)"], [1500, 1300, 1200, 5360],
                    ([str(item.get("id")), str(item.get("status")), str(item.get("confidence")),
-                     str(item.get("statement") or "")] for item in shown))
+                     ai_refs.plain(str(item.get("statement") or ""), refs, numbers)] for item in shown))
         if len(hypotheses) > len(shown):
             body.p(f"{len(hypotheses) - len(shown)} more agent hypothesis(es) are in {technical_name} (Hypotheses).",
                    style="Muted")
@@ -520,12 +522,15 @@ def _assessment(body: _Body, m: dict, technical_name: str) -> None:
     body.p(assessment.get("header") or "Template narrative.", style="AiCallout")
     if assessment.get("source") == "agent":
         body.p(AI_LABEL, style="Muted")
+    # each finding alias in the model's text is shown as that finding's number in this report's finding index
+    refs, numbers = assessment.get("references") or {}, _numbers(report_order(m))
 
     def statement(sentence, *, muted=False):
         cites = ", ".join(cite_text(None, cite) for cite in sentence.get("cites") or [])
         suffix = f" [{cites}]" if cites else ""
         marker = " Cites only content flagged as possible prompt injection." if sentence.get("suspicious_content") else ""
-        body.p(f"{sentence.get('kind', 'inferred')}: {sentence.get('text', '')}{suffix}{marker}", style="ListLine",
+        text = ai_refs.plain(sentence.get("text", ""), refs, numbers)
+        body.p(f"{sentence.get('kind', 'inferred')}: {text}{suffix}{marker}", style="ListLine",
                italic=muted, color=MUTED_COLOR if muted else None)
 
     if "narrative" in assessment:
