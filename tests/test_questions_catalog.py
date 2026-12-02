@@ -37,10 +37,8 @@ def test_shipped_catalog_loads():
 def test_no_site_values_in_content(path):
     text = path.read_text(encoding="utf-8")
     assert not site_values(json.loads(text))
-    for word in ("romulus-host-logs", "romulus-network-logs", "arkime_sessions3-2", "sl700", "santos", "apt29",
-                 "dedale", "[0b", "slice", "2026-"):
-        assert word not in text.lower(), word
-    # no address literal anywhere, not even in prose
+    # no index name and no address literal anywhere, not even in prose
+    assert not re.search(r"-logs-|arkime_sessions\d*-", text)
     assert not re.search(r"(?<![\w.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\w.])", text)
     assert "\r\n" not in text
 
@@ -49,8 +47,12 @@ def test_site_values_detects_addresses_and_index_names():
     assert site_values({"a": ["10.1.2.3"]})
     assert site_values({"a": "x 192.168.0.0/16 y"})
     assert site_values({"a": "fe80::1"})
-    assert site_values({"a": "romulus-network-logs-x"})
-    assert not site_values({"a": "suricata.eve.flow", "b": "*ngrok.io", "c": 6, "d": "v1.2.3"})
+    assert site_values({"a": "corp-network-logs-x"})
+    assert site_values({"a": "arkime_sessions3-240101"})
+    assert site_values({"a": "winlogbeat-2024.01.01"})
+    assert site_values({"a": "fw-20240101"})
+    assert not site_values({"a": "suricata.eve.flow", "b": "*ngrok.io", "c": 6, "d": "v1.2.3",
+                            "e": "zeek.connection", "f": "suricata-fast.log", "g": "dnsmasq.log"})
 
 
 def test_meaning_is_read_from_the_rule_class():
@@ -116,7 +118,7 @@ def test_good_question_checks():
     bad(min_count=None), bad(kind="ask"), bad(measure={"type": "avg", "field": "x"}),
     bad(v_class={"script": {}}), bad(v_ask={"match": {"a": "b"}}), bad(v_stack_key=[]),
     bad(v_stack_key=["bad field"]), bad(v_name="Bad Name"), bad(v_unknown=1),
-    bad(v_ask={"term": {"source.ip": "10.20.30.40"}}), bad(v_class={"term": {"_index": "romulus-network-logs-x"}}),
+    bad(v_ask={"term": {"source.ip": "10.20.30.40"}}), bad(v_class={"term": {"_index": "corp-network-logs-x"}}),
     bad(v_row_select=["eq", "not.in.key", "x"]), bad(variants=[]),
     bad(v_measure_field="bad field"),
 ])

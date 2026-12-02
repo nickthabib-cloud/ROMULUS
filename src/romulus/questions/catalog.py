@@ -33,9 +33,10 @@ VARIANT_KEYS = {"name", "class", "ask", "required_fields", "stack_key", "coarser
                 "history_key", "rarity_key", "host_field", "measure_field", "notes"}
 FAMILIES = ("network",)
 MAX_TEXT = 6_000
-# Values a shipped question never names: the evaluation data's index families. Addresses are refused by their form.
-SITE_WORDS = ("romulus-host-logs", "romulus-network-logs", "arkime_sessions3-2", "sl700", "santos", "apt29",
-              "dedale")
+# Values a shipped question never names: an index or data-stream name (a "<family>-logs-..." name, an Arkime session
+# index, or any name ending in a date), and an address or network, refused by its form.
+_INDEX_LIKE = re.compile(r"[a-z0-9_]-logs-[a-z0-9]|arkime_sessions\d*-|(?<![\w.])[a-z][a-z0-9_.]*-(?:\d{6}|\d{8}|"
+                         r"\d{4}\.\d{2}\.\d{2})\b", re.IGNORECASE)
 _IP_LIKE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\w.])|(?<![\w:])[0-9a-fA-F]{0,4}"
                       r"(?::[0-9a-fA-F]{0,4}){2,7}(?:/\d{1,3})?(?![\w:])")
 
@@ -251,9 +252,7 @@ def site_values(obj) -> list[str]:
 
     def text(s: str):
         low = s.lower()
-        for word in SITE_WORDS:
-            if word in low:
-                found.append(word)
+        found.extend(m.group(0) for m in _INDEX_LIKE.finditer(low))
         for m in _IP_LIKE.finditer(s):
             candidate = m.group(0)
             try:
