@@ -38,7 +38,7 @@ def vals(d: dict, f: str) -> list:
 def tms(v, seconds: bool = False) -> float:
     if isinstance(v, (int, float)):
         return float(v) * (1000 if seconds else 1)
-    return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp() * 1000
+    return datetime.fromisoformat(v).timestamp() * 1000
 
 
 def wc_regex(pat: str) -> str:
@@ -123,7 +123,7 @@ class FakeES:
             val, ci = (p["value"], p.get("case_insensitive")) if isinstance(p, dict) else (p, False)
             if k == "prefix":
                 return any((str(x).lower().startswith(val.lower()) if ci else str(x).startswith(val)) for x in xs)
-            rx = re.compile(wc_regex(val), (re.I if ci else 0) | re.S)
+            rx = re.compile(wc_regex(val), (re.IGNORECASE if ci else 0) | re.DOTALL)
             return any(rx.fullmatch(str(x)) for x in xs)
         if k == "range":
             secs = self.seconds_time.get(index) == f

@@ -3,10 +3,10 @@
 from datetime import UTC, datetime
 
 import pytest
-from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
 
 from romulus.questions.engine import run_questions
 from romulus.sources.models import Window
+from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
 
 W = Window(start=WINDOW[0], end=WINDOW[1])
 BASE = datetime(2024, 1, 1, 10, 0, tzinfo=UTC).timestamp()

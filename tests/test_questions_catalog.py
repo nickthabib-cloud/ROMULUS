@@ -7,7 +7,14 @@ from pathlib import Path
 import pytest
 
 from romulus.content.shipped import shipped_dir
-from romulus.questions.catalog import CatalogError, check_question, load_catalog, load_file, meaning_of, site_values
+from romulus.questions.catalog import (
+    CatalogError,
+    check_question,
+    load_catalog,
+    load_file,
+    meaning_of,
+    site_values,
+)
 from romulus.questions.known_bad import load_known_bad
 from romulus.questions.views import load_views
 

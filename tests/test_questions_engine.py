@@ -2,11 +2,10 @@
 sink, on a hunt with an EVE flow index and Arkime daily session indices."""
 import json
 
-from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
-
 from romulus.questions import budget
 from romulus.questions.engine import run_questions
 from romulus.sources.models import Window
+from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
 
 W = Window(start=WINDOW[0], end=WINDOW[1])
 
@@ -46,7 +45,7 @@ def run(**kw):
 
 
 def test_summary_totals_by_source_and_family():
-    summary, sink, es = run()
+    summary, sink, _es = run()
     assert summary["engine"]["name"] == "questions" and not summary["partial"] and summary["caps_reached"] == []
     assert set(summary["per_family"]) >= {"network", "alert", "indicator", "mention"}
     assert set(summary["per_target"]) >= {"net-eve", "sess-1,sess-2", "*"}

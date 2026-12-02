@@ -1,13 +1,13 @@
 """Known bad: indicator lookups chunked and counted first, mapped back by the indicator rule's matching; IDS alerts
 stacked by signature, then by pair for the rare and the most severe."""
 import pytest
-from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
 
 from romulus.detect.indicators import Indicator, IndicatorSet
 from romulus.questions import budget
 from romulus.questions import known_bad as K
 from romulus.questions.orient import Orienter
 from romulus.questions.reader import Reader
+from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
 
 
 def setup(docs_by_index, contracts=None, text_fields=()):
@@ -38,7 +38,7 @@ def net_docs():
 
 def test_indicator_lookups_are_chunked_counted_first_and_mapped_back(monkeypatch):
     monkeypatch.setattr(K, "CHUNK", {**K.CHUNK, "ip": 2, "domain": 1, "exact_ci": 2})
-    kb, o, sink, es = setup({"net-a": net_docs()})
+    kb, _o, sink, es = setup({"net-a": net_docs()})
     content = K.load_known_bad()
     indicators = IndicatorSet([
         ind("ind.ip", "ip", "203.0.113.7", "198.51.100.200", "192.0.2.44", "198.18.0.1", "198.18.0.2"),
@@ -47,7 +47,7 @@ def test_indicator_lookups_are_chunked_counted_first_and_mapped_back(monkeypatch
         ind("ind.ja3", "ja3", "abcdef0123"),
         ind("ind.hassh", "hassh", "aa" * 16, lane="high"),
     ])
-    kb.indicators(content, indicators, lambda: [])
+    kb.indicators(content, indicators, list)
     ip_run = sink.run("ioc.indicator_match/ip", "net-a")
     lookups = [s for s in ip_run.steps if s.get("step") == "lookup"]
     # 5 values in chunks of 2, on each address field the source maps, each chunk counted
@@ -70,8 +70,8 @@ def test_indicator_lookups_are_chunked_counted_first_and_mapped_back(monkeypatch
 
 
 def test_a_zero_indicator_lookup_is_positive_only():
-    kb, o, sink, es = setup({"net-a": net_docs()})
-    kb.indicators(K.load_known_bad(), IndicatorSet([ind("ind.ip", "ip", "198.18.0.1")]), lambda: [])
+    kb, _o, sink, _es = setup({"net-a": net_docs()})
+    kb.indicators(K.load_known_bad(), IndicatorSet([ind("ind.ip", "ip", "198.18.0.1")]), list)
     r = sink.run("ioc.indicator_match/ip", "net-a")
     assert r.state == "small" and r.n == 0 and r.u is None and any(s.get("step") == "positive_only" for s in r.steps)
     assert not sink.entries
@@ -80,9 +80,9 @@ def test_a_zero_indicator_lookup_is_positive_only():
 def test_program_names_match_by_basename_on_host_sources():
     docs = [{"_id": f"p{i}", "@timestamp": T(i), "host.name": "h1", "process.executable": path}
             for i, path in enumerate(["/tmp/LinPEAS.sh", "/usr/bin/linpeas.sh.bak", "C:\\t\\linpeas.sh", "/bin/ls"])]
-    kb, o, sink, es = setup({"host-a": docs}, {"host-a": contract("host-a", role="host", os_family="linux")})
+    kb, _o, sink, _es = setup({"host-a": docs}, {"host-a": contract("host-a", role="host", os_family="linux")})
     kb.indicators(K.load_known_bad(), IndicatorSet([ind("ind.tool.linpeas", "program_name", "linpeas.sh",
-                                                        lane="high")]), lambda: [])
+                                                        lane="high")]), list)
     e = sink.entries["ioc.indicator_match/program_name|host-a|indicator|ind.tool.linpeas"]
     assert sorted(r.key["process.executable"] for r in e.rows) == ["/tmp/LinPEAS.sh", "C:\\t\\linpeas.sh"]
     assert e.lane == "lead" and e.strong and any("high lane" in n for n in e.notes)
@@ -99,8 +99,8 @@ def test_alert_stacks_rare_and_severe_first_with_pairs(monkeypatch):
     docs = [alert(i, 100, 3, dst=f"10.0.1.{i}") for i in range(40)]           # common, low severity
     docs += [alert(100 + i, 200, 1, dst=f"10.0.2.{i % 3}") for i in range(30)]  # severe
     docs += [alert(200 + i, 300, 2) for i in range(2)]                          # rare
-    kb, o, sink, es = setup({"net-a": docs})
-    kb.alerts(K.load_known_bad(), o, lambda: [])
+    kb, o, sink, _es = setup({"net-a": docs})
+    kb.alerts(K.load_known_bad(), o, list)
     run = sink.run("net.suricata_alert_stack/alerts/eve-typed", "net-a")
     assert run.state == "rows_judged" and run.n == 72 and run.u == 0
     order = [x[1].rsplit("|", 1)[1] for x in sink.order if x[0] == "entry"]
@@ -117,8 +117,8 @@ def test_alert_stacks_rare_and_severe_first_with_pairs(monkeypatch):
 def test_signatures_past_the_row_limit_are_one_broad_entry(monkeypatch):
     monkeypatch.setattr(budget, "ROW_ANSWER", 2)
     docs = [alert(i, 1000 + i % 5, 3) for i in range(25)]
-    kb, o, sink, es = setup({"net-a": docs})
-    kb.alerts(K.load_known_bad(), o, lambda: [])
+    kb, o, sink, _es = setup({"net-a": docs})
+    kb.alerts(K.load_known_bad(), o, list)
     kinds = sorted(e.kind for e in sink.entries.values())
     assert kinds == ["alert", "alert", "broad"]
     broad = sink.entries["net.suricata_alert_stack/alerts/eve-typed|net-a|broad"]
@@ -126,7 +126,7 @@ def test_signatures_past_the_row_limit_are_one_broad_entry(monkeypatch):
 
 
 def test_a_cap_makes_known_bad_not_asked():
-    kb, o, sink, es = setup({"net-a": [alert(1, 5, 1)]})
+    kb, o, sink, _es = setup({"net-a": [alert(1, 5, 1)]})
     kb.alerts(K.load_known_bad(), o, lambda: ["records fetched"])
     r = sink.run("net.suricata_alert_stack/alerts/eve-typed", "net-a")
     assert r.state == "not_asked" and "records fetched" in r.reason

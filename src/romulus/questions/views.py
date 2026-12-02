@@ -21,8 +21,16 @@ from romulus.questions import budget
 from romulus.questions.catalog import CatalogError, site_values
 from romulus.questions.entries import LeadRow, ViewResult
 from romulus.questions.guard import FIELD_NAME, GuardError, QueryFormError, validate_query
-from romulus.questions.reader import AND, Acct, NotAskable, Unresolved, agg_time, date_format, row_query, \
-    window_clause
+from romulus.questions.reader import (
+    AND,
+    Acct,
+    NotAskable,
+    Unresolved,
+    agg_time,
+    date_format,
+    row_query,
+    window_clause,
+)
 from romulus.sources.compile import numeric_milliseconds
 
 HOUR = 3600

@@ -371,9 +371,8 @@ def mention_question(pattern, index: int, source, fields, host_field: str | None
     routes, unaskable, asked = [], [], []
     for f, kind, twin in fields:
         q, missing = field_query(f, kind, alts, twin)
-        if missing and kind in ("text", "json", "kw", "kw_multi"):
-            if kind in ("text", "json") and not twin:
-                unaskable.append(f)
+        if missing and kind in ("text", "json") and not twin:
+            unaskable.append(f)
         if q is not None:
             routes.append(q)
             if f not in asked:

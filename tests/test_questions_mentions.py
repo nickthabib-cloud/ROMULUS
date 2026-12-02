@@ -3,13 +3,13 @@ as mentions through the whole engine."""
 import textwrap
 
 import pytest
-from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
 
 from romulus.content.mention_patterns import MentionPattern, load_mention_patterns
 from romulus.questions import mentions as M
 from romulus.questions.engine import run_questions
 from romulus.questions.guard import validate_query
 from romulus.sources.models import Window
+from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
 
 
 def pattern(match, *, case_sensitive=False, strength="strong", telemetry=("any",), title="Example tool"):

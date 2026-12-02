@@ -1,10 +1,9 @@
 """Orient: sources, coverage and gaps, history, canaries, and which question variants are askable where."""
-from tests.questions_fake import WINDOW, FakeES, T, contract
-
 from romulus.questions import budget
 from romulus.questions.catalog import load_catalog
 from romulus.questions.orient import Orienter
 from romulus.questions.reader import Reader
+from tests.questions_fake import WINDOW, FakeES, T, contract
 
 
 def flows(n, index_shape="typed", start=0, **extra):

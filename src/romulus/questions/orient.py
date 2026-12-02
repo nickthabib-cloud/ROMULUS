@@ -409,7 +409,7 @@ class Orienter:
                     + ", ".join(reasons) + ")"))
 
     def _variant_problems(self, q: Question, v: Variant, s: SourceInfo) -> tuple[str | None, set]:
-        mt, mf = q.measure_of(v) if q.kind == "view" else ("count", None)
+        _mt, mf = q.measure_of(v) if q.kind == "view" else ("count", None)
         must = set(v.stack_key) | set(v.required_fields or ()) | ({mf} if mf else set())
         optional = {f for ck in v.coarser_keys for f in ck} | set(v.history_key or ()) | set(v.rarity_key or ())
         missing = sorted(f for f in must if not s.has(f))
@@ -454,7 +454,7 @@ class Orienter:
             hosts.pop() if len(hosts) == 1 else None)
         history = (self.start - timedelta(days=budget.HISTORY_DAYS), self.start) if any(s.history for s in group) \
             else None
-        mt, mf = q.measure_of(v) if q.kind == "view" else ("count", None)
+        _mt, mf = q.measure_of(v) if q.kind == "view" else ("count", None)
         wanted = [first.contract.time_field] + ([host_field] if host_field else []) + list(v.stack_key)
         wanted += [mf] if mf else []
         wanted += list(v.required_fields or ())

@@ -3,7 +3,6 @@ a few hundred documents; the logic is the same at full size."""
 import json
 
 import pytest
-from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
 
 from romulus.errors import SourceError
 from romulus.questions import budget
@@ -11,6 +10,7 @@ from romulus.questions import ladder as L
 from romulus.questions.catalog import check_question
 from romulus.questions.ladder import Ladder, Part, emit
 from romulus.questions.reader import Reader
+from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
 
 IDX = "net-a"
 FLOW = {"term": {"event.dataset": "flow"}}
@@ -78,7 +78,7 @@ def test_small_answer_cites_every_record_within_the_window():
     docs = [flow(i, T(i), source__ip=f"10.0.0.{i % 3}") for i in range(10)]
     docs += [flow(100 + i, T(0, hour=9), source__ip="10.0.0.1") for i in range(5)]       # before the window
     docs += [flow(200 + i, T(30), destination__ip="x") for i in range(2)]                 # no source: U
-    o, sink, es, _ = run(docs, question(kind="ask"))
+    _o, sink, es, _ = run(docs, question(kind="ask"))
     run_ = sink.runs[0]
     assert (run_.state, run_.n, run_.u) == ("small", 10, 2)
     e = only_entry(sink)
@@ -204,7 +204,7 @@ def test_a_row_that_does_not_reproduce_is_not_an_answer():
                     "aggregations": {}}
         return None
     q = question(min_count=25, measure={"type": "distinct", "field": "destination.port"}, judgment=True)
-    o, sink, _es, _ = run(docs, q, fail=recount_differs)
+    o, _sink, _es, _ = run(docs, q, fail=recount_differs)
     assert o.state == "rows_judged" and [r.key["source.ip"] for r in o.rows] == ["10.0.0.1"]
     assert any("did not re-count" in n for n in o.notes)
 
@@ -240,10 +240,10 @@ def test_strong_stream_past_the_ceiling_says_what_was_not_reached():
     assert not e.complete and e.n == 80 and e.n_cited == 50 and all(row.query is None for row in e.rows)
 
 
-SWEEP = dict(qid="net.horizontal_sweep/strong-tcp", rule="net.horizontal_sweep", strong=True, judgment=True,
-             min_count=64, measure={"type": "distinct", "field": "destination.ip"},
-             stack_key=["source.ip", "destination.port"], ask={"term": {"network.transport": "tcp"}},
-             required_fields=["network.transport"])
+SWEEP = {"qid": "net.horizontal_sweep/strong-tcp", "rule": "net.horizontal_sweep", "strong": True, "judgment": True,
+             "min_count": 64, "measure": {"type": "distinct", "field": "destination.ip"},
+             "stack_key": ["source.ip", "destination.port"], "ask": {"term": {"network.transport": "tcp"}},
+             "required_fields": ["network.transport"]}
 
 
 def sweep_docs(src, n, port=445, start=0, prefix="10.1"):
@@ -253,7 +253,7 @@ def sweep_docs(src, n, port=445, start=0, prefix="10.1"):
 
 def test_strong_sweep_answers_with_bounded_rows_not_a_stream():
     docs = sweep_docs("10.0.0.5", 400) + sweep_docs("10.0.0.6", 70, port=22) + sweep_docs("10.0.0.7", 30)
-    o, sink, _es, hb = run(docs, question(**SWEEP))
+    _o, sink, _es, hb = run(docs, question(**SWEEP))
     r = sink.runs[0]
     assert r.state == "rows_judged" and r.n == 500 and r.counters.stream_records == 0 and hb.stream == 0
     e = only_entry(sink)
