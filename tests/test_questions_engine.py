@@ -136,3 +136,48 @@ def test_protected_targets_are_never_read():
     assert summary["orient"]["sources"] == 3
     assert not any("dedale" in (t or "") for _k, t, _b in es.log)
     assert sink.run("orient", "dedale-net-1").state == "not_asked"
+
+
+def test_every_catalog_question_has_a_record():
+    from romulus.questions.catalog import load_catalog
+    _summary, sink, _es = run()
+    ids = {r.question_id for r in sink.runs}
+    for q in load_catalog().questions:
+        names = {f"{q.id}/{v.name}" for v in q.variants}
+        assert q.id in ids or ids & names, q.id
+
+
+def test_a_timeout_in_one_class_count_is_that_variant_unresolved():
+    docs, contracts = hunt_docs()
+
+    def fail(kind, target, body):
+        q = json.dumps(body.get("query"))
+        if kind == "search" and target == "net-eve" and '"suricata.eve.event_type": "dns"' in q \
+                and "aggs" not in body:
+            return {"timed_out": True, "_shards": {"failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}}}
+        return None
+    es = FakeES(docs, fail=fail)
+    sink = Sink()
+    summary = run_questions(es, {}, list(docs), contracts, W, sink)
+    r = sink.run("net.dns_nxdomain_burst/view/eve-typed", "net-eve")
+    assert r.state == "unresolved" and "class count failed" in r.reason
+    assert summary["questions"] == len(sink.runs)
+
+
+def test_a_cluster_that_times_out_everything_still_returns_a_summary():
+    docs, contracts = hunt_docs()
+
+    def fail(kind, target, body):
+        if kind == "search":
+            return {"timed_out": True, "_shards": {"failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}}}
+        return None
+    es = FakeES(docs, fail=fail)
+    sink = Sink()
+    summary = run_questions(es, {}, list(docs), contracts, W, sink)
+    assert not sink.entries
+    orient_runs = [r for r in sink.runs if r.question_id == "orient"]
+    assert len(orient_runs) == 3 and all(r.state == "unresolved" for r in orient_runs)
+    stars = [r for r in sink.runs if r.target == "*" and r.question_id.startswith("net.")
+             and r.reason and "could not be read" in r.reason]
+    assert stars and all(r.state == "unresolved" for r in stars)
+    assert summary["states"].get("small", 0) == 0

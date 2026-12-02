@@ -84,9 +84,18 @@ class Views:
         acct = Acct()
         shown = 0
         for shape in shapes:
-            sources = [s for _t, s in sorted(self.o.sources.items())
-                       if not s.error and s.records and orienter.class_count(s, shape.cls) > 0
-                       and s.aggregatable(shape.source) and s.aggregatable(shape.destination)]
+            sources = []
+            for _t, s in sorted(self.o.sources.items()):
+                if s.error or not s.records:
+                    continue
+                n, _state, why = orienter.class_state(s, shape.cls)
+                if n is None:
+                    self.sink.view(ViewResult(view_id=f"view.unavailable/{shape.name}", target=s.target,
+                                              title=f"Views not available: {why}"[:200], rows=(), rows_total=None,
+                                              partial=True))
+                    continue
+                if n and s.aggregatable(shape.source) and s.aggregatable(shape.destination):
+                    sources.append(s)
             # the sources of one shape that share a time field are one view (daily indices of one pattern)
             for group in orienter._groups(sources):
                 target = ",".join(s.target for s in group)

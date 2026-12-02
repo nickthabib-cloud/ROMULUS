@@ -236,20 +236,32 @@ class Orienter:
         s.top_hosts = [str(b.get("key")) for b in (aggs.get("top") or {}).get("buckets", [])]
 
     # ---- classes, fields and canaries ----------------------------------------------------------------------------
-    def class_count(self, s: SourceInfo, cls: dict) -> int:
+    def class_state(self, s: SourceInfo, cls: dict) -> tuple[int | None, str | None, str | None]:
+        """(records of the class in the window, None, None), or (None, state, reason) when the count could not be
+        read: `not_askable` when the cluster refused it, `unresolved` on a timeout or another failure. A class whose
+        fields the source does not map at all holds no records."""
         k = (_key(cls), s.target)
         if k not in self.o.class_counts:
             fields = set()
             validate_query(cls, fields)
             if not any(s.has(f) for f in fields):
-                self.o.class_counts[k] = 0
+                self.o.class_counts[k] = (0, None, None)
             else:
                 W = window_clause(s.contract, self.start, self.end)
                 try:
-                    self.o.class_counts[k] = self.reader.count(None, s.target, AND(W, cls))
-                except NotAskable:
-                    self.o.class_counts[k] = 0
+                    self.o.class_counts[k] = (self.reader.count(None, s.target, AND(W, cls)), None, None)
+                except NotAskable as e:
+                    self.o.class_counts[k] = (None, "not_askable", f"the class count was refused: {e}")
+                except (Unresolved, GuardError) as e:
+                    self.o.class_counts[k] = (None, "unresolved", f"the class count failed: {e}")
         return self.o.class_counts[k]
+
+    def class_count(self, s: SourceInfo, cls: dict) -> int:
+        """Records of the class in the window; Unresolved when the count could not be read."""
+        n, _state, reason = self.class_state(s, cls)
+        if n is None:
+            raise Unresolved(reason)
+        return n
 
     def presence(self, s: SourceInfo, cls: dict, fields) -> dict:
         """Records of the class in the window holding each field (a field the source does not map holds none)."""
@@ -267,9 +279,9 @@ class Orienter:
                 r = self.reader.search(None, s.target, AND(W, cls), aggs)
                 for j, f in enumerate(chunk):
                     have[f] = int((r.get("aggregations") or {}).get(f"f{j}", {}).get("doc_count", 0))
-            except NotAskable:
+            except (NotAskable, Unresolved, GuardError):
                 for f in chunk:
-                    have[f] = 0
+                    have[f] = None          # unknown: never taken for "no values"
         return have
 
     def canary(self, s: SourceInfo, form: str, f: str) -> str:
@@ -374,20 +386,32 @@ class Orienter:
 
     # ---- variants -> parts ---------------------------------------------------------------------------------------
     def plan(self, questions: list[Question]) -> None:
+        unread = [t for t, s in self.o.sources.items() if s.error]
         for q in questions:
             per_variant: list[tuple[Variant, list[SourceInfo], set]] = []
             reasons: list[str] = []
+            recorded = False
+            # sources whose records the rule would read but that this question cannot ask there: the rule's measure
+            # may sit in them, so they count among the sources a shared threshold is divided over
+            unasked = 0
             for v in q.variants:
                 askable, no_values_all = [], None
                 for t, s in self.o.sources.items():
                     if s.error or not s.records:
                         continue
-                    if self.class_count(s, v.cls) == 0:
+                    n, state, why = self.class_state(s, v.cls)
+                    if n is None:
+                        self.o.not_askable.append(not_asked_run(q, t, state, why, run_id=f"{q.id}/{v.name}"))
+                        recorded = True
+                        unasked += 1
                         continue
-                    problem, no_values = self._variant_problems(q, v, s)
+                    if n == 0:
+                        continue
+                    state, problem, no_values = self._variant_problems(q, v, s)
                     if problem:
-                        self.o.not_askable.append(not_asked_run(q, t, "not_askable", problem,
-                                                                run_id=f"{q.id}/{v.name}"))
+                        self.o.not_askable.append(not_asked_run(q, t, state, problem, run_id=f"{q.id}/{v.name}"))
+                        recorded = True
+                        unasked += 1
                         continue
                     askable.append(s)
                     no_values_all = no_values if no_values_all is None else (no_values_all & no_values)
@@ -400,34 +424,44 @@ class Orienter:
                 for group in self._groups(sources):
                     parts.append(self._part(q, v, group, no_values))
             for p in parts:
-                p.parts = len(parts)
+                p.parts = len(parts) + unasked + len(unread)
             self.o.parts[q.id] = parts
-            if not parts and not any(r.question_id.startswith(q.id + "/") for r in self.o.not_askable):
-                self.o.not_askable.append(not_asked_run(
-                    q, "*", "not_askable",
-                    "no source of this hunt holds records of its source shapes in the window ("
-                    + ", ".join(reasons) + ")"))
+            if not parts and not recorded:
+                if unread:
+                    self.o.not_askable.append(not_asked_run(
+                        q, "*", "unresolved",
+                        f"no readable source holds records of its source shapes in the window, and {len(unread)} "
+                        f"source(s) could not be read at orient"))
+                else:
+                    self.o.not_askable.append(not_asked_run(
+                        q, "*", "not_askable",
+                        "no source of this hunt holds records of its source shapes in the window ("
+                        + ", ".join(reasons) + ")"))
 
-    def _variant_problems(self, q: Question, v: Variant, s: SourceInfo) -> tuple[str | None, set]:
+    def _variant_problems(self, q: Question, v: Variant, s: SourceInfo) -> tuple[str, str | None, set]:
+        """(state, why the variant cannot be asked on this source or None, optional fields without values)."""
         _mt, mf = q.measure_of(v) if q.kind == "view" else ("count", None)
         must = set(v.stack_key) | set(v.required_fields or ()) | ({mf} if mf else set())
         optional = {f for ck in v.coarser_keys for f in ck} | set(v.history_key or ()) | set(v.rarity_key or ())
         missing = sorted(f for f in must if not s.has(f))
         if missing:
-            return f"field {missing[0]} is not mapped on this source" + (
+            return "not_askable", f"field {missing[0]} is not mapped on this source" + (
                 f" (and {len(missing) - 1} more)" if len(missing) > 1 else ""), set()
         for f in sorted(set(v.stack_key) | ({mf} if mf else set())):
             if not s.aggregatable(f):
-                return f"field {f} cannot be aggregated on this source", set()
+                return "not_askable", f"field {f} cannot be aggregated on this source", set()
         have = self.presence(s, v.cls, must | optional)
+        unknown = sorted(f for f in must if have.get(f) is None and s.has(f))
+        if unknown:
+            return "unresolved", f"the presence of field {unknown[0]} could not be read", set()
         empty = sorted(f for f in must if not have.get(f))
         if empty:
-            return f"field {empty[0]} has no values in the window", set()
+            return "not_askable", f"field {empty[0]} has no values in the window", set()
         bad = self.form_problems(s, v)
         if bad:
-            return "; ".join(bad)[:500], set()
+            return "not_askable", "; ".join(bad)[:500], set()
         no_values = {f for f in optional if not have.get(f) or not s.aggregatable(f)}
-        return None, no_values
+        return "", None, no_values
 
     def _groups(self, sources: list[SourceInfo]) -> list[list[SourceInfo]]:
         by: dict = {}

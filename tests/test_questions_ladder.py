@@ -359,3 +359,26 @@ def test_hunt_fetch_cap_makes_the_answer_unresolved():
     q = question(kind="ask")
     o = lad.ask(Part(question=q, variant=q.variants[0], target=IDX, contract=contract(IDX), host_field="source.ip"))
     assert o.state == "unresolved" and "hunt cap reached" in o.reason
+
+
+def test_a_declared_empty_required_fields_zero_is_not_unresolved_and_not_a_negative():
+    docs = [flow(i, T(i), source__ip="10.0.0.1") for i in range(3)]
+    q = question(kind="ask", ask={"bool": {"should": [{"exists": {"field": "a"}}, {"exists": {"field": "b"}}],
+                                           "minimum_should_match": 1}}, required_fields=[])
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert (r.state, r.n, r.u) == ("small", 0, None)
+    assert any(s.get("step") == "unjudgeable" for s in r.steps)
+
+
+def test_a_strong_row_that_does_not_reproduce_falls_back_to_the_stream():
+    docs = sweep_docs("10.0.0.5", 70)
+
+    def recount_differs(kind, target, body):
+        if kind == "search" and "first" in (body.get("aggs") or {}):
+            return {"timed_out": False, "_shards": {"failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}},
+                    "aggregations": {}}
+        return None
+    o, sink, _es, _ = run(docs, question(**SWEEP), fail=recount_differs)
+    assert o.state == "stream_partial" and only_entry(sink).kind == "stream"
+    assert any("streamed" in n for n in o.notes)

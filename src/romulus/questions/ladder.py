@@ -191,6 +191,8 @@ class Outcome:
     title: str | None = None            # the entry's claim when it is not the rule's title
     extra_entities: dict = field(default_factory=dict)
     answer_n: int | None = None         # members of the answer (documents), when not every match is a member
+    declared_no_u: bool = False         # the variant declares no required field: U is not counted
+    not_reproduced: int = 0             # selected rows whose own query did not re-count to their count
 
 
 @dataclass
@@ -254,9 +256,16 @@ class Ladder:
         return mc
 
     def _unjudgeable(self, p: Part, o: Outcome) -> int | None:
-        """Class records the ask did not match that miss a field it needs, or whose value was not indexed."""
+        """Class records the ask did not match that miss a field it needs, or whose value was not indexed. A
+        variant that declares no required field (its ask's alternatives each need different fields) is not counted:
+        records lacking them are outside the rule's records, and U stays unknown, never zero."""
         v = p.variant
         W = window_clause(p.contract, self.start, self.end)
+        if v.required_fields is not None and not v.required_fields:
+            o.declared_no_u = True
+            o.steps.append({"step": "unjudgeable", "note": "not counted: the question declares no field every "
+                                                           "record of its class needs"})
+            return None
         if v.required_fields:
             req = list(v.required_fields)
             miss = OR(*[{"bool": {"must_not": [{"exists": {"field": f}}]}} for f in req],
@@ -436,6 +445,7 @@ class Ladder:
         if short:
             o.notes.append(f"{short} rows kept fewer exemplars than planned (fetch ceiling)")
         if not_reproduced:
+            o.not_reproduced += not_reproduced
             o.notes.append(f"{not_reproduced} selected rows did not re-count by their own query: not answers")
         return out
 
@@ -484,6 +494,9 @@ class Ladder:
         else:
             o.u = self._unjudgeable(p, o)
         if N == 0:
+            if o.u is None and o.declared_no_u:
+                o.state = "small"           # no match; not a negative, since U is unknown
+                return
             if o.u is None or o.u > 0:
                 o.state = "unresolved"
                 o.reason = ("no record matched, but the records the ask cannot judge were not counted"
@@ -531,7 +544,9 @@ class Ladder:
         if len(ok) > budget.ROW_ANSWER:
             return False
         rows = self.judgment_rows(o, base, keys, ok, measure, exemplars=True)
-        if not rows and ok:
+        if o.not_reproduced:
+            # a group the rule could raise would leave the answer: stream the narrow matches instead
+            o.notes.append("a selected row did not re-count by its own query: the narrow matches are streamed")
             return False
         o.rows = rows
         o.selected_keys = [tuple(r.key[k] for k in keys) for r in rows]

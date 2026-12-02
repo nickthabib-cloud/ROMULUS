@@ -343,9 +343,14 @@ class KnownBad:
             for target, s in sorted(self.o.sources.items()):
                 if s.error or not s.records:
                     continue
-                if orienter.class_count(s, shape.cls) == 0:
-                    continue
                 run_id = f"{shape.rule}/alerts/{shape.name}"
+                n, state, why = orienter.class_state(s, shape.cls)
+                if n is None:
+                    self.emit_run(QuestionRun(question_id=run_id, rule_ids=(shape.rule,), target=target,
+                                              family="alert", strong=True, state=state, reason=why))
+                    continue
+                if n == 0:
+                    continue
                 reached = caps_reached()
                 if reached:
                     self.emit_run(QuestionRun(question_id=run_id, rule_ids=(shape.rule,), target=target,

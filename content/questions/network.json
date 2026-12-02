@@ -192,6 +192,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip",
@@ -286,6 +287,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip",
@@ -5012,6 +5014,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip"
@@ -5057,6 +5060,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip"
@@ -5112,6 +5116,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip"
@@ -7300,6 +7305,7 @@
        "event.severity": 2
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip",
@@ -7367,6 +7373,7 @@
        ]
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip",
@@ -7434,6 +7441,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "cert.issuerCN",
       "destination.ip"
@@ -7509,6 +7517,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "tls.server.issuer",
       "destination.ip"
@@ -7606,6 +7615,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "cert.issuerCN",
       "destination.ip"
@@ -7688,6 +7698,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "cert.issuerCN",
       "destination.ip"
@@ -7763,6 +7774,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "tls.server.issuer",
       "destination.ip"
@@ -10973,6 +10985,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip"
@@ -15141,6 +15154,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip"
@@ -19216,6 +19230,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip"
@@ -19375,6 +19390,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip"
@@ -19410,6 +19426,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip"
@@ -19461,6 +19478,7 @@
        "minimum_should_match": 1
       }
      },
+     "required_fields": [],
      "stack_key": [
       "source.ip",
       "destination.ip"

@@ -130,6 +130,11 @@ class _Run:
         for na in catalog.not_asked:
             self.record(QuestionRun(question_id=na.question or na.rule, rule_ids=(na.rule,), target="*",
                                     family="network", strong=False, state="not_asked", reason=na.reason))
+        for t, src in sorted(o.sources.items()):
+            if src.error:
+                self.record(QuestionRun(question_id="orient", rule_ids=(), target=t, family="network",
+                                        strong=False, state="unresolved",
+                                        reason=f"the source could not be read at orient: {src.error}"[:300]))
         for t in refused:
             self.record(QuestionRun(question_id="orient", rule_ids=(), target=t, family="network", strong=False,
                                     state="not_asked", reason="a protected index family the engine never reads"))
