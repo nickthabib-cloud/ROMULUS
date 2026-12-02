@@ -42,7 +42,7 @@ from tests.test_report import _repo_with_finding
 
 IN_WINDOW = "2024-11-18T10:30:00Z"
 # how every analyst view shows that time
-IN_WINDOW_SHOWN = "2024-11-18 10:30:00.000 UTC"
+IN_WINDOW_SHOWN = "2024-11-18 10:30:00 UTC"
 USED = TriageContext(True, "complete", 1)
 OFF = TriageContext(False, "off")
 

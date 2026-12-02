@@ -90,26 +90,34 @@ def plural(count: int, noun: str, many: str | None = None) -> str:
 
 
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+_FRACTION = re.compile(r"\d{2}:\d{2}:\d{2}[.,]\d")
 
 
 def display_time(value) -> str:
-    """A timestamp as every analyst view shows it: "2024-11-18 14:25:47.456 UTC" (milliseconds, explicit UTC). A
-    value without a zone is UTC, as every stored time is. Text that is not a timestamp with a time of day (a date
-    alone, a time alone, prose) is returned unchanged, and an empty value as "", so no precision is invented. Display
-    only: stored values, exports and digests keep their own form."""
+    """A timestamp as every analyst view shows it: "2024-11-18 14:25:47.456 UTC" (explicit UTC; milliseconds when
+    the value has fractional seconds, so no precision is invented). A value without a zone is UTC, as every stored
+    time is. Text that is not a timestamp with a time of day (a date alone, a time alone, prose), or a time a UTC
+    view cannot hold (its offset moves it out of years 1 to 9999), is returned unchanged; an empty value is "".
+    Display only: stored values, exports and digests keep their own form."""
     if value is None or value == "":
         return ""
     if isinstance(value, datetime):
-        moment = value
+        moment, fraction = value, bool(value.microsecond)
     else:
-        if not _TIMESTAMP.match(str(value).strip()):
+        text = str(value).strip()
+        if not _TIMESTAMP.match(text):
             return str(value)
         try:
-            moment = datetime.fromisoformat(str(value).strip())
+            moment = datetime.fromisoformat(text)
         except ValueError:
             return str(value)
-    moment = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
-    return moment.strftime("%Y-%m-%d %H:%M:%S.") + f"{moment.microsecond // 1000:03d} UTC"
+        fraction = bool(_FRACTION.search(text))
+    try:
+        moment = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+    except (OverflowError, ValueError):
+        return str(value)
+    shown = moment.isoformat(sep=" ", timespec="milliseconds" if fraction else "seconds")
+    return shown.removesuffix("+00:00") + " UTC"
 
 
 def lane_counts_text(counts: dict) -> str:
@@ -141,6 +149,8 @@ CHECKER_CHANGES = {
     "removed_empty_paragraph": lambda n: f"removed {plural(n, 'empty narrative paragraph')}",
     "cleared_narrative_time": lambda n: f"cleared {plural(n, 'narrative time')} that {'was' if n == 1 else 'were'} "
                                         "not a valid time",
+    "cleared_key_step_time": lambda n: (f"cleared {plural(n, 'key-step time')} outside the hunt window or not a "
+                                        "valid time"),
     "cleared_narrative_phase": lambda n: f"cleared {plural(n, 'narrative phase label')} that "
                                          f"{'was' if n == 1 else 'were'} not valid",
     "removed_narrative_negation": lambda n: f"removed {plural(n, 'narrative sentence')} stating a negative",
@@ -198,13 +208,25 @@ def gates_shown(gates: dict) -> list[tuple[str, str]]:
             if not str(key).startswith("_") and key != "aggregate_summary" and str(value) not in GATE_DEFAULTS]
 
 
+# Internal gate records, each worded by `gate_facts`, shown by another part of every renderer (notes, ATT&CK
+# mappings, raw citations, fleet host lists, discovery origin) or carrying nothing an analyst reads (digests,
+# revision history, the fold's own bookkeeping). Any other underscore key is listed as it is.
+KNOWN_INTERNAL_GATES = frozenset({
+    "_notes", "_attack", "_agent_raw_records", "_context_reaches", "_expansion_fold", "_revision",
+    "_finalize_digest", "_fleet_host_count", "_fleet_hosts_complete", "_fleet_hosts_retained", "_fleet_member_kind",
+    "_evidence_view_origin", "_citation_unavailable", "_agent_claim_kind", "_agent_rationale"})
+
+
 def gate_facts(gates: dict) -> dict:
     """What a finding's internal gate records say that an analyst needs, as data each renderer words with its own
     links: the expansion reaches that reached it (each anchor, link, link type and strength) and how many there were
     in all, where it was first discovered, whether its records could be cited, and the AI agent's claim kind and
-    rationale. The rest (revision history, digests, fleet counts shown with the fleet host list) stays in the JSON
-    manifest."""
+    rationale. The known records that carry nothing more for an analyst (revision history, digests, fleet counts shown
+    with the fleet host list, and records every renderer shows elsewhere) stay in the JSON manifest; an internal
+    record not known here is listed as it is (`other`, name and compact JSON), so a new one is never hidden."""
     gates = gates or {}
+    other = [(str(key), json.dumps(value, sort_keys=True, default=str, ensure_ascii=False))
+             for key, value in gates.items() if str(key).startswith("_") and key not in KNOWN_INTERNAL_GATES]
     reaches = [reach for reach in gates.get("_context_reaches") or [] if isinstance(reach, dict)]
     fold = gates.get("_expansion_fold") if isinstance(gates.get("_expansion_fold"), dict) else {}
     total = fold.get("reaches_total")
@@ -214,7 +236,8 @@ def gate_facts(gates: dict) -> dict:
             "origin": {key: value for key, value in origin.items() if value},
             "citation_unavailable": bool(gates.get("_citation_unavailable")),
             "agent_claim_kind": gates.get("_agent_claim_kind") or "",
-            "agent_rationale": gates.get("_agent_rationale") or ""}
+            "agent_rationale": gates.get("_agent_rationale") or "",
+            "other": other}
 
 
 def reach_text(reach: dict) -> str:
@@ -231,7 +254,8 @@ def reach_text(reach: dict) -> str:
 # "<target>: ..."), or a stage's own sentence. Reasons are joined with "; ", which their own text can hold too.
 _STAGE_START = (r"sweep |frontier complete|packet stage |baseline stage |network-host join |network_host_join:|"
                 r"baseline_stage:|packet_stage:|expansion: |stopped by analyst|state budget|source preflight error|"
-                r"the hunt's worker ")
+                r"the hunt's worker |rule \S+ failed at |PowerShell script-block reassembly |boot placement: |"
+                r"internal-network definition contradicted")
 _REASON_START = re.compile(r"(?:[^\s:;()]+(?: [^\s;()]+)?: |" + _STAGE_START + ")")
 _STAGE_SENTENCE = re.compile(_STAGE_START)
 
@@ -268,17 +292,21 @@ def stop_reasons(text: str | None) -> list[str]:
     return items
 
 
-# The clauses a classed reason carries after its first that its class already accounts for; any other clause is
-# counted as a reason of its own.
+# The clauses a partition's or the expansion's reason carries after its first that its class already accounts for;
+# any other clause is counted as a reason of its own. (A stage's own sentence is classed whole.)
 _CONTINUATION = re.compile(r"(?:text line in no recognized format: |these results are partial|\d+ Reported-set seeds "
                            r"|anchors not fully expanded: |resuming the hunt expands them|budget$|depth_limit$|"
-                           r"fixpoint$|source_failure$)")
-
-
+                           r"fixpoint$|source_failure$|not run: )")
+# A source partition's own reason: "<target> <partition>: ..."
+_PARTITION = re.compile(r"([^\s:;()]+) ([^\s;()]+): ")
+# Markers a partition's reason carries for records no normalizer read
+_UNREAD_MARKERS = re.compile(r"normalization_errors=\d+|unsupported_records=\d+")
 _NORMALIZATION_ERRORS = re.compile(r"normalization_errors=([1-9]\d*)")
 _SEEDS_NOT_ANCHORED = re.compile(r"(\d+) Reported-set seeds not anchored: ([^;()]+)")
 _STAGE = re.compile(r"(packet|baseline) stage (\w+)")
 _ERROR = re.compile(r"(sweep|expansion|source preflight) error")
+_RULE_FAILED = re.compile(r"^rule (\S+) failed at ")
+NO_COVERAGE = "no coverage was recorded"
 
 
 def _were(count: int) -> str:
@@ -293,40 +321,58 @@ def partial_summary(m: dict) -> str:
     head = {"completed_within_scope": "Completed within scope"}.get(state, state.replace("_", " ").capitalize())
     coverage = m.get("coverage") or {}
     reasons = stop_reasons(m.get("stop_reason"))
-    covered = [False] * len(reasons)
+    # per reason: 0 not accounted for; 1 its class accounts for its first clause (any further clause must be a
+    # known continuation); 2 its class accounts for all of it
+    covered = [0] * len(reasons)
     parts = []
 
-    def claim(pattern) -> list[str]:
+    def claim(pattern, whole: bool = False) -> list[str]:
         found = []
         for index, item in enumerate(reasons):
             if re.search(pattern, item):
-                covered[index] = True
+                covered[index] = max(covered[index], 2 if whole else 1)
                 found.append(item)
         return found
 
     unreadable = [row for row in coverage.get("not_assessed") or []
                   if "no recognized format" in str(row.get("reason"))
                   and not str(row.get("count_scope") or "").startswith("summary")]
-    records = sum(row["records"] for row in unreadable if isinstance(row.get("records"), int))
     if unreadable:
-        formats = len({row.get("dataset") or row.get("reason") for row in unreadable})
-        parts.append(f"{plural(records, 'record')} in {plural(formats, 'format')} {_were(records)} not readable")
-    errors = sum(int(value) for item in claim(_NORMALIZATION_ERRORS) for value in _NORMALIZATION_ERRORS.findall(item))
+        counted = [row["records"] for row in unreadable if isinstance(row.get("records"), int)]
+        formats = plural(len({row.get("dataset") or row.get("reason") for row in unreadable}), "format")
+        if not counted:
+            parts.append(f"records in {formats} were not readable (how many is not known)")
+        else:
+            least = "at least " if len(counted) < len(unreadable) else ""
+            parts.append(f"{least}{plural(sum(counted), 'record')} in {formats} {_were(sum(counted))} not readable")
+    # the stop reason keeps only the first reasons of the sweep, so a count read from it is a floor
+    errors = sum(int(value) for item in reasons for value in _NORMALIZATION_ERRORS.findall(item))
     if errors:
-        parts.append(f"{plural(errors, 'record')} failed to normalize")
-    gaps = len(coverage.get("gaps") or [])
-    if gaps:
-        parts.append(f"{plural(gaps, 'source partition or link', 'source partitions or links')} {_were(gaps)} "
-                     "searched only in part")
-    if unreadable or gaps:
-        # a source partition's own reasons ("<target> <partition>: ...") are its coverage gaps, which the report
-        # lists in full
-        claim(r"unsupported_records=\d+")
-    if gaps:
-        claim(r"^[^\s:;()]+(?: [^\s;()]+)?: ")
+        parts.append(f"at least {plural(errors, 'record')} failed to normalize")
+    gaps = coverage.get("gaps") or []
+    none_recorded = [gap for gap in gaps if any(NO_COVERAGE in str(reason) for reason in gap.get("reasons") or [])]
+    window_wide = [gap for gap in gaps if gap.get("target") == "*" and gap not in none_recorded]
+    partitions = len(gaps) - len(none_recorded) - len(window_wide)
+    if none_recorded:
+        parts.append(f"no coverage was recorded for {plural(len(none_recorded), 'source')} over the whole window")
+    if partitions:
+        parts.append(f"{plural(partitions, 'source partition or link', 'source partitions or links')} "
+                     f"{_were(partitions)} searched only in part")
+    if window_wide:
+        parts.append("some rules were searched only in part across the whole window")
+    # a partition's own reason is accounted for by its coverage gap, or by the unread-record markers it carries
+    gap_keys = {(str(gap.get("target")), str(gap.get("partition"))) for gap in gaps}
+    for index, item in enumerate(reasons):
+        match = _PARTITION.match(item)
+        if (match and match.groups() in gap_keys) or _UNREAD_MARKERS.search(item):
+            covered[index] = max(covered[index], 1)
     claim(r"^(?:sweep coverage partial|frontier complete)")
     anchors = (m.get("investigations") or {}).get("anchor_accounting") or {}
     expansion = " ".join(claim(r"^expansion: "))
+    if "disabled by --no-expand" in expansion:
+        parts.append("expansion from the strongest findings was turned off for this hunt")
+    elif re.search(r"^expansion: not run", expansion):
+        parts.append("expansion from the strongest findings did not run")
     partial_anchors = [anchor for anchor in anchors.get("anchors") or [] if anchor.get("status") == "expanded_partial"]
     if partial_anchors:
         capped = any("cap" in str(reason) for anchor in partial_anchors for reason in anchor.get("reasons") or [])
@@ -339,28 +385,40 @@ def partial_summary(m: dict) -> str:
             parts.append(f"{plural(count, 'finding')} {words.replace('were', _were(count))}")
     for count, why in _SEEDS_NOT_ANCHORED.findall(expansion):
         parts.append(f"{plural(int(count), 'reported finding')} {_were(int(count))} not expanded ({why.strip()})")
-    for item in claim(r"^(?:packet|baseline) stage |^(?:packet|baseline)_stage:"):
+    for item in claim(r"^(?:packet|baseline) stage |^(?:packet|baseline)_stage:", whole=True):
         stage = _STAGE.search(item)
         if stage and stage.group(1) == "packet":
             parts.append(f"packet analysis was {stage.group(2)}")
         elif stage:
             parts.append(f"the baseline stage was {stage.group(2)}")
-    if claim(r"^network-host join |^network_host_join:"):
+    if claim(r"^network-host join |^network_host_join:", whole=True):
         parts.append("the network-host join failed")
-    if claim(r"^sweep summary missing"):
+    if claim(r"^sweep summary missing", whole=True):
         parts.append("the sweep's summary is missing")
-    if claim(r"^state budget"):
+    if claim(r"^state budget", whole=True):
         parts.append("a rule state budget was reached")
+    if failed := {_RULE_FAILED.match(item).group(1) for item in claim(_RULE_FAILED, whole=True)}:
+        parts.append(f"{plural(len(failed), 'rule')} failed during the run and {_were(len(failed))} not evaluated "
+                     "after that")
+    # its own sentence, and each script's caveat that its joined text was capped
+    if claim(r"^PowerShell script-block reassembly |joined text capped", whole=True):
+        parts.append("PowerShell script-block reassembly was incomplete")
+    if claim(r"^boot placement: ", whole=True):
+        parts.append("boot placements were contradicted by records read later")
+    if claim(r"^internal-network definition contradicted", whole=True):
+        parts.append("the internal-network definition was contradicted")
     stop = (m.get("controls") or {}).get("stop") or {}
-    if claim(r"^stopped by analyst|^the hunt's worker stopped") or stop.get("state") not in (
+    if claim(r"^stopped by analyst|^the hunt's worker stopped", whole=True) or stop.get("state") not in (
             None, "cleared", "unapplied", "requested"):
         parts.append("the run was stopped before it finished")
-    for item in claim(_ERROR):
+    for item in claim(_ERROR, whole=True):
         parts.append(f"the {_ERROR.search(item).group(1)} stage failed with an error")
     if any(clause == "source_failure" for clause in clauses(expansion)):
         parts.append("an expansion source query failed")
-    # every reason no class accounts for, and every clause a classed reason carries beyond what its class says
-    other = sum(1 if not done else sum(not _CONTINUATION.match(clause) for clause in clauses(item)[1:])
+    # every reason no class accounts for, and every clause a partition's or the expansion's reason carries beyond
+    # what its class says
+    other = sum(1 if not done else 0 if done == 2 else
+                sum(not _CONTINUATION.match(clause) for clause in clauses(item)[1:])
                 for item, done in zip(reasons, covered, strict=True))
     if other:
         parts.append(f"{plural(other, 'other recorded reason')}")
@@ -1250,6 +1308,8 @@ def _gate_fact_lines(facts: dict, visible: set) -> list[str]:
         lines.append(f"- AI agent's claim kind: {esc(facts['agent_claim_kind'])}")
     if facts["agent_rationale"]:
         lines.append(f"- AI agent's rationale (AI-generated, unconfirmed): {esc(facts['agent_rationale'])}")
+    for name, value in facts["other"]:
+        lines.append(f"- Other recorded fact, {esc(name.lstrip('_').replace('_', ' '))}: {code(value)}")
     return [*lines, ""] if lines else []
 
 

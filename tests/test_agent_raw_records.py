@@ -610,4 +610,4 @@ def test_every_markdown_cite_list_labels_raw_records():
     assert _raw_cites_suffix([{"kind": "Q", "id": "rr-1"}]) == " (cites raw record, not normalized: rr-1)"
     assert raw_time({"time": None, "time_text": "2024-11-18 14:00"}) == (
         "source time text (unparsed): 2024-11-18 14:00")
-    assert raw_time({"time": "2024-11-18T14:00:00Z"}) == "2024-11-18 14:00:00.000 UTC"
+    assert raw_time({"time": "2024-11-18T14:00:00Z"}) == "2024-11-18 14:00:00 UTC"

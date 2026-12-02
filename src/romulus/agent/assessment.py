@@ -358,6 +358,7 @@ def check_assessment(repo, hunt_id: str, body: dict, *, owner_token=None,
               "removed_absence_claim": 0, "labelled_suspicious_only": 0, "removed_empty": 0,
               "removed_over_length": 0, "trimmed_citations": 0, "dropped_over_cap": 0,
               "removed_empty_paragraph": 0, "cleared_narrative_time": 0, "cleared_narrative_phase": 0,
+              "cleared_key_step_time": 0,
               "removed_narrative_negation": 0, "labelled_uncertain": 0,
               "downgraded_observed_weak_evidence": 0, "phase_weakly_supported": 0,
               "weakly_supported_benign_triage": 0, "labelled_uncertain_benign_triage": 0,
@@ -385,8 +386,19 @@ def check_assessment(repo, hunt_id: str, body: dict, *, owner_token=None,
 
     checked["overall"] = capped([value for item in checked["overall"]
                                  if (value := check(item, "overall")) is not None], "overall")
+    window = _hunt_window(repo, hunt_id)
+
+    def step_time(value):
+        # a key step's time is kept only when it is a time inside the hunt window, as a narrative span's is
+        if value is None:
+            return None
+        if _span_time(value, window) is None:
+            counts["cleared_key_step_time"] += 1
+            return None
+        return value
+
     checked["key_steps"] = capped([
-        {"time": item.get("time"), "tactic": item.get("tactic"), "sentence": value}
+        {"time": step_time(item.get("time")), "tactic": item.get("tactic"), "sentence": value}
         for item in checked["key_steps"] if (value := check(item["sentence"], "key_steps")) is not None
     ], "key_steps")
     checked["confidence"]["reasons"] = capped([value for item in checked["confidence"]["reasons"]
@@ -394,8 +406,7 @@ def check_assessment(repo, hunt_id: str, body: dict, *, owner_token=None,
     for section in ("alternatives", "gaps", "next_checks"):
         checked[section] = capped([value for item in checked[section]
                                    if (value := check(item, section)) is not None], section)
-    checked["narrative"] = _check_narrative(checked["narrative"], check, counts, _hunt_window(repo, hunt_id),
-                                            evidence, ungrounded)
+    checked["narrative"] = _check_narrative(checked["narrative"], check, counts, window, evidence, ungrounded)
     return checked, {key: value for key, value in counts.items() if value}
 
 
@@ -429,7 +440,10 @@ def _utc_time(value) -> datetime | None:
                                         f"{'+00:00' if match['offset'] in 'Zz' else match['offset']}")
     except ValueError:            # a well-formed but impossible time, such as hour 25
         return None
-    return parsed.astimezone(UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError:         # an offset that moves the time out of the years a datetime holds
+        return None
 
 
 def _span_time(value: str, window: tuple[datetime | None, datetime | None]) -> datetime | None:

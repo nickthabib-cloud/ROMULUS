@@ -61,18 +61,49 @@ def _demo(manifest: dict) -> dict:
     return manifest
 
 
-def test_display_time_is_one_form_with_milliseconds_and_utc():
+def test_display_time_is_one_form_in_utc_with_the_precision_the_value_has():
     expected = "2024-11-18 14:25:47.456 UTC"
     for value in ("2024-11-18 14:25:47.456000", "2024-11-18T14:25:47.456789Z", "2024-11-18T14:25:47.456+00:00",
                   "2024-11-18T15:25:47.456+01:00", datetime(2024, 11, 18, 14, 25, 47, 456999, tzinfo=UTC),
                   datetime(2024, 11, 18, 14, 25, 47, 456000),
                   datetime(2024, 11, 18, 9, 25, 47, 456000, tzinfo=timezone(timedelta(hours=-5)))):
         assert display_time(value) == expected, value
-    assert display_time("2024-11-18 14:25:47") == "2024-11-18 14:25:47.000 UTC"
-    # text that is not a timestamp with a time of day is shown as it is (no precision invented); empty is empty
+    # milliseconds only where the value has fractional seconds: no precision is invented
+    assert display_time("2024-11-18 14:25:47") == "2024-11-18 14:25:47 UTC"
+    assert display_time("2024-11-18T14:25:47.000Z") == "2024-11-18 14:25:47.000 UTC"
+    assert display_time(datetime(2024, 11, 18, 14, 25, 47, tzinfo=UTC)) == "2024-11-18 14:25:47 UTC"
+    # text that is not a timestamp with a time of day is shown as it is; empty is empty
     for value in ("around 14:00", "2024-11-18", "20241118", "14:25"):
         assert display_time(value) == value
     assert display_time(None) == "" and display_time("") == ""
+    # a time whose offset moves it out of the years a UTC view holds is shown as written, never raised
+    for value in ("0001-01-01T00:30:00+01:00", "9999-12-31T23:30:00-01:00"):
+        assert display_time(value) == value
+
+
+def test_a_key_step_time_out_of_range_renders_and_the_checker_clears_one_outside_the_window(tmp_path):
+    from romulus.agent.aliases import AliasBook
+    from romulus.agent.assessment import check_assessment
+    for value in ("0001-01-01T00:30:00+01:00", "9999-12-31T23:30:00-01:00"):
+        manifest = _manifest()
+        manifest["ai_assessment"] = {"source": "agent", "header": "AI.", "checker": {}, "body": {"key_steps": [
+            {"time": value, "tactic": "Execution", "sentence": {"text": "step", "cites": [], "kind": "observed"}}]}}
+        assert f"{value} · Execution: step" in render(manifest)
+        executive.write(manifest, tmp_path / "x.docx", "t.md")
+        assert f"{value} · Execution: step" in "\n".join(_paragraphs(read_back(tmp_path / "x.docx")))
+    repo, cid = _repo_with_finding()
+    alias = AliasBook(repo, "h1").alias_for("F", cid)
+    sentence = {"text": "The read is recorded.", "cites": [alias], "kind": "inferred"}
+    body = {"overall": [sentence], "narrative": [], "confidence": {"overall": "low", "reasons": []},
+            "alternatives": [], "gaps": [], "next_checks": [],
+            "key_steps": [{"time": time, "tactic": None, "sentence": sentence}
+                          for time in ("0001-01-01T00:30:00+01:00", "2030-01-01T00:00:00Z", "2024-11-18T12:00:00Z",
+                                       None)]}
+    checked, counts = check_assessment(repo, "h1", body)
+    # inside the hunt window (2024-11-18 10:00 to 17:30) it is kept; outside, or out of range, it is cleared
+    assert [step["time"] for step in checked["key_steps"]] == [None, None, "2024-11-18T12:00:00Z", None]
+    assert counts["cleared_key_step_time"] == 2
+    assert "cleared 2 key-step times" in checker_text(counts)
 
 
 def test_a_reason_cut_inside_a_parenthesis_does_not_swallow_the_next_stage():
@@ -115,6 +146,60 @@ def test_partial_summary_reads_in_classes_with_counts_from_the_manifest():
                             "stop_reason": "frontier complete"}) == "Completed within scope."
     failed = partial_summary({"execution_state": "failed", "stop_reason": "sweep error: boom"})
     assert failed == "Failed: the sweep stage failed with an error."
+
+
+def test_a_reason_is_a_gap_only_when_its_partition_is_a_recorded_gap():
+    gaps = [{"target": "logs", "partition": "p1", "rules": {}, "reasons": []}] * 2
+    for text, other in (("agent: budget exhausted; frontier complete", 1),
+                        ("logs: dataset reconciliation not performed: no count; frontier complete", 1),
+                        ("logs p9: eCAR object/action inventory truncated", 1),
+                        ("logs p1: a partition reason; sweep coverage partial", 0),
+                        ("logs p2:  normalization_errors=0 unsupported_records=4", 0)):
+        summary = partial_summary({"execution_state": "partial", "stop_reason": text, "coverage": {"gaps": gaps}})
+        assert summary.endswith(f"; {other} other recorded reason.") == bool(other), (text, summary)
+    named = {"rule sigma.abc failed at batch: ValueError: bad; its results from here to the end of the hunt are not "
+             "computed": "1 rule failed during the run and was not evaluated after that",
+             "boot placement: 3 ranges on 2 hosts placed during the sweep were contradicted by records read later (a); "
+             "a boot-keyed join there may have been refused": "boot placements were contradicted",
+             "PowerShell script-block reassembly incomplete for 3 block(s); missing parts stated; script x: joined "
+             "text capped at 1 MB": "PowerShell script-block reassembly was incomplete",
+             "frontier complete; expansion: disabled by --no-expand": "expansion from the strongest findings was "
+                                                                     "turned off"}
+    for text, words in named.items():
+        summary = partial_summary({"execution_state": "partial", "stop_reason": text})
+        assert words in summary and "other recorded" not in summary, (text, summary)
+    completed = partial_summary({"execution_state": "completed_within_scope",
+                                 "stop_reason": "frontier complete; expansion: disabled by --no-expand"})
+    assert completed == ("Completed within scope: expansion from the strongest findings was turned off for this "
+                         "hunt.")
+
+
+def test_unknown_and_floor_counts_are_never_shown_as_exact():
+    row = {"target": "all", "count_scope": "records retrieved in the hunt window",
+           "reason": "retrieved but not turned into a typed event: text line in no recognized format: x"}
+    coverage = {"not_assessed": [{**row, "dataset": "a", "records": None}]}
+    assert partial_summary({"execution_state": "partial", "coverage": coverage}) == (
+        "Partial: records in 1 format were not readable (how many is not known).")
+    coverage["not_assessed"].append({**row, "dataset": "b", "records": 7})
+    assert "at least 7 records in 2 formats were not readable" in partial_summary(
+        {"execution_state": "partial", "coverage": coverage})
+    text = "logs p1:  normalization_errors=3 unsupported_records=0"
+    assert "at least 3 records failed to normalize" in partial_summary({"execution_state": "partial",
+                                                                        "stop_reason": text})
+    # a target with no coverage at all is named as such, not counted as a partition searched in part
+    gaps = [{"target": "arkime", "partition": "whole hunt window", "rules": {"r": "not evaluated"},
+             "reasons": ["no coverage was recorded for this target"]},
+            {"target": "*", "partition": "window", "rules": {"r": "partial"}, "reasons": ["3 unresolved scope keys"]}]
+    summary = partial_summary({"execution_state": "partial", "coverage": {"gaps": gaps}})
+    assert summary == ("Partial: no coverage was recorded for 1 source over the whole window; some rules were searched "
+                       "only in part across the whole window.")
+
+
+def test_an_internal_gate_record_not_known_is_listed_not_hidden():
+    manifest = _manifest()
+    manifest["findings"][0]["gates"]["_new_record"] = {"why": "x"}
+    report = render(manifest)
+    assert 'Other recorded fact, new record: `{"why": "x"}`' in report
 
 
 def test_checker_changes_read_as_words():

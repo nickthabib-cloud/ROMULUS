@@ -866,20 +866,34 @@ def _not_assessed(body: _Body, rows: list[dict], technical_name: str) -> None:
 
 
 def _not_assessed_classes(body: _Body, rows: list[dict]) -> None:
+    # per class: rows, records counted, rows whose count is not known
     classes: dict[str, list[int]] = {}
     for row in rows:
-        entry = classes.setdefault(not_assessed_class(row), [0, 0])
+        entry = classes.setdefault(not_assessed_class(row), [0, 0, 0])
         entry[0] += 1
-        if isinstance(row.get("records"), int) and not _summary_row(row):
+        if _summary_row(row):
+            continue
+        if isinstance(row.get("records"), int):
             entry[1] += row["records"]
+        else:
+            entry[2] += 1
+
+    def records(name: str, counted: int, unknown: int, rows_in: int) -> str:
+        if name.startswith("Summaries"):
+            return "not additional"
+        if unknown == rows_in:
+            return "unknown"
+        return f"at least {counted:,}" if unknown else f"{counted:,}"
+
     ordered = sorted(classes.items(), key=lambda item: (-item[1][1], -item[1][0], item[0]))
-    table = [[_short(name), str(count), "not additional" if name.startswith("Summaries") else f"{records:,}"]
-             for name, (count, records) in ordered[:COVERAGE_CLASSES]]
+    table = [[_short(name), str(count), records(name, counted, unknown, count)]
+             for name, (count, counted, unknown) in ordered[:COVERAGE_CLASSES]]
     if len(ordered) > COVERAGE_CLASSES:
         rest = ordered[COVERAGE_CLASSES:]
-        table.append([plural(len(rest), "other class", "other classes"), str(sum(item[1][0] for item in rest)),
-                      f"{sum(item[1][1] for item in rest):,}"])
-    body.table(["Reason", "Rows", "Records (where counted)"], [5360, 1500, 2500], table)
+        total = [sum(item[1][index] for item in rest) for index in range(3)]
+        table.append([plural(len(rest), "other class", "other classes"), str(total[0]),
+                      records("", total[1], total[2], total[0])])
+    body.table(["Reason", "Rows", "Records"], [5360, 1500, 2500], table)
 
 
 def _coverage(body: _Body, m: dict, technical_name: str) -> None:

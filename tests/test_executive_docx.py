@@ -241,7 +241,11 @@ def _assert_coverage_summary(blocks, manifest: dict) -> None:
         classes, examples = _tables_after(blocks, "Data not assessed", 2)
         assert sum(int(row[1]) for row in classes[1:]) == len(rows)
         counted = sum(row["records"] for row in rows if isinstance(row["records"], int))
-        assert sum(int(row[2].replace(",", "")) for row in classes[1:]) == counted
+        # a class whose rows have no count reads "unknown", one with some uncounted rows "at least N"
+        assert sum(0 if row[2] == "unknown" else int(row[2].removeprefix("at least ").replace(",", ""))
+                   for row in classes[1:]) == counted
+        assert any(row[2] in ("unknown", ) or row[2].startswith("at least ") for row in classes[1:]) == any(
+            row["records"] is None for row in rows)
     else:
         examples = _table_after(blocks, "Data not assessed")
     largest = sorted(rows, key=lambda row: (row["records"] is None, -(row["records"] or 0)))[:executive.COVERAGE_ROWS]

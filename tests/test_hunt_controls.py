@@ -454,7 +454,7 @@ def test_report_wording_for_stopped_hunts():
     stop = {"scope": "hunt", "state": "honored", "requested_by": "web:alice", "requested_at": "2026-11-17T10:00",
             "honored_in": ["sweep"], "forced_by": None}
     text = outcome_sentence({**base, "controls": {"stop": stop}})
-    assert ("An analyst stopped this hunt (requested by web:alice at 2026-11-17 10:00:00.000 UTC; it stopped at: "
+    assert ("An analyst stopped this hunt (requested by web:alice at 2026-11-17 10:00:00 UTC; it stopped at: "
             "sweep)") in text
     assert "unknown, not absent" in text and "These results are partial" in text
     assert "deterministic results do not depend on it" in stop_sentence({"controls": {"stop": {**stop,
