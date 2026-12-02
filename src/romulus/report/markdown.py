@@ -9,6 +9,7 @@ from romulus.detect.netdef import coverage_shown
 from romulus.evidence.mentions import MENTION_LABEL_SHORT
 from romulus.report import ai_refs
 from romulus.report.mentions import coverage_lines, snippet
+from romulus.report.questions import outcome_text as question_outcome_text
 
 BANNER = "UNCLASSIFIED // FOR TRAINING USE"
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]<>#|~])")
@@ -773,6 +774,168 @@ def _mentions_section(m: dict) -> list[str]:
     return out + [""]
 
 
+# the lead entries the Markdown report details (its summary table lists every entry the manifest carries)
+MARKDOWN_LEAD_DETAILS = 50
+MARKDOWN_VIEW_ROWS = 20
+
+
+def _json_text(value) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _key_text(key: dict) -> str:
+    return ", ".join(f"{name}={value}" for name, value in sorted((key or {}).items())) or "(no key)"
+
+
+def _measure_text(measure) -> str:
+    if not isinstance(measure, dict):
+        return ""
+    approx = " (approximate)" if measure.get("approximate") else ""
+    return f"{measure.get('type')} of {measure.get('field')}: {measure.get('value')}{approx}"
+
+
+def _hosts_text(hosts, total) -> str:
+    hosts = list(hosts or [])
+    more = f" (+{total - len(hosts)} more)" if isinstance(total, int) and total > len(hosts) else ""
+    return (", ".join(str(host) for host in hosts) or "none named") + more
+
+
+def _query_block(holder: dict) -> list[str]:
+    if holder.get("query") is not None:
+        return [fence(_json_text(holder["query"]), "json"), ""]
+    if holder.get("query_omitted"):
+        return [f"Reproducing query not carried here: {cell(holder['query_omitted'])}.", ""]
+    return ["No reproducing query was recorded.", ""]
+
+
+def _lead_rows_table(rows: list[dict]) -> list[str]:
+    out = ["| # | Key | Count | Measure | Hosts | First seen (UTC) | Last seen (UTC) |", "|---:|---|---:|---|---|---|---|"]
+    for number, row in enumerate(rows, 1):
+        out.append(f"| {number} | {cell(_key_text(row.get('key')))} | {row.get('count')} | "
+                   f"{cell(_measure_text(row.get('measure')))} | {cell(_hosts_text(row.get('hosts'), row.get('hosts_total')))} | "
+                   f"{cell(display_time(row.get('first_seen')) or 'not recorded')} | "
+                   f"{cell(display_time(row.get('last_seen')) or 'not recorded')} |")
+    return out + [""]
+
+
+def _exemplar_lines(rows: list[dict]) -> list[str]:
+    out = []
+    for number, row in enumerate(rows, 1):
+        for exemplar in row.get("exemplars") or []:
+            out += [(f"Row {number} exemplar: record {code(exemplar.get('doc_id'))} in {code(exemplar.get('index'))} "
+                     f"at {cell(display_time(exemplar.get('ts')) or 'an unrecorded time')} "
+                     f"({exemplar.get('fields_total', 0)} field(s) kept; {len(exemplar.get('fields') or {})} shown; "
+                     f"{row.get('exemplars_total', 0)} exemplar(s) on the row)."), "",
+                    "| Field | Value |", "|---|---|"]
+            cut = set(exemplar.get("fields_cut") or [])
+            for name, value in (exemplar.get("fields") or {}).items():
+                out.append(f"| {cell(name)} | {cell(value)}{' …' if name in cut else ''} |")
+            out.append("")
+    return out
+
+
+def _lead_board_section(m: dict) -> list[str]:
+    """The question engine's ranked lead board: a summary table, then the top entries in detail. Every key, field
+    value and query is untrusted telemetry, shown as inert text."""
+    board = m.get("lead_board")
+    if board is None:
+        return []
+    out = ["## Lead board", "", cell(board["label"]) + ".", "", f"Order: {cell(board['order'])}.", "",
+           (f"{board['total']} entr{'y' if board['total'] == 1 else 'ies'} "
+            f"({cell(', '.join(f'{kind} {n}' for kind, n in (board.get('by_kind') or {}).items()) or 'none')}), "
+            f"{board['locators']} cited-record locator(s). The JSON manifest carries the top {board['shown']} "
+            f"with at most {board['limits']['rows_per_entry']} rows each; the web Leads tab shows every entry, row, "
+            "exemplar and locator."), "",
+           f"Strong entries: {cell(board['strong_note'])}.", ""]
+    entries = board.get("entries") or []
+    if not entries:
+        return out + ["No lead entry was kept. Questions not answered are listed under Question coverage.", ""]
+    out += ["| Rank | Kind | Entry | Question | Source | N | Cited | Complete | Hosts | First seen (UTC) |",
+            "|---:|---|---|---|---|---:|---:|---|---:|---|"]
+    for entry in entries:
+        out.append(f"| {entry.get('rank') or '-'} | {cell(entry['kind_label'])} | {cell(entry['title'])}"
+                   f"{' (strong)' if entry['strong'] else ''} | {code(entry['question_id'])} | "
+                   f"{cell(entry['target'])} | {entry['n']} | {entry['n_cited']} | "
+                   f"{'yes' if entry['complete'] else 'no'} | {entry['hosts'] if entry['hosts'] is not None else '-'} | "
+                   f"{cell(display_time(entry['first_seen']) or 'not recorded')} |")
+    out.append("")
+    for entry in entries[:MARKDOWN_LEAD_DETAILS]:
+        out += [f"### Lead {entry.get('rank') or '-'}: {esc(entry['title'])}", "",
+                (f"- Kind: {cell(entry['kind_label'])}; lane {cell(entry['lane'])}; severity "
+                 f"{cell(entry['severity'])}{'; strong question' if entry['strong'] else ''}"),
+                f"- Question {code(entry['question_id'])} on {code(entry['target'])}; rules: "
+                + (", ".join(code(rule) for rule in entry['rule_ids']) or "none"),
+                (f"- {entry['n']} document(s); {entry['n_cited']} cited ({entry.get('locators') or 0} locator(s) "
+                 f"stored); rows {entry['rows_shown']} shown of {entry['rows_total'] or 0}; "
+                 f"{'complete' if entry['complete'] else 'not complete: members exist beyond the cited ones'}"),
+                (f"- Seen {cell(display_time(entry['first_seen']) or 'at an unrecorded time')}"
+                 + (f" to {cell(display_time(entry['last_seen']))}" if entry.get('last_seen') else ""))]
+        for kind, values in sorted((entry.get("entities") or {}).items()):
+            out.append(f"- Entity {cell(kind)}: " + ", ".join(code(value) for value in values))
+        if entry.get("attack"):
+            out.append(f"- ATT&CK: {cell(', '.join(entry['attack']))}")
+        out += [f"- Note: {cell(note)}" for note in entry.get("notes") or []] + ["", "**Reproducing query**", ""]
+        out += _query_block(entry)
+        if entry.get("rows"):
+            out += ["**Rows**", ""] + _lead_rows_table(entry["rows"]) + _exemplar_lines(entry["rows"])
+        if entry.get("benign"):
+            out += ["**Benign alternatives to rule out**", ""] + [f"- {esc(item)}" for item in entry["benign"]] + [""]
+        if entry.get("next_checks"):
+            out += ["**Recommended next checks**", ""] + [f"- {esc(item)}" for item in entry["next_checks"]] + [""]
+    if len(entries) > MARKDOWN_LEAD_DETAILS:
+        out += [(f"_{len(entries) - MARKDOWN_LEAD_DETAILS} more entr(ies) in the table above are detailed in the "
+                 "JSON manifest and on the web Leads tab._"), ""]
+    return out
+
+
+def _question_coverage_section(m: dict) -> list[str]:
+    coverage = m.get("question_coverage")
+    if coverage is None:
+        return []
+    out = ["## Question coverage", "", cell(coverage["meaning"]) + ".", "", cell(coverage["not_run_note"]) + ".", "",
+           f"{coverage['total']} question run(s) by state: "
+           + (cell(", ".join(f"{state} {n}" for state, n in coverage["states"].items())) or "none") + "; by family: "
+           + (cell(", ".join(f"{family} {n}" for family, n in coverage["families"].items())) or "none") + ".", ""]
+    runs = coverage.get("runs") or []
+    if runs:
+        out += [("| Question | Source | Family | Strong | State | N | U | Reason | Requests | Rows read | Fetched | "
+                 "Stream | ms |"), "|---|---|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|"]
+        for run in runs:
+            counters = run["counters"]
+            out.append(f"| {code(run['question_id'])} | {cell(run['target'])} | {cell(run['family'])} | "
+                       f"{'yes' if run['strong'] else 'no'} | {cell(run['state'])} | "
+                       f"{'-' if run['n'] is None else run['n']} | {'-' if run['u'] is None else run['u']} | "
+                       f"{cell(run['reason'] or '')} | {counters['requests']} | {counters['rows_read']} | "
+                       f"{counters['records_fetched']} | {counters['stream_records']} | {counters['elapsed_ms']} |")
+        if coverage["total"] > len(runs):
+            out.append(f"| … | {coverage['total'] - len(runs)} more run(s) on the web | | | | | | | | | | | |")
+        out.append("")
+    if coverage.get("not_askable_total"):
+        out += [f"**Not askable at orient** ({coverage['not_askable_total']})", ""]
+        out += [f"- {code(_json_text(item)[:300])}" for item in coverage.get("not_askable") or []] + [""]
+    views = m.get("network_views") or {}
+    if views:
+        out += ["## Network views", "", cell(views["label"]) + ".", "", f"{views['total']} view(s).", ""]
+        for view in views.get("views") or []:
+            out += [f"### {esc(view['title'])} ({esc(view['target'])})", "",
+                    (f"View {code(view['view_id'])}: {view['rows_shown']} row(s) shown of "
+                     f"{view['rows_total'] if view['rows_total'] is not None else 'an unrecorded number'}"
+                     f"{'; partial (cut at its row limit)' if view['partial'] else ''}."), ""]
+            out += _lead_rows_table(view.get("rows") or [])
+    cost = m.get("question_cost") or {}
+    if cost:
+        out += ["## Question engine cost", "", "| Scope | Requests | Rows read | Records fetched | Stream records | ms |",
+                "|---|---:|---:|---:|---:|---:|"]
+        scopes = [("all questions", cost["totals"])]
+        scopes += [(f"source {target}", values) for target, values in (cost.get("by_target") or {}).items()]
+        scopes += [(f"family {family}", values) for family, values in (cost.get("by_family") or {}).items()]
+        for scope, values in scopes:
+            out.append(f"| {cell(scope)} | {values['requests']} | {values['rows_read']} | {values['records_fetched']} | "
+                       f"{values['stream_records']} | {values['elapsed_ms']} |")
+        out.append("")
+    return out
+
+
 def _agent_note_line(note: dict) -> str:
     marker = " **Cites content flagged as possible prompt injection.**" if note.get("suspicious_content") else ""
     cites = ", ".join(cite_text(cite.get("kind"), cite.get("id")) for cite in note.get("cites") or []
@@ -1065,6 +1228,8 @@ def outcome_sentence(m: dict) -> str:
     elif n:
         s = (f"ROMULUS reports {plural(urgent_high, 'urgent/high finding')} and "
              f"{plural(n - urgent_high, 'investigative lead')} for review.")
+    elif m.get("lead_board") is not None:
+        s = question_outcome_text(m["lead_board"])
     else:
         s = ("ROMULUS found no qualifying behavior in what it searched, listed below. That does not mean nothing "
              "is there.")
@@ -1455,6 +1620,8 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
 
     out += _raw_records_section(m)
     out += _mentions_section(m)
+    out += _lead_board_section(m)
+    out += _question_coverage_section(m)
     out += _triage_section(m)
     out += ["## Incidents", "",
             ("Incidents are connected only by observed typed links. Inferred links remain visible hypotheses and "

@@ -48,6 +48,7 @@
     <span>Window (UTC) <b>{{ h.manifest.window.start }}</b> → <b>{{ h.manifest.window.end }}</b></span>
     <span>Sources <b>{{ h.manifest.targets | join(', ') }}</b></span>
     <span class="lanes-inline" title="Deterministic findings by lane">Deterministic {% for ln in ['urgent', 'high', 'lead', 'context'] %}<a class="lane-count l-{{ ln }}" href="{{ url(h.id, '/findings', lane=ln) }}">{{ ln }} <b data-lane-count="{{ ln }}">{{ head.lanes.get(ln, 0) }}</b></a>{% endfor %}</span>
+    {% if head.leads is number %}<a class="chip" href="{{ url(h.id, '/leads') }}" title="Hits of the question engine, kept as lead entries (leads to investigate, not judged findings)">Lead entries <b>{{ head.leads }}</b></a>{% endif %}
     {% if head.agent_total %}<a class="ai-label" href="/hunts/{{ h.id | urlencode }}/agent/findings" title="Findings the AI agent proposed; listed with the others, not in the deterministic counts">+ {{ head.agent_total }} AI agent · unconfirmed</a>{% endif %}
   </div>
   <nav class="tabs" aria-label="Hunt sections">

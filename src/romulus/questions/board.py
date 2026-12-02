@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 
 from romulus.questions.entries import LeadEntry, Locator, QuestionRun, ViewResult
+from romulus.questions.pin import ORIENT_ACTION
 from romulus.store.leads import LeadStore, plain
 
 # tier by kind; a strong question's answer moves up to STRONG_TIER
@@ -26,7 +27,6 @@ SEVERITY_ORDER = {"critical": 0, "urgent": 0, "high": 1, "medium": 2, "low": 3, 
 UNKNOWN_SEVERITY = 5
 UNKNOWN_HOSTS = 9_999_999_999   # an entry naming no host sorts after every entry that names some
 NO_TIME = "~"                   # sorts after every time
-ORIENT_ACTION = "hunt.questions_orient"
 
 
 def tier(entry: LeadEntry) -> int:

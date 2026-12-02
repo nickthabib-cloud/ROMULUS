@@ -1,0 +1,57 @@
+{% extends "hunt_base.html" %}
+{% block tab_title %}Lead {{ entry.rank }} · {% endblock %}
+{% block tab %}
+{# One lead entry. Every key, exemplar field, entity and query is untrusted telemetry: shown escaped (autoescape),
+   in pre blocks for values and queries, never as markup. #}
+<p class="small"><a href="{{ head.hunt_url(h.id, '/leads') }}">← Lead board</a></p>
+<section class="panel">
+  <div class="panel-head"><h2>Lead {{ entry.rank }}: {{ entry.title }}</h2></div>
+  <div class="panel-body">
+  <p><span class="chip">{{ entry.kind_label }}</span>{% if entry.strong %} <span class="chip">strong</span>{% endif %} lane {{ entry.lane }} · severity {{ entry.severity }}</p>
+  <ul>
+    <li>Question <span class="mono">{{ entry.question_id }}</span> on <span class="mono">{{ entry.target }}</span>; rules: {% for r in entry.rule_ids %}<span class="mono">{{ r }}</span>{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}</li>
+    <li>{{ entry.n }} document(s); {{ entry.n_cited }} cited ({{ locator_total }} locator(s) stored); {{ rows_total }} row(s){% if entry.rows_total and entry.rows_total > rows_total %} of {{ entry.rows_total }} selected before the row limit{% endif %}; {% if entry.complete %}complete{% else %}not complete: members exist beyond the cited ones{% endif %}</li>
+    <li>Seen {{ entry.first_seen or 'at an unrecorded time' }}{% if entry.last_seen %} to {{ entry.last_seen }}{% endif %}</li>
+    {% for kind, values in entry.entities.items() %}<li>Entity {{ kind }}: {% for v in values %}<span class="mono">{{ v }}</span>{% if not loop.last %}, {% endif %}{% endfor %}</li>{% endfor %}
+    {% if entry.attack %}<li>ATT&amp;CK: {{ entry.attack | join(', ') }}</li>{% endif %}
+    {% for note in entry.notes %}<li>{{ note }}</li>{% endfor %}
+  </ul>
+  {% if entry.benign %}<p><b>Benign alternatives to rule out</b></p><ul>{% for b in entry.benign %}<li>{{ b }}</li>{% endfor %}</ul>{% endif %}
+  {% if entry.next_checks %}<p><b>Recommended next checks</b></p><ul>{% for c in entry.next_checks %}<li>{{ c }}</li>{% endfor %}</ul>{% endif %}
+  <details><summary>Reproducing query (the entry)</summary><pre class="raw">{{ entry.query_text }}</pre></details>
+  </div>
+</section>
+<section class="panel" id="rows">
+  <div class="panel-head"><h2>Rows</h2></div>
+  <div class="panel-body">
+  {% for r in rows %}
+  <div class="lead-row">
+  <p><b>Row {{ r.number }}</b>: <span class="mono">{% for k, v in r.key.items() %}{{ k }}={{ v }}{% if not loop.last %}, {% endif %}{% endfor %}</span> · {{ r.count }} document(s){% if r.measure %} · {{ r.measure.type }} of <span class="mono">{{ r.measure.field }}</span>: {{ r.measure.value }}{% if r.measure.approximate %} (approximate){% endif %}{% endif %}
+  · hosts {% for host in r.hosts %}<span class="mono">{{ host }}</span>{% if not loop.last %}, {% endif %}{% else %}none named{% endfor %}{% if r.hosts_total and r.hosts_total > r.hosts | length %} (+{{ r.hosts_total - r.hosts | length }} more){% endif %}
+  · {{ r.first_seen or 'not recorded' }}{% if r.last_seen %} to {{ r.last_seen }}{% endif %}</p>
+  <details><summary>Reproducing query (row)</summary><pre class="raw">{{ r.query_text }}</pre></details>
+  {% for x in r.exemplars %}
+  <details><summary>Exemplar: <span class="mono">{{ x.doc_id }}</span> in <span class="mono">{{ x.index }}</span> at {{ x.ts or 'an unrecorded time' }}</summary>
+  <div class="table-wrap"><table class="grid"><thead><tr><th>Field</th><th>Value</th></tr></thead><tbody>
+  {% for name, value in x.fields.items() %}<tr><td class="mono small">{{ name }}</td><td><pre class="raw">{{ value }}</pre></td></tr>{% endfor %}
+  </tbody></table></div></details>
+  {% endfor %}
+  </div>
+  {% else %}
+  <p class="empty">No rows{% if entry.kind == 'broad' %}: a broad entry carries counts only{% endif %}.</p>
+  {% endfor %}
+  <div class="pager"><span>Rows page limit: 50.</span><span class="links">{% if rows_prev %}<a class="btn ghost sm" href="{{ rows_prev }}#rows">← Previous rows</a>{% endif %}{% if rows_next %}<a class="btn ghost sm" href="{{ rows_next }}#rows">Next rows →</a>{% endif %}</span></div>
+  </div>
+</section>
+<section class="panel" id="locators">
+  <div class="panel-head"><h2>Cited records ({{ locator_total }})</h2></div>
+  <div class="panel-body">
+  <p class="help small">Where each cited record is: its source index and document id. Pivots and evidence fetches start from these.</p>
+  <div class="table-wrap"><table class="grid"><thead><tr><th>Index</th><th>Document id</th><th>Time (UTC)</th></tr></thead><tbody>
+  {% for l in locators %}<tr><td class="mono small">{{ l.doc_index }}</td><td class="mono small">{{ l.doc_id }}</td><td class="mono small">{{ l.ts or 'not recorded' }}</td></tr>
+  {% else %}<tr><td colspan="3" class="empty">No locator stored.</td></tr>{% endfor %}
+  </tbody></table></div>
+  <div class="pager"><span>Page limit: 100.</span><span class="links">{% if locators_first %}<a class="btn ghost sm" href="{{ locators_first }}#locators">← First locators</a>{% endif %}{% if locators_next %}<a class="btn ghost sm" href="{{ locators_next }}#locators">Next locators →</a>{% endif %}</span></div>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,37 @@
+{% extends "hunt_base.html" %}
+{% block tab_title %}Leads · {% endblock %}
+{% block tab %}
+{# The lead board of a question hunt. Titles, row keys, entities and queries carry telemetry: untrusted text, shown
+   escaped (autoescape) and in pre blocks, never as markup. #}
+<p class="help small">{{ label }}. Order: {{ order }}. Strong entries: {{ strong_note }}. A mention names a tool in text a record contains; it is not evidence that the tool ran. A broad entry is unresolved for negatives.</p>
+<div class="toolbar">
+  <span>{{ by_kind.values() | sum }} entr{{ 'y' if by_kind.values() | sum == 1 else 'ies' }}{% for kind, n in by_kind.items() %} · {{ kind }} <b>{{ n }}</b>{% endfor %} · {{ locators }} cited-record locator(s)</span>
+  <span class="end"><a href="{{ head.hunt_url(h.id, '/questions') }}">Question coverage: {{ questions }} run(s){% for state, n in states.items() %} · {{ state }} {{ n }}{% endfor %}</a></span>
+</div>
+<div class="table-wrap"><table class="grid">
+<thead><tr><th class="n">Rank</th><th>Entry</th><th>Question and source</th><th class="n">N</th><th class="n">Cited</th><th class="n">Hosts</th><th>First seen (UTC)</th><th>Top rows</th></tr></thead>
+<tbody>
+{% for e in entries %}
+<tr>
+<td class="n">{% if e.rank %}<a href="{{ head.hunt_url(h.id, '/leads/' ~ e.rank) }}">{{ e.rank }}</a>{% else %}-{% endif %}</td>
+<td><span class="chip">{{ e.kind_label }}</span>{% if e.strong %} <span class="chip">strong</span>{% endif %}<br>{% if e.rank %}<a href="{{ head.hunt_url(h.id, '/leads/' ~ e.rank) }}">{{ e.title }}</a>{% else %}{{ e.title }}{% endif %}
+{% for note in e.notes %}<br><span class="small">{{ note }}</span>{% endfor %}
+{% if not e.complete %}<br><span class="small">Not complete: members exist beyond the cited ones.</span>{% endif %}</td>
+<td><span class="mono small">{{ e.question_id }}</span><br><span class="mono small">{{ e.target }}</span></td>
+<td class="n">{{ e.n }}</td>
+<td class="n">{{ e.n_cited }}</td>
+<td class="n">{{ e.hosts if e.hosts is not none else '-' }}</td>
+<td class="mono small">{{ e.first_seen or 'not recorded' }}</td>
+<td class="small">{% for r in e.rows %}<span class="mono">{% for k, v in r.key.items() %}{{ k }}={{ v }}{% if not loop.last %}, {% endif %}{% endfor %}</span> ({{ r.count }})<br>{% endfor %}{% if e.rows_total and e.rows_total > e.rows | length %}{{ e.rows_total - e.rows | length }} more row(s){% endif %}</td>
+</tr>
+{% else %}
+<tr><td colspan="8" class="empty">No lead entry on this page. Questions not answered are listed under <a href="{{ head.hunt_url(h.id, '/questions') }}">question coverage</a>.</td></tr>
+{% endfor %}
+</tbody>
+</table></div>
+<div class="pager">
+  <span>Page limit: 50. {% if next_url %}More entries follow.{% else %}No more entries after this page.{% endif %}</span>
+  <span class="links">{% if first_url %}<a class="btn ghost sm" href="{{ first_url }}">← First page</a>{% endif %}{% if next_url %}<a class="btn ghost sm" href="{{ next_url }}">Next entries →</a>{% endif %}</span>
+</div>
+<p class="help small">Question cost: {{ cost.requests }} requests, {{ cost.rows_read }} stack rows read, {{ cost.records_fetched }} records fetched, {{ cost.stream_records }} stream records, {{ cost.elapsed_ms }} ms.</p>
+{% endblock %}

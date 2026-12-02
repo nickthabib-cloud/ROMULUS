@@ -20,7 +20,9 @@ from romulus.evidence import surrogates
 from romulus.evidence.raw_citation import RAW_GATE, RAW_ID_PREFIX, RAW_LABEL_PLURAL, raw_record_view
 from romulus.hunt.publish import subject_event_ids
 from romulus.hunt.rank import PASS_FINAL, rank_summary, rank_unranked
+from romulus.questions.pin import is_question_manifest
 from romulus.report import ai_refs, iocs, recommendations
+from romulus.report import questions as report_questions
 from romulus.report.incidents import build_incident_graph, incident_narrative
 from romulus.report.markdown import (
     ATTACK_STEPS,
@@ -1070,6 +1072,10 @@ def build_manifest(repo: Repo, hunt_id: str, actor: str, *, settings=None) -> di
     if sigma.get('applied'):
         m['versions']['sigma_rules'] = {'digest': sigma.get('digest'), 'applied': [
             {key: pin[key] for key in ('id', 'version', 'digest') if key in pin} for pin in sigma['applied']]}
+    question_hunt = is_question_manifest(hm)
+    if question_hunt:
+        # a question hunt's hits are lead entries, not findings: ranked board, coverage by question, views and cost
+        m.update(report_questions.sections(repo, hunt_id))
     broken_inv = _broken_investigation_citations(repo, m["investigations"])
     broken_incidents = _broken_investigation_citations(repo, incident_graph)
     m["integrity"] = {"broken_citations": broken, "broken_investigation_citations": len(broken_inv),
@@ -1083,6 +1089,10 @@ def build_manifest(repo: Repo, hunt_id: str, actor: str, *, settings=None) -> di
         if raw_index["broken"]:
             m["integrity"]["broken_raw_citations"] = len(raw_index["broken"])
             m["integrity"]["finalizable"] = False
+    if question_hunt:
+        # a lead entry's locators point at source records; they are not typed-event citations, so they are counted
+        # on their own and never as broken citations
+        m["integrity"]["lead_locators"] = m["lead_board"]["locators"]
     fleet_gaps = sum(not finding["fleet_hosts"]["complete"] for finding in findings if "fleet_hosts" in finding)
     if fleet_gaps:
         m["integrity"]["incomplete_fleet_host_lists"] = fleet_gaps

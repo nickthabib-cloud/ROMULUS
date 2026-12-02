@@ -1,0 +1,50 @@
+{% extends "hunt_base.html" %}
+{% block tab_title %}Question coverage · {% endblock %}
+{% block tab %}
+{# Coverage of a question hunt by question and source. Reasons and not-askable records may carry source names:
+   shown escaped (autoescape), never as markup. #}
+<p class="small"><a href="{{ head.hunt_url(h.id, '/leads') }}">← Lead board</a></p>
+<p class="help small">{{ meaning }}. {{ not_run_note }}.</p>
+<div class="toolbar">
+  <nav class="seg" aria-label="Filter by state">
+    <a href="{{ head.hunt_url(h.id, '/questions') }}"{% if not state %} aria-current="true"{% endif %}>All <b>{{ totals.questions }}</b></a>
+    {% for s, n in totals.states.items() %}<a href="{{ head.hunt_url(h.id, '/questions', state=s) }}"{% if state == s %} aria-current="true"{% endif %}>{{ s }} <b>{{ n }}</b></a>{% endfor %}
+  </nav>
+</div>
+<div class="table-wrap"><table class="grid">
+<thead><tr><th>Question</th><th>Source</th><th>Family</th><th>State</th><th class="n">N</th><th class="n">U</th><th>Reason</th><th class="n">Requests</th><th class="n">Rows read</th><th class="n">Fetched</th><th class="n">Stream</th><th class="n">ms</th></tr></thead>
+<tbody>
+{% for r in runs %}
+<tr><td class="mono small">{{ r.question_id }}{% if r.strong %} <span class="chip">strong</span>{% endif %}</td><td class="mono small">{{ r.target }}</td><td>{{ r.family }}</td><td>{{ r.state }}</td>
+<td class="n">{{ '-' if r.n is none else r.n }}</td><td class="n">{{ '-' if r.u is none else r.u }}</td><td class="small">{{ r.reason or '' }}</td>
+<td class="n">{{ r.requests }}</td><td class="n">{{ r.rows_read }}</td><td class="n">{{ r.records_fetched }}</td><td class="n">{{ r.stream_records }}</td><td class="n">{{ r.elapsed_ms }}</td></tr>
+{% else %}
+<tr><td colspan="12" class="empty">No question run on this page.</td></tr>
+{% endfor %}
+</tbody>
+</table></div>
+<div class="pager">
+  <span>Page limit: 100. {% if next_url %}More runs follow.{% else %}No more runs after this page.{% endif %}</span>
+  <span class="links">{% if first_url %}<a class="btn ghost sm" href="{{ first_url }}">← First page</a>{% endif %}{% if next_url %}<a class="btn ghost sm" href="{{ next_url }}">Next runs →</a>{% endif %}</span>
+</div>
+{% if not_askable_total %}
+<section class="panel">
+  <div class="panel-head"><h2>Not askable at orient ({{ not_askable_total }})</h2></div>
+  <div class="panel-body">{% for item in not_askable %}<pre class="raw">{{ item }}</pre>{% endfor %}</div>
+</section>
+{% endif %}
+<section class="panel">
+  <div class="panel-head"><h2>Network views ({{ views | length }})</h2></div>
+  <div class="panel-body">
+  <p class="help small">Rows to look at, never a negative. A view cut at its row limit is partial.</p>
+  {% for v in views %}
+  <h3>{{ v.title }} <span class="mono small">{{ v.target }}</span>{% if v.partial %} <span class="chip">partial</span>{% endif %}</h3>
+  <div class="table-wrap"><table class="grid"><thead><tr><th>Key</th><th class="n">Count</th><th>Measure</th><th>Hosts</th></tr></thead><tbody>
+  {% for r in v.rows %}<tr><td class="mono small">{% for k, val in (r.key or {}).items() %}{{ k }}={{ val }}{% if not loop.last %}, {% endif %}{% endfor %}</td><td class="n">{{ r.count }}</td><td class="small">{% if r.measure %}{{ r.measure.type }} of {{ r.measure.field }}: {{ r.measure.value }}{% endif %}</td><td class="mono small">{{ (r.hosts or []) | join(', ') }}</td></tr>
+  {% else %}<tr><td colspan="4" class="empty">No rows.</td></tr>{% endfor %}
+  </tbody></table></div>
+  <p class="small">{{ v.rows | length }} row(s) shown{% if v.rows_total is not none %} of {{ v.rows_total }}{% endif %}.</p>
+  {% else %}<p class="empty">No network view was recorded.</p>{% endfor %}
+  </div>
+</section>
+{% endblock %}

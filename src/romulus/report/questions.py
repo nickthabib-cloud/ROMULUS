@@ -1,0 +1,209 @@
+"""The question engine's report sections: the ranked lead board, coverage by question and source, the network views
+and what the run cost. One builder feeds the report manifest (and through it Markdown and the executive DOCX); the
+web pages read the same store a page at a time and word entries with the same helpers.
+
+The sections exist only for a hunt run by the question engine, so every other hunt's manifest is unchanged. The
+manifest carries the top of the board with trimmed rows and exemplars and every total; the web pages show the rest.
+Telemetry values (row keys, exemplar fields, query literals) are untrusted data: this module bounds them and every
+renderer escapes them.
+"""
+from __future__ import annotations
+
+import json
+
+from romulus.questions.pin import ORIENT_ACTION, STAGES_NOT_RUN, SUMMARY_ACTION
+from romulus.store.leads import COUNTER_FIELDS, LeadStore, plain
+
+# what the manifest carries (the web pages show every entry, row, exemplar and locator)
+MANIFEST_ENTRIES = 200
+MANIFEST_ROWS = 10
+MANIFEST_EXEMPLARS = 1
+MANIFEST_EXEMPLAR_FIELDS = 12
+MANIFEST_FIELD_CHARS = 256
+MANIFEST_ENTITY_VALUES = 20
+MANIFEST_QUERY_CHARS = 20_000           # an entry's reproducing query
+MANIFEST_ROW_QUERY_CHARS = 4_000        # a row's reproducing query
+MANIFEST_QUESTION_RUNS = 5_000
+MANIFEST_NOT_ASKABLE = 1_000
+MANIFEST_VIEWS = 100
+MANIFEST_VIEW_ROWS = 20
+
+LEAD_BOARD_LABEL = ("Lead board: every hit of the question engine as a list entry, ranked. An entry is a question's "
+                    "answer with exact counts, rows, exemplars and the query that reproduces it; it is a lead to "
+                    "investigate, not a judged finding")
+LEAD_BOARD_ORDER = ("indicator and alert entries by severity, then answers of strong questions, mentions of offensive "
+                    "or dual-use tools, answers, judgment rows, and broad entries last; ties go to fewer hosts, a "
+                    "smaller count, an earlier first time, then the entry key")
+STRONG_NOTE = "a high or urgent finding needs the rule's judge, which this engine does not run yet"
+MENTION_NOTE = "a mention: the tool is named in text a record contains; it is not evidence that the tool ran"
+COVERAGE_MEANING = ("N counts documents matching the question in the window (documents, not events: a duplicate "
+                    "shipper can count one event twice); U counts documents the question cannot judge. A question "
+                    "that is broad, unresolved, not askable or not asked is not a negative")
+VIEWS_LABEL = ("Network views: rows to look at, never a negative. A view cut at its row limit is partial")
+NOT_RUN_NOTE = ("The question engine does not run these stages, so this report has nothing from them: "
+                + ", ".join(STAGES_NOT_RUN))
+KIND_LABELS = {"answer": "answer", "rows": "judgment rows", "stream": "strong-question matches", "broad": "broad",
+               "mention": "mention", "indicator": "indicator match", "alert": "IDS alert stack"}
+
+
+def kind_label(entry: dict) -> str:
+    """How an entry's kind is named everywhere; a broad entry says it is unresolved for negatives."""
+    if entry.get("kind") == "broad":
+        return f"broad: {entry.get('n', 0)} hits, unresolved for negatives"
+    return KIND_LABELS.get(str(entry.get("kind")), str(entry.get("kind")))
+
+
+def entry_notes(entry: dict) -> list[str]:
+    """The entry's scope notes plus the labels every renderer must show: a strong entry's unjudged state, a mention's
+    wording and a broad entry's meaning for negatives."""
+    notes = [str(note) for note in entry.get("notes") or []]
+    extra = []
+    if entry.get("strong"):
+        extra.append(STRONG_NOTE)
+    if entry.get("kind") == "mention":
+        extra.append(MENTION_NOTE)
+    if entry.get("kind") == "broad":
+        extra.append(f"broad: {entry.get('n', 0)} hits, unresolved for negatives; its rows are counts only")
+    return extra + [note for note in notes if note not in extra]
+
+
+def clip(value, chars: int) -> tuple[str, bool]:
+    text = "" if value is None else str(value)
+    return (text, False) if len(text) <= chars else (text[:chars], True)
+
+
+def bounded_query(query, chars: int) -> dict:
+    """The reproducing query when its JSON fits `chars`, else a note of its size (the store and the web keep it)."""
+    if query is None:
+        return {"query": None}
+    text = json.dumps(query, sort_keys=True, default=str)
+    if len(text) <= chars:
+        return {"query": query}
+    return {"query": None, "query_omitted": f"{len(text):,} characters; shown whole on the web lead page"}
+
+
+def exemplar_view(exemplar: dict, *, fields: int, chars: int) -> dict:
+    items = sorted((exemplar.get("fields") or {}).items())
+    shown, cut = {}, []
+    for name, value in items[:fields]:
+        shown[name], was_cut = clip(value, chars)
+        if was_cut:
+            cut.append(name)
+    return {"index": exemplar.get("index"), "doc_id": exemplar.get("doc_id"), "ts": exemplar.get("ts"),
+            "fields": shown, "fields_total": len(items), "fields_cut": cut}
+
+
+def row_view(row: dict, *, exemplars: int | None = None, fields: int | None = None, chars: int | None = None,
+             query_chars: int | None = None) -> dict:
+    """One row as the manifest carries it (the manifest's limits unless others are given)."""
+    exemplars = MANIFEST_EXEMPLARS if exemplars is None else exemplars
+    fields = MANIFEST_EXEMPLAR_FIELDS if fields is None else fields
+    chars = MANIFEST_FIELD_CHARS if chars is None else chars
+    query_chars = MANIFEST_ROW_QUERY_CHARS if query_chars is None else query_chars
+    all_exemplars = row.get("exemplars") or []
+    return {"key": row.get("key") or {}, "count": row.get("count"), "measure": row.get("measure"),
+            "hosts": row.get("hosts") or [], "hosts_total": row.get("hosts_total"),
+            "first_seen": row.get("first_ts"), "last_seen": row.get("last_ts"),
+            **bounded_query(row.get("query"), query_chars),
+            "exemplars": [exemplar_view(item, fields=fields, chars=chars) for item in all_exemplars[:exemplars]],
+            "exemplars_total": len(all_exemplars)}
+
+
+def entry_view(entry: dict, rows: list[dict], *, locators: int | None = None) -> dict:
+    entities = {kind: list(values)[:MANIFEST_ENTITY_VALUES] for kind, values in (entry.get("entities") or {}).items()}
+    return {
+        "rank": entry.get("rank"), "key": entry["entry_key"], "kind": entry["kind"], "kind_label": kind_label(entry),
+        "title": entry["title"], "question_id": entry["question_id"], "rule_ids": entry.get("rule_ids") or [],
+        "target": entry["target"], "strong": bool(entry.get("strong")), "lane": entry.get("lane"),
+        "severity": entry.get("severity"), "n": entry.get("n"), "n_cited": entry.get("n_cited"),
+        "locators": locators, "complete": bool(entry.get("complete")), "hosts": entry.get("hosts"),
+        "rows_total": entry.get("rows_total") if entry.get("rows_total") is not None else entry.get("row_count"),
+        "row_count": entry.get("row_count"), "rows_shown": len(rows),
+        "first_seen": entry.get("first_ts"), "last_seen": entry.get("last_ts"),
+        **bounded_query(entry.get("query"), MANIFEST_QUERY_CHARS),
+        "entities": entities, "attack": entry.get("attack") or [], "benign": entry.get("benign") or [],
+        "next_checks": entry.get("next_checks") or [], "notes": entry_notes(entry),
+        "rows": [row_view(row) for row in rows],
+    }
+
+
+def lead_board(repo, hunt_id: str) -> dict:
+    store = LeadStore(repo.engine)
+    entries = store.entries(hunt_id, limit=MANIFEST_ENTRIES)
+    keys = [entry["entry_key"] for entry in entries]
+    rows = store.rows_for(hunt_id, keys, per_entry=MANIFEST_ROWS)
+    by_kind = store.entry_counts(hunt_id)
+    return {
+        "label": LEAD_BOARD_LABEL, "order": LEAD_BOARD_ORDER, "total": sum(by_kind.values()), "by_kind": by_kind,
+        "locators": store.locator_count(hunt_id), "shown": len(entries),
+        "limits": {"entries": MANIFEST_ENTRIES, "rows_per_entry": MANIFEST_ROWS,
+                   "exemplars_per_row": MANIFEST_EXEMPLARS, "fields_per_exemplar": MANIFEST_EXEMPLAR_FIELDS,
+                   "field_chars": MANIFEST_FIELD_CHARS},
+        "strong_note": STRONG_NOTE,
+        "entries": [entry_view(entry, rows[entry["entry_key"]],
+                               locators=store.locator_count(hunt_id, entry["entry_key"])) for entry in entries],
+    }
+
+
+def _not_askable(orient: dict) -> tuple[list, int]:
+    items = orient.get("not_askable") if isinstance(orient, dict) else None
+    if not isinstance(items, list):
+        return [], 0
+    return items[:MANIFEST_NOT_ASKABLE], len(items)
+
+
+def question_coverage(repo, hunt_id: str) -> dict:
+    store = LeadStore(repo.engine)
+    totals = store.question_totals(hunt_id)
+    runs = store.question_runs(hunt_id, limit=MANIFEST_QUESTION_RUNS)
+    orient_audit = repo.latest_audit(hunt_id, ORIENT_ACTION)
+    not_askable, not_askable_total = _not_askable((orient_audit or {}).get("detail") or {})
+    return {
+        "meaning": COVERAGE_MEANING, "total": totals["questions"], "states": totals["states"],
+        "families": totals["families"], "shown": len(runs), "stages_not_run": list(STAGES_NOT_RUN),
+        "not_run_note": NOT_RUN_NOTE,
+        "runs": [{"question_id": run["question_id"], "target": run["target"], "family": run["family"],
+                  "rule_ids": run["rule_ids"] or [], "strong": bool(run["strong"]), "state": run["state"],
+                  "n": run["n"], "u": run["u"], "reason": run["reason"], "steps": len(run["steps"] or []),
+                  "counters": {name: run[name] for name in COUNTER_FIELDS}} for run in runs],
+        "not_askable": not_askable, "not_askable_total": not_askable_total,
+    }
+
+
+def network_views(repo, hunt_id: str) -> dict:
+    store = LeadStore(repo.engine)
+    views = store.views(hunt_id, limit=MANIFEST_VIEWS)
+    return {
+        "label": VIEWS_LABEL, "total": store.view_count(hunt_id), "shown": len(views),
+        "views": [{"view_id": view["view_id"], "target": view["target"], "title": view["title"],
+                   "partial": bool(view["partial"]), "rows_total": view["rows_total"],
+                   "rows_shown": min(len(view["rows"] or []), MANIFEST_VIEW_ROWS),
+                   **bounded_query(view["query"], MANIFEST_QUERY_CHARS),
+                   "rows": [row_view({**row, "first_ts": row.get("first_ts"), "last_ts": row.get("last_ts")})
+                            for row in (view["rows"] or [])[:MANIFEST_VIEW_ROWS]]} for view in views],
+    }
+
+
+def question_cost(repo, hunt_id: str) -> dict:
+    totals = LeadStore(repo.engine).question_totals(hunt_id)
+    summary = (repo.latest_audit(hunt_id, SUMMARY_ACTION) or {}).get("detail") or {}
+    return {"totals": totals["cost"], "by_target": totals["cost_by_target"], "by_family": totals["cost_by_family"],
+            "run": summary.get("run") or {}}
+
+
+def sections(repo, hunt_id: str) -> dict:
+    """The manifest sections of a question hunt (JSON-safe)."""
+    return plain({"lead_board": lead_board(repo, hunt_id), "question_coverage": question_coverage(repo, hunt_id),
+                  "network_views": network_views(repo, hunt_id), "question_cost": question_cost(repo, hunt_id)})
+
+
+def outcome_text(board: dict) -> str:
+    """The outcome sentence of a question hunt (it has no findings: its hits are lead entries)."""
+    total = int(board.get("total") or 0)
+    if not total:
+        return ("The question engine kept no lead entry from the questions it asked, listed under Question coverage. "
+                "That does not mean nothing is there.")
+    kinds = ", ".join(f"{count} {KIND_LABELS.get(kind, kind)}" for kind, count in sorted((board.get("by_kind") or
+                                                                                         {}).items()))
+    return (f"The question engine kept {total} lead entr{'y' if total == 1 else 'ies'} ({kinds}) for review, ranked "
+            "on the lead board. They are leads to investigate, not judged findings.")

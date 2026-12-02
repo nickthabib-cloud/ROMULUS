@@ -14,24 +14,34 @@ from datetime import datetime, timedelta
 
 from romulus.config import Settings
 from romulus.questions.board import LeadBoard
+from romulus.questions.pin import (
+    ENGINE_NAME,
+    ENGINE_VERSION,
+    STAGES_NOT_RUN,
+    SUMMARY_ACTION,
+    is_question_hunt,
+)
 from romulus.store.leads import LeadStore, plain
 
 log = logging.getLogger("romulus.questions")
 
-ENGINE_NAME = "questions"
-ENGINE_VERSION = "1"
-SUMMARY_ACTION = "hunt.questions_summary"
+__all__ = [
+    "AGENT_REFUSED",
+    "ENGINE_NAME",
+    "ENGINE_VERSION",
+    "STAGES_NOT_RUN",
+    "SUMMARY_ACTION",
+    "create_question_hunt",
+    "is_question_hunt",
+    "resume_question_hunt",
+    "run_question_hunt",
+    "status_text",
+]
 # question states that leave the hunt partial: an answer cut at a cap, a question that could not be answered, and one
 # a hunt cap left unasked
 PARTIAL_STATES = ("stream_partial", "unresolved", "not_asked")
 AGENT_REFUSED = ("the question engine runs without the AI agent: start the hunt without --agent (or use the default "
                  "engine for an agent hunt)")
-STAGES_NOT_RUN = ("AI agent", "AI triage", "expansion", "baselines", "packets")
-
-
-def is_question_hunt(hunt: dict | None) -> bool:
-    manifest = (hunt or {}).get("manifest") or {}
-    return ((manifest.get("engine") or {}).get("name") == ENGINE_NAME)
 
 
 def create_question_hunt(s: Settings, start: datetime, end: datetime, created_by: str, style: str = "broad",
@@ -184,7 +194,7 @@ def run_question_hunt(s: Settings, hunt_id: str, *, claimed_owner: str | None = 
                                                                     "error": f"{type(exc).__name__}: {exc}"[:500]}},
                        owner_token=owner)
             repo.set_hunt_state(hunt_id, "failed", owner_token=owner, stop_reason=f"question engine error: {exc}"[:500])
-        except Exception:  # noqa: BLE001 - a lost lease leaves the hunt to its new owner; the original error stands
+        except Exception:
             log.exception("could not record question hunt %s's failure", hunt_id)
         raise
     board_counts = board.finish()
@@ -207,7 +217,7 @@ def run_question_hunt(s: Settings, hunt_id: str, *, claimed_owner: str | None = 
     else:
         try:
             repo.mark_stops_unapplied(hunt_id)
-        except Exception:  # noqa: BLE001 - the run is finished; the request then stays shown as requested
+        except Exception:
             log.exception("could not close hunt %s's unapplied stop requests", hunt_id)
     return {"hunt_id": hunt_id, "execution_state": state, "detection_result": result, "partial_reasons": reasons,
             "board": board_counts, "questions": totals, "summary": plain(summary),

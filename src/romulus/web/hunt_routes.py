@@ -11,6 +11,7 @@ from romulus.report.mentions import citations, coverage_lines, mention_item, men
 from romulus.web import agent_views, hunt_views
 from romulus.web.auth import csrf_ok
 from romulus.web.control_routes import CONTROL_MESSAGES, controls_view, stop_banner
+from romulus.web.lead_routes import register_lead_routes
 
 TIMELINE_PAGE = 50
 MENTION_PAGE = 50
@@ -240,3 +241,6 @@ def register_hunt_routes(app, repo, s, need, hunt_page):
                          tasks=hunt_views.tasks_page(repo, hunt_id, after=cursor(tasks_after)),
                          controls=controls_view(repo, s, h, u),
                          agent_history=agent_views.run_history(repo, hunt_id))
+
+    # a hunt run by the question engine: its lead board, entries and coverage by question
+    register_lead_routes(app, repo, need, hunt_page, hunt_views.hunt_url)

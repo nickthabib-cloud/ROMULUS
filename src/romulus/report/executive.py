@@ -62,6 +62,9 @@ KEY_FINDING_DETAILS = 40
 # the top of the mention pool the executive report lists, and the characters of text shown around each match
 EXECUTIVE_MENTIONS = 25
 EXECUTIVE_MENTION_CHARS = 160
+# the top of a question hunt's lead board the executive report lists, and the characters of a row key shown
+EXECUTIVE_LEADS = 25
+EXECUTIVE_LEAD_KEY_CHARS = 160
 # recommended checks gathered from the findings when no recommendation set is in the manifest
 EXECUTIVE_CHECKS = 25
 # findings named per recommendation (the rest are counted; the technical report lists more)
@@ -249,6 +252,9 @@ def _bottom_line(body: _Body, m: dict, technical_name: str, sections, plan: dict
              ["AI assessment status", "AI-generated, unconfirmed" if assessment.get("source") == "agent" else
               "template narrative" if assessment else "none"],
              ["Report integrity", "complete" if m["integrity"]["finalizable"] else "degraded"]]
+    if (board := m.get("lead_board")) is not None:
+        # a question hunt's hits are lead entries, not findings
+        rows.insert(0, ["Lead entries (question engine; leads, not judged findings)", str(board["total"])])
     body.table(["Measure", "Count"], [6200, 3160], rows)
     if not m["integrity"]["finalizable"]:
         body.p("Degraded report: incomplete evidence or host lists are identified in the technical report.",
@@ -680,6 +686,61 @@ def _mentions(body: _Body, m: dict, technical_name: str) -> None:
         body.p(f"{view['total'] - len(shown)} more mention(s) not listed here.", style="Muted")
 
 
+def _key_text(key) -> str:
+    return ", ".join(f"{name}={value}" for name, value in sorted((key or {}).items())) or "(no key)"
+
+
+def _lead_board(body: _Body, m: dict, technical_name: str) -> None:
+    """A question hunt's ranked lead board, its question coverage, views and cost, summarised; the technical report
+    and the web Leads tab hold every entry in full."""
+    board = m.get("lead_board")
+    if board is None:
+        return
+    body.heading("Lead board")
+    body.p(f"{board['label']}.", style="Muted")
+    entries = board.get("entries") or []
+    shown = entries[:EXECUTIVE_LEADS]
+    kinds = ", ".join(f"{kind} {count}" for kind, count in (board.get("by_kind") or {}).items()) or "none"
+    body.p(f"{board['total']} lead entr{'y' if board['total'] == 1 else 'ies'} ({kinds}); {len(shown)} listed here "
+           f"in rank order ({board['order']}). {technical_name} details the top entries with their rows, exemplars "
+           "and reproducing queries; the web Leads tab shows every entry.")
+    body.p(f"Strong entries: {board['strong_note']}. A mention names a tool in text a record contains; it is not "
+           "evidence that the tool ran. A broad entry is unresolved for negatives.", style="Muted")
+    if shown:
+        body.table(["Rank", "Kind", "Entry", "Source", "N", "Hosts", "First seen (UTC)", "Top row"],
+                   [500, 1300, 2600, 1300, 600, 600, 1200, 1260],
+                   ([str(entry.get("rank") or "-"), entry["kind_label"] + (" (strong)" if entry["strong"] else ""),
+                     entry["title"], entry["target"], str(entry["n"]),
+                     "-" if entry.get("hosts") is None else str(entry["hosts"]), _time(entry.get("first_seen")),
+                     (_key_text(entry["rows"][0].get("key"))[:EXECUTIVE_LEAD_KEY_CHARS]
+                      + f" ({entry['rows'][0].get('count')})") if entry.get("rows") else "no rows"]
+                    for entry in shown))
+    else:
+        body.p("No lead entry was kept. Questions not answered are listed under Question coverage in "
+               f"{technical_name}.")
+    if len(entries) > len(shown) or board["total"] > len(entries):
+        body.p(f"{board['total'] - len(shown)} more lead entr(ies) not listed here.", style="Muted")
+    coverage = m.get("question_coverage") or {}
+    if coverage:
+        body.heading("Question coverage", 2)
+        body.p(f"{coverage['meaning']}.", style="Muted")
+        body.table(["Question state", "Runs"], [6200, 3160],
+                   ([state, str(count)] for state, count in (coverage.get("states") or {}).items()))
+        if coverage.get("not_askable_total"):
+            body.p(f"{coverage['not_askable_total']} question(s) could not be asked on a source at orient; "
+                   f"{technical_name} lists them.")
+        body.p(f"{coverage['not_run_note']}.", style="Muted")
+    views = m.get("network_views") or {}
+    if views:
+        partial = sum(view.get("partial") for view in views.get("views") or [])
+        body.p(f"Network views: {views['total']} ({partial} cut at their row limit). {views['label']}.")
+    cost = (m.get("question_cost") or {}).get("totals") or {}
+    if cost:
+        body.p(f"Cost: {cost.get('requests', 0)} requests, {cost.get('rows_read', 0)} stack rows read, "
+               f"{cost.get('records_fetched', 0)} records fetched, {cost.get('stream_records', 0)} stream records, "
+               f"{cost.get('elapsed_ms', 0)} ms of question time.", style="Muted")
+
+
 def _recommendations(body: _Body, m: dict, sections, numbers: dict, technical_name: str) -> None:
     """Recommendations from the manifest when it carries them; until then, the checks the rules recommend."""
     body.heading("Recommendations")
@@ -1044,6 +1105,7 @@ def write(m, path, technical_name):
             _assessment(body, m, technical_name)
             _triage(body, m)
             _mentions(body, m, technical_name)
+            _lead_board(body, m, technical_name)
             _recommendations(body, m, sections, numbers, technical_name)
             _indicators(body, m, technical_name)
             _coverage(body, m, technical_name)

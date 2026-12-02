@@ -10,9 +10,11 @@ from urllib.parse import quote, urlencode
 
 from sqlalchemy import func, select
 
+from romulus.questions.pin import is_question_hunt
 from romulus.report.bundle import DOCX_ERROR_SUFFIX, IOC_ERROR_SUFFIX, MD_ERROR_SUFFIX, REPORT_ERROR_SUFFIX
 from romulus.report.manifest import UNRESOLVED_STATES, held_history
 from romulus.store import schema as t
+from romulus.store.leads import LeadStore
 from romulus.store.repo import FINAL_RANK_PASS
 from romulus.web import agent_views
 from romulus.web.finding_order import (
@@ -29,6 +31,7 @@ TABS = (("overview", "Overview", ""), ("findings", "Findings", "/findings"),
         ("mentions", "Mentions", "/mentions"),
         ("assessment", "AI assessment", "/assessment"), ("triage", "Triage", "/triage"),
         ("timeline", "Timeline", "/timeline"), ("coverage", "Coverage", "/coverage"), ("run", "Run details", "/run"))
+LEADS_TAB = ("leads", "Leads", "/leads")       # shown only for a hunt run by the question engine
 LANES = ("urgent", "high", "lead", "context", "suppressed")
 PAGE_SIZE = 50
 TOP_FINDINGS = 10
@@ -110,8 +113,15 @@ def header(repo, hunt: dict, user: dict, tab: str, reports_dir=None) -> dict:
         target = agent_lanes if provenance == "agent" else lanes
         target[lane] = target.get(lane, 0) + count
         lanes_all[lane] = lanes_all.get(lane, 0) + count
+    tabs = TABS
+    leads = None
+    if is_question_hunt(hunt):
+        # a question hunt's hits are lead entries: its Leads tab follows Findings
+        tabs = (*TABS[:2], LEADS_TAB, *TABS[2:])
+        leads = sum(LeadStore(repo.engine).entry_counts(hunt_id).values())
     return {"tab": tab, "tabs": [{"key": key, "label": label, "url": hunt_url(hunt_id, suffix)}
-                                 for key, label, suffix in TABS],
+                                 for key, label, suffix in tabs],
+            "leads": leads,
             # `lanes` counts deterministic findings (as the live stream does); the lists include agent findings
             "lanes": lanes, "agent_lanes": agent_lanes, "lanes_all": lanes_all,
             "agent_total": sum(agent_lanes.values()),

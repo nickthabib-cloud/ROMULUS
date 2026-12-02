@@ -198,10 +198,11 @@ def test_a_sweep_hunt_is_never_run_or_resumed_by_the_question_engine(env):
 
 # ------------------------------------------------------------------------------------------------------ command line
 def _args(tmp_path, action, **extra):
-    base = dict(action=action, hunt_id=None, agent=False, no_agent=False, agent_only=False, start=None, end=None,
-                style="broad", hypothesis=None, no_expand=False, env_file=str(tmp_path / ".env"), json=False,
-                engine=None, force_model=False, force=False, effort=None, calls=None, tokens=None, minutes=None,
-                source_queries=None, cost_usd=None, no_continue=False, user=None, agent_model=None)
+    base = {"action": action, "hunt_id": None, "agent": False, "no_agent": False, "agent_only": False, "start": None,
+            "end": None, "style": "broad", "hypothesis": None, "no_expand": False,
+            "env_file": str(tmp_path / ".env"), "json": False, "engine": None, "force_model": False, "force": False,
+            "effort": None, "calls": None, "tokens": None, "minutes": None, "source_queries": None,
+            "cost_usd": None, "no_continue": False, "user": None, "agent_model": None}
     return SimpleNamespace(**{**base, **extra})
 
 
