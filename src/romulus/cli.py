@@ -171,8 +171,15 @@ def cmd_hunt(args) -> int:
     if force_model and args.action != "resume":
         print("--force-model applies only to hunt resume", file=sys.stderr)
         return EXIT_USAGE
+    if getattr(args, "engine", None) is not None and args.action != "start":
+        print("--engine applies only to hunt start (a hunt keeps the engine it was started with)", file=sys.stderr)
+        return EXIT_USAGE
     if args.action in ("stop", "extend"):
         return _hunt_control(args, s)
+    if args.action == "start" and args.engine == "questions":
+        return _start_question_hunt(args, s)
+    if args.action == "resume" and _is_question_hunt(s, args.hunt_id):
+        return _resume_question_hunt(args, s)
     if args.action == "start":
         from romulus.content.shipped import ContentMissingError
         from romulus.hunt.run import _lease_seconds
@@ -247,8 +254,12 @@ def cmd_hunt(args) -> int:
     if args.action == "status":
         repo = open_repo(s)
         hunts = [repo.get_hunt(args.hunt_id)] if args.hunt_id else repo.list_hunts()
+        from romulus.questions.hunt import is_question_hunt, status_text
         for h in hunts:
-            if h:
+            if h and is_question_hunt(h):
+                print(f"{h['id']}  {h['execution_state']:24} {h['detection_result'] or '-':40} "
+                      + status_text(repo, h["id"]))
+            elif h:
                 agent_audit = repo.latest_audit(h["id"], "hunt.ai_agent_summary")
                 if agent_audit is None:  # Historical hunts kept their original audit record.
                     agent_audit = repo.latest_audit(h["id"], "hunt.agent_summary")
@@ -257,6 +268,86 @@ def cmd_hunt(args) -> int:
                       f"lanes={repo.lane_counts(h['id'])} " + _stage_status(repo, h["id"], agent))
         return EXIT_OK
     return EXIT_USAGE
+
+
+def _is_question_hunt(s, hunt_id: str) -> bool:
+    from romulus.hunt.run import open_repo
+    from romulus.questions.hunt import is_question_hunt
+    return is_question_hunt(open_repo(s).get_hunt(hunt_id))
+
+
+def _question_result_text(result: dict) -> str:
+    board = result.get("board") or {}
+    states = (result.get("questions") or {}).get("states") or {}
+    return (f"{result['execution_state']} {result['detection_result']} entries={board.get('entries', 0)} "
+            f"{board.get('by_kind') or {}} locators={board.get('locators', 0)} questions={states}"
+            + "".join(f"\n  partial: {reason}" for reason in result.get("partial_reasons") or []))
+
+
+def _start_question_hunt(args, s) -> int:
+    """`hunt start --engine questions`: create, claim and run a question hunt (the AI agent is refused)."""
+    from romulus.content.shipped import ContentMissingError
+    from romulus.hunt.controls import worker
+    from romulus.hunt.run import _lease_seconds, open_repo
+    from romulus.questions.hunt import AGENT_REFUSED, create_question_hunt, run_question_hunt
+    from romulus.store.db import maintenance_lease
+    if args.agent:
+        print(f"hunt not created: {AGENT_REFUSED}", file=sys.stderr)
+        return EXIT_USAGE
+    start, end = _parse_time(args.start, s.mission_timezone), _parse_time(args.end, s.mission_timezone)
+    hid = None
+    try:
+        repo = open_repo(s)
+        with maintenance_lease(repo.engine, wait_seconds=30, allow_nested=True, on_wait=lambda: print(
+                "Waiting up to 30 seconds for database maintenance before creating the hunt...", file=sys.stderr,
+                flush=True)):
+            hid = create_question_hunt(s, start, end, created_by=f"cli:{_cli_user()}", style=args.style,
+                                       hypothesis=args.hypothesis or "",
+                                       original_input={"start": args.start, "end": args.end,
+                                                       "tz": s.mission_timezone})
+            owner = repo.claim_hunt(hid, _lease_seconds(s))["lease_owner"]
+    except ContentMissingError as e:
+        print(f"hunt not created: {e}", file=sys.stderr)
+        return EXIT_FAIL
+    except (ValueError, RuntimeError) as e:
+        if hid is None:
+            print(f"hunt not created: {e}", file=sys.stderr)
+        else:
+            print(f"hunt {hid} was created but could not be claimed: {e}. Check its state at /hunts/{hid}. If still "
+                  f"planned, delete it at /hunts/{hid}/delete and start a new hunt; planned hunts cannot be resumed.",
+                  file=sys.stderr)
+        return EXIT_FAIL
+    print(f"hunt {hid} created [{start.isoformat()}, {end.isoformat()}) engine=questions")
+    with worker(repo, hid, "hunt start"):
+        res = run_question_hunt(s, hid, claimed_owner=owner)
+    print(json.dumps(res, indent=2, default=str) if args.json else "done: " + _question_result_text(res))
+    return EXIT_OK
+
+
+def _resume_question_hunt(args, s) -> int:
+    """`hunt resume` of a question hunt: every question is asked again (it has no AI agent to continue)."""
+    from contextlib import ExitStack
+
+    from romulus.hunt.controls import ControlRefused, worker
+    from romulus.hunt.run import open_repo
+    from romulus.questions.hunt import resume_question_hunt
+    if args.agent or args.no_agent or args.agent_only:
+        print(f"hunt {args.hunt_id} is a question hunt: it runs without the AI agent, so there is no agent to "
+              "request or continue", file=sys.stderr)
+        return EXIT_FAIL
+    try:
+        with ExitStack() as stack:
+            repo = open_repo(s)
+            result = resume_question_hunt(s, args.hunt_id, actor=f"cli:{_cli_user()}", on_claimed=lambda: (
+                stack.enter_context(worker(repo, args.hunt_id, "hunt resume"))))
+    except ControlRefused as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_FAIL
+    except (ValueError, RuntimeError, KeyError) as exc:
+        print(f"hunt {args.hunt_id} not resumed: {exc}", file=sys.stderr)
+        return EXIT_FAIL
+    print(json.dumps(result, indent=2, default=str) if args.json else "resumed: " + _question_result_text(result))
+    return EXIT_OK
 
 
 def _hunt_control(args, s) -> int:
@@ -285,6 +376,11 @@ def _hunt_control(args, s) -> int:
                   + f" by {row['requested_by']}; the run stops at its next safe point. If it has not stopped within "
                   f"{s.hunt_stop_grace_seconds} s, `romulus hunt stop {args.hunt_id} --force` ends its process.")
             return EXIT_OK
+        from romulus.questions.hunt import is_question_hunt
+        if is_question_hunt(repo.get_hunt(args.hunt_id)):
+            print(f"hunt {args.hunt_id} is a question hunt: it runs without the AI agent, so it has no agent budget "
+                  "to extend", file=sys.stderr)
+            return EXIT_FAIL
         actor, role = _cli_role(args, repo)
         amounts = {"max_calls": args.calls, "max_tokens": args.tokens, "max_source_queries": args.source_queries,
                    "max_cost_usd": args.cost_usd,
@@ -830,6 +926,10 @@ def main(argv: list[str] | None = None) -> int:
     hp.add_argument("--start")
     hp.add_argument("--end")
     hp.add_argument("--style", default="broad", choices=["broad", "directed"])
+    hp.add_argument("--engine", choices=["sweep", "questions"],
+                    help="start: the hunt engine (default sweep, which reads the window's records). questions asks "
+                         "narrow typed questions, counts before it looks, and keeps every hit as a lead entry; it "
+                         "runs without the AI agent")
     hp.add_argument("--hypothesis")
     agent_switch = hp.add_mutually_exclusive_group()
     agent_switch.add_argument("--agent", action="store_true", help="request the AI investigating agent")
