@@ -215,6 +215,8 @@ KNOWN_INTERNAL_GATES = frozenset({
     "_notes", "_attack", "_agent_raw_records", "_context_reaches", "_expansion_fold", "_revision",
     "_finalize_digest", "_fleet_host_count", "_fleet_hosts_complete", "_fleet_hosts_retained", "_fleet_member_kind",
     "_evidence_view_origin", "_citation_unavailable", "_agent_claim_kind", "_agent_rationale"})
+# characters of an unknown internal record's JSON a report shows (the JSON manifest holds it whole)
+OTHER_FACT_CHARS = 2_000
 
 
 def gate_facts(gates: dict) -> dict:
@@ -255,7 +257,10 @@ def reach_text(reach: dict) -> str:
 _STAGE_START = (r"sweep |frontier complete|packet stage |baseline stage |network-host join |network_host_join:|"
                 r"baseline_stage:|packet_stage:|expansion: |stopped by analyst|state budget|source preflight error|"
                 r"the hunt's worker |rule \S+ failed at |PowerShell script-block reassembly |boot placement: |"
-                r"internal-network definition contradicted")
+                r"(?:at least )?\d+ distinct \S+ address\(es\) in this hunt's host telemetry are outside the "
+                r"internal-network definition|the internal-network definition could not be checked")
+_INTERNAL_NETWORK = (r"^(?:(?:at least )?\d+ distinct \S+ address\(es\) in this hunt's host telemetry are outside the "
+                     r"internal-network definition|the internal-network definition could not be checked)")
 _REASON_START = re.compile(r"(?:[^\s:;()]+(?: [^\s;()]+)?: |" + _STAGE_START + ")")
 _STAGE_SENTENCE = re.compile(_STAGE_START)
 
@@ -293,10 +298,23 @@ def stop_reasons(text: str | None) -> list[str]:
 
 
 # The clauses a partition's or the expansion's reason carries after its first that its class already accounts for;
-# any other clause is counted as a reason of its own. (A stage's own sentence is classed whole.)
+# any other clause is counted as a reason of its own.
 _CONTINUATION = re.compile(r"(?:text line in no recognized format: |these results are partial|\d+ Reported-set seeds "
                            r"|anchors not fully expanded: |resuming the hunt expands them|budget$|depth_limit$|"
                            r"fixpoint$|source_failure$|not run: )")
+# A stage's own sentence: only the clauses that stage writes after its first belong to it.
+_NO_CLAUSES = re.compile(r"(?!)")
+_FOLLOWS = {
+    "sweep summary": re.compile(r"coverage remains conservatively partial$"),
+    "state budget": re.compile(r"rules evaluate only records that need no new "),
+    "rule failed": re.compile(r"its results from here to the end of the hunt are not computed$"),
+    "powershell": re.compile(r"(?:missing parts stated$|script block joined text capped at |ordered prefix retained$|"
+                             r"every fragment is evaluated separately|cross-part matches beyond the prefix)"),
+    "boot": re.compile(r"a boot-keyed join there may have been refused"),
+    "internal network": re.compile(r"direction-dependent rules were searched only in part$"),
+    "stopped": re.compile(r"(?:sources not started: |no whole-window answer is complete|these results are partial|"
+                          r"resuming the hunt expands them)"),
+}
 # A source partition's own reason: "<target> <partition>: ..."
 _PARTITION = re.compile(r"([^\s:;()]+) ([^\s;()]+): ")
 # Markers a partition's reason carries for records no normalizer read
@@ -321,16 +339,15 @@ def partial_summary(m: dict) -> str:
     head = {"completed_within_scope": "Completed within scope"}.get(state, state.replace("_", " ").capitalize())
     coverage = m.get("coverage") or {}
     reasons = stop_reasons(m.get("stop_reason"))
-    # per reason: 0 not accounted for; 1 its class accounts for its first clause (any further clause must be a
-    # known continuation); 2 its class accounts for all of it
-    covered = [0] * len(reasons)
+    # per reason: the patterns of the clauses after its first that its classes account for (none: not accounted for)
+    covered: list[list] = [[] for _ in reasons]
     parts = []
 
-    def claim(pattern, whole: bool = False) -> list[str]:
+    def claim(pattern, follows=_CONTINUATION) -> list[str]:
         found = []
         for index, item in enumerate(reasons):
             if re.search(pattern, item):
-                covered[index] = max(covered[index], 2 if whole else 1)
+                covered[index].append(follows)
                 found.append(item)
         return found
 
@@ -365,7 +382,7 @@ def partial_summary(m: dict) -> str:
     for index, item in enumerate(reasons):
         match = _PARTITION.match(item)
         if (match and match.groups() in gap_keys) or _UNREAD_MARKERS.search(item):
-            covered[index] = max(covered[index], 1)
+            covered[index].append(_CONTINUATION)
     claim(r"^(?:sweep coverage partial|frontier complete)")
     anchors = (m.get("investigations") or {}).get("anchor_accounting") or {}
     expansion = " ".join(claim(r"^expansion: "))
@@ -385,41 +402,40 @@ def partial_summary(m: dict) -> str:
             parts.append(f"{plural(count, 'finding')} {words.replace('were', _were(count))}")
     for count, why in _SEEDS_NOT_ANCHORED.findall(expansion):
         parts.append(f"{plural(int(count), 'reported finding')} {_were(int(count))} not expanded ({why.strip()})")
-    for item in claim(r"^(?:packet|baseline) stage |^(?:packet|baseline)_stage:", whole=True):
+    for item in claim(r"^(?:packet|baseline) stage |^(?:packet|baseline)_stage:", _NO_CLAUSES):
         stage = _STAGE.search(item)
         if stage and stage.group(1) == "packet":
             parts.append(f"packet analysis was {stage.group(2)}")
         elif stage:
             parts.append(f"the baseline stage was {stage.group(2)}")
-    if claim(r"^network-host join |^network_host_join:", whole=True):
+    if claim(r"^network-host join |^network_host_join:", _NO_CLAUSES):
         parts.append("the network-host join failed")
-    if claim(r"^sweep summary missing", whole=True):
+    if claim(r"^sweep summary missing", _FOLLOWS["sweep summary"]):
         parts.append("the sweep's summary is missing")
-    if claim(r"^state budget", whole=True):
+    if claim(r"^state budget", _FOLLOWS["state budget"]):
         parts.append("a rule state budget was reached")
-    if failed := {_RULE_FAILED.match(item).group(1) for item in claim(_RULE_FAILED, whole=True)}:
+    if failed := {_RULE_FAILED.match(item).group(1) for item in claim(_RULE_FAILED, _FOLLOWS["rule failed"])}:
         parts.append(f"{plural(len(failed), 'rule')} failed during the run and {_were(len(failed))} not evaluated "
                      "after that")
-    # its own sentence, and each script's caveat that its joined text was capped
-    if claim(r"^PowerShell script-block reassembly |joined text capped", whole=True):
+    if claim(r"^PowerShell script-block reassembly ", _FOLLOWS["powershell"]):
         parts.append("PowerShell script-block reassembly was incomplete")
-    if claim(r"^boot placement: ", whole=True):
+    if claim(r"^boot placement: ", _FOLLOWS["boot"]):
         parts.append("boot placements were contradicted by records read later")
-    if claim(r"^internal-network definition contradicted", whole=True):
-        parts.append("the internal-network definition was contradicted")
+    for item in claim(_INTERNAL_NETWORK, _FOLLOWS["internal network"]):
+        parts.append("the internal-network definition could not be checked" if "could not be checked" in item else
+                     "host addresses in this hunt's telemetry lie outside the internal-network definition")
     stop = (m.get("controls") or {}).get("stop") or {}
-    if claim(r"^stopped by analyst|^the hunt's worker stopped", whole=True) or stop.get("state") not in (
+    if claim(r"^stopped by analyst|^the hunt's worker stopped", _FOLLOWS["stopped"]) or stop.get("state") not in (
             None, "cleared", "unapplied", "requested"):
         parts.append("the run was stopped before it finished")
-    for item in claim(_ERROR, whole=True):
+    for item in claim(_ERROR, _NO_CLAUSES):
         parts.append(f"the {_ERROR.search(item).group(1)} stage failed with an error")
     if any(clause == "source_failure" for clause in clauses(expansion)):
         parts.append("an expansion source query failed")
-    # every reason no class accounts for, and every clause a partition's or the expansion's reason carries beyond
-    # what its class says
-    other = sum(1 if not done else 0 if done == 2 else
-                sum(not _CONTINUATION.match(clause) for clause in clauses(item)[1:])
-                for item, done in zip(reasons, covered, strict=True))
+    # every reason no class accounts for, and every clause a classed reason carries beyond what its classes say
+    other = sum(1 if not follows else
+                sum(not any(pattern.match(clause) for pattern in follows) for clause in clauses(item)[1:])
+                for item, follows in zip(reasons, covered, strict=True))
     if other:
         parts.append(f"{plural(other, 'other recorded reason')}")
     if not parts:
@@ -1309,7 +1325,10 @@ def _gate_fact_lines(facts: dict, visible: set) -> list[str]:
     if facts["agent_rationale"]:
         lines.append(f"- AI agent's rationale (AI-generated, unconfirmed): {esc(facts['agent_rationale'])}")
     for name, value in facts["other"]:
-        lines.append(f"- Other recorded fact, {esc(name.lstrip('_').replace('_', ' '))}: {code(value)}")
+        cut = (f" … [{len(value) - OTHER_FACT_CHARS:,} more characters in the JSON manifest]"
+               if len(value) > OTHER_FACT_CHARS else "")
+        lines.append(f"- Other recorded fact, {esc(name.lstrip('_').replace('_', ' '))}: "
+                     f"{code(value[:OTHER_FACT_CHARS])}{cut}")
     return [*lines, ""] if lines else []
 
 

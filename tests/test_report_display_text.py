@@ -161,8 +161,10 @@ def test_a_reason_is_a_gap_only_when_its_partition_is_a_recorded_gap():
              "computed": "1 rule failed during the run and was not evaluated after that",
              "boot placement: 3 ranges on 2 hosts placed during the sweep were contradicted by records read later (a); "
              "a boot-keyed join there may have been refused": "boot placements were contradicted",
-             "PowerShell script-block reassembly incomplete for 3 block(s); missing parts stated; script x: joined "
-             "text capped at 1 MB": "PowerShell script-block reassembly was incomplete",
+             "PowerShell script-block reassembly incomplete for 3 block(s); missing parts stated; script block joined "
+             "text capped at 1000 characters; ordered prefix retained; every fragment is evaluated separately and "
+             "cited by script.part_event_ids; cross-part matches beyond the prefix are unresolved":
+                 "PowerShell script-block reassembly was incomplete",
              "frontier complete; expansion: disabled by --no-expand": "expansion from the strongest findings was "
                                                                      "turned off"}
     for text, words in named.items():
@@ -172,6 +174,44 @@ def test_a_reason_is_a_gap_only_when_its_partition_is_a_recorded_gap():
                                  "stop_reason": "frontier complete; expansion: disabled by --no-expand"})
     assert completed == ("Completed within scope: expansion from the strongest findings was turned off for this "
                          "hunt.")
+
+
+CONTRA = ("3 distinct host.ip address(es) in this hunt's host telemetry are outside the internal-network definition "
+          "(10.9.9.9, 172.31.0.1 and more); direction-dependent rules were searched only in part")
+CONTRA_AT_LEAST = "at least " + CONTRA
+CONTRA_FAILED = ("the internal-network definition could not be checked against this hunt's host addresses (timeout); "
+                 "direction-dependent rules were searched only in part")
+BEFORE_CONTRA = ("PowerShell script-block reassembly incomplete for 2 block(s); missing parts stated",
+                 ("boot placement: 1 range on 1 host placed during the sweep was contradicted by records read later "
+                  "(h1); a boot-keyed join there may have been refused (see the hunt's boot-interval map)"),
+                 "logs p: normalization_errors=0", None)
+OUTSIDE = "host addresses in this hunt's telemetry lie outside the internal-network definition"
+
+
+def test_an_internal_network_contradiction_is_its_own_reason_after_any_other():
+    gaps = [{"target": "logs", "partition": "p", "rules": {}}] * 2
+    for previous in BEFORE_CONTRA:
+        for contra, words in ((CONTRA, OUTSIDE), (CONTRA_AT_LEAST, OUTSIDE),
+                              (CONTRA_FAILED, "the internal-network definition could not be checked")):
+            text = "; ".join(item for item in (previous, contra, "sweep coverage partial") if item)
+            assert contra in stop_reasons(text)
+            summary = partial_summary({"execution_state": "partial", "stop_reason": text, "coverage": {"gaps": gaps}})
+            assert words in summary and "other recorded" not in summary, (previous, summary)
+
+
+def test_a_stage_sentence_keeps_only_its_own_clauses():
+    for text in ("packet stage partial: s1: streams: 1 connection(s) cut; unrelated clause here",
+                 ("boot placement: 1 range on 1 host placed during the sweep was contradicted by records read later "
+                  "(h1); mystery reason"),
+                 "PowerShell script-block reassembly incomplete for 2 block(s); missing parts stated; mystery reason",
+                 ("rule r1 failed at batch: E: x; its results from here to the end of the hunt are not computed; "
+                  "mystery reason")):
+        summary = partial_summary({"execution_state": "partial", "stop_reason": text})
+        assert summary.endswith("; 1 other recorded reason."), (text, summary)
+    # the joined-text caveat belongs to the PowerShell reassembly reason only
+    stray = partial_summary({"execution_state": "partial",
+                             "stop_reason": "boot placement: x; script block joined text capped at 10 characters"})
+    assert stray.endswith("; 1 other recorded reason.")
 
 
 def test_unknown_and_floor_counts_are_never_shown_as_exact():
@@ -198,8 +238,11 @@ def test_unknown_and_floor_counts_are_never_shown_as_exact():
 def test_an_internal_gate_record_not_known_is_listed_not_hidden():
     manifest = _manifest()
     manifest["findings"][0]["gates"]["_new_record"] = {"why": "x"}
+    manifest["findings"][0]["gates"]["_long_record"] = "y" * 5000
     report = render(manifest)
     assert 'Other recorded fact, new record: `{"why": "x"}`' in report
+    long_line = next(line for line in report.splitlines() if "long record" in line)
+    assert "more characters in the JSON manifest]" in long_line and len(long_line) < 2200
 
 
 def test_checker_changes_read_as_words():
