@@ -1,13 +1,17 @@
 """The question engine's request guard: only size-0 searches and sorted fetches of the allowed forms leave."""
+from types import SimpleNamespace
+
 import pytest
 
 from romulus.questions import budget
 from romulus.questions.guard import (
+    PROTECTED_ENV,
     GuardError,
     QueryFormError,
     check_fetch_body,
     check_search_body,
     check_target,
+    protected_patterns,
     validate_query,
 )
 from romulus.sources.agent_query import FORBIDDEN_KEYS
@@ -100,14 +104,24 @@ def test_allowed_aggregations():
         "n": {"cardinality": {"field": "a", "precision_threshold": budget.DISTINCT_PRECISION}}}))
 
 
-@pytest.mark.parametrize("target", ["dedale-net", "logs,DEDALE-h-1", "_all", "a/b", "", "-x", "a b"])
+@pytest.mark.parametrize("target", ["vault-net", "logs,VAULT-h-1", "_all", "a/b", "", "-x", "a b"])
 def test_refused_targets(target):
     with pytest.raises(GuardError):
-        check_target(target)
+        check_target(target, protected_patterns(SimpleNamespace(protected_index_patterns="vault-*, other")))
 
 
 def test_allowed_targets():
-    assert check_target("logs-net-1,arkime_sessions3-2201*") == "logs-net-1,arkime_sessions3-2201*"
+    assert check_target("logs-net-1,sessions-01*") == "logs-net-1,sessions-01*"
+    assert check_target("vault-net") == "vault-net"          # nothing is protected unless the deployment says so
+
+
+def test_protected_patterns_come_from_the_settings_else_the_environment(monkeypatch):
+    monkeypatch.delenv(PROTECTED_ENV, raising=False)
+    assert protected_patterns() == ()
+    monkeypatch.setenv(PROTECTED_ENV, " Vault-* ,keep?x,, ")
+    assert protected_patterns() == ("vault-*", "keep?x")
+    assert protected_patterns(SimpleNamespace(protected_index_patterns="a*")) == ("a*",)
+    assert PROTECTED_ENV == "ROMULUS_PROTECTED_INDEX_PATTERNS"
 
 
 def test_fetch_body():

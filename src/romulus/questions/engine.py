@@ -16,12 +16,12 @@ from pathlib import Path
 from romulus.questions import budget
 from romulus.questions.catalog import load_catalog
 from romulus.questions.entries import Counters, QuestionRun
-from romulus.questions.guard import PROTECTED_TARGETS
+from romulus.questions.guard import GuardError, is_protected
 from romulus.questions.known_bad import KnownBad, load_known_bad
 from romulus.questions.ladder import Ladder, Part, emit, not_asked_run
 from romulus.questions.mentions import TELEMETRY, families_of, mention_question, source_fields
 from romulus.questions.orient import Orienter
-from romulus.questions.reader import Reader
+from romulus.questions.reader import AND, NotAskable, Reader, Unresolved, window_clause
 from romulus.questions.views import Views, load_views
 
 ENGINE_VERSION = "1"
@@ -112,7 +112,7 @@ class _Run:
     def run(self, targets, contracts) -> dict:
         t0 = time.perf_counter()
         start, end = self.window.start, self.window.end
-        refused = [t for t in targets if any(w in str(t).lower() for w in PROTECTED_TARGETS)]
+        refused = [t for t in targets if is_protected(t, self.reader.protected)]
         usable = [t for t in targets if t not in refused]
         catalog = load_catalog()
         kb = load_known_bad()
@@ -129,7 +129,7 @@ class _Run:
             self.record(r)
         for na in catalog.not_asked:
             self.record(QuestionRun(question_id=na.question or na.rule, rule_ids=(na.rule,), target="*",
-                                    family="network", strong=False, state="not_asked", reason=na.reason))
+                                    family="network", strong=na.strong, state="not_asked", reason=na.reason))
         for t, src in sorted(o.sources.items()):
             if src.error:
                 self.record(QuestionRun(question_id="orient", rule_ids=(), target=t, family="network",
@@ -247,6 +247,7 @@ class _Run:
                                                "are asked on" + (f" (canary failed on {', '.join(dropped[:5])})"
                                                                  if dropped else "")))
                 continue
+            too_long = self._unindexed(s, fields)
             fams = set(families_of(s))
             for index, pattern in enumerate(patterns.patterns):
                 if not fams & {f for t in pattern.telemetry for f in TELEMETRY[t]}:
@@ -273,7 +274,7 @@ class _Run:
                 v = q.variants[0]
                 wanted = [s.contract.time_field] + list(v.stack_key) + [f for f, _k, _t in fields]
                 part = Part(question=q, variant=v, target=target, contract=s.contract, host_field=s.host_field,
-                            positive_only=True, fields=tuple(dict.fromkeys(wanted))[:40])
+                            positive_only=True, count_u=False, fields=tuple(dict.fromkeys(wanted))[:40])
                 self.budget.questions += 1
                 outcome = ladder.ask(part)
                 outcome.entry_kind = "mention"
@@ -281,10 +282,31 @@ class _Run:
                 outcome.extra_entities = {"pattern": (pattern.id,)}
                 if dropped:
                     outcome.notes.append("fields not asked (their canary failed): " + ", ".join(dropped[:10]))
+                if too_long and outcome.state not in ("not_askable", "unresolved"):
+                    outcome.u = sum(too_long.values())
+                    outcome.notes.append("keyword values too long to index were not searched: " + ", ".join(
+                        f"{n} records in {f}" for f, n in sorted(too_long.items())[:10]))
                 emit(outcome, counted, self.window)
                 asked += 1
         return {"asked": asked, "not_askable": not_askable, "patterns": len(patterns.patterns),
                 "digest": patterns.digest, "files_differing_from_pin": differs}
+
+    def _unindexed(self, s, fields) -> dict:
+        """Per keyword field a mention is asked on: the records in the window whose value was too long to index
+        (listed in `_ignored`), which no keyword pattern can match. Counted once per field and source."""
+        out: dict[str, int] = {}
+        W = window_clause(s.contract, self.window.start, self.window.end)
+        for f, kind, _twin in fields:
+            if kind not in ("kw", "kw_multi") or f in out:
+                continue
+            try:
+                n = self.reader.count(None, s.target, AND(W, {"terms": {"_ignored": [f]}}))
+            except (NotAskable, Unresolved, GuardError):
+                self.notes.append(f"the unindexed-value count of {f} on {s.target} could not be read")
+                continue
+            if n:
+                out[f] = n
+        return out
 
     @staticmethod
     def _mention_fields(orienter: Orienter, s) -> tuple[list, list]:

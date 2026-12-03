@@ -10,13 +10,16 @@ a lookup), prefix, wildcard, range, exists and match_phrase. Allowed aggregation
 date-histogram) sources with at most one measure (a cardinality at the engine's precision, or a sum), terms of at most
 twenty buckets, filter, min, max, cardinality and sum. Nothing runs code on the cluster: no scripts, runtime mappings,
 templates or lookups, and every key the agent's query validator forbids (`sources.agent_query.FORBIDDEN_KEYS`) is
-refused wherever it appears as a structural key. A target naming a protected index family is refused.
+refused wherever it appears as a structural key. A target matching a protected index pattern is refused, and so is a
+record read from one (the patterns come from the deployment setting ROMULUS_PROTECTED_INDEX_PATTERNS, none by default).
 
 The source client keeps its own allow-list and script scan; this guard is a second, narrower check of the engine's
 own bodies.
 """
 from __future__ import annotations
 
+import fnmatch
+import os
 import re
 
 from romulus.questions import budget
@@ -36,7 +39,9 @@ BOOL_KEYS = frozenset({"filter", "must", "should", "must_not", "minimum_should_m
 FIELD_NAME = re.compile(r"^[A-Za-z0-9_@][A-Za-z0-9_@.\-]{0,255}$")
 AGG_NAME = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 TARGET_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.*\-]{0,254}$")
-PROTECTED_TARGETS = ("dedale",)        # index families the engine never reads, whatever a hunt names
+# Index patterns the engine never reads, whatever a hunt names: comma-separated shell patterns (`*`, `?`), matched
+# case-insensitively against every target name and every index a record comes from.
+PROTECTED_ENV = "ROMULUS_PROTECTED_INDEX_PATTERNS"
 MAX_DEPTH = 40
 MAX_NODES = 25_000
 MAX_PATTERN_CHARS = 1_000              # a wildcard or prefix value; Lucene builds its automaton before any timeout
@@ -156,15 +161,31 @@ def validate_query(q, fields: set | None = None, forms: set | None = None, *, _d
     return fields, forms
 
 
-def check_target(target) -> str:
-    """A comma-separated list of index, alias or data-stream names (patterns allowed), none of a protected family."""
+def protected_patterns(settings=None) -> tuple[str, ...]:
+    """The protected index patterns: the settings' `protected_index_patterns` when it has one, else the process
+    environment's PROTECTED_ENV; none when neither is set."""
+    raw = getattr(settings, "protected_index_patterns", None)
+    if raw is None:
+        raw = os.environ.get(PROTECTED_ENV, "")
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    return tuple(p.strip().lower() for p in raw if isinstance(p, str) and p.strip())
+
+
+def is_protected(name: str, patterns) -> bool:
+    low = str(name).lower()
+    return any(fnmatch.fnmatchcase(low, p) for p in patterns)
+
+
+def check_target(target, protected=()) -> str:
+    """A comma-separated list of index, alias or data-stream names (patterns allowed), none protected."""
     if not isinstance(target, str) or not target or len(target) > budget.TARGET_CHARS + 256:
         raise GuardError("bad target")
     for part in target.split(","):
         if not TARGET_PART.match(part) or part.lower() == "_all":
             raise GuardError("bad target name")
-        if any(word in part.lower() for word in PROTECTED_TARGETS):
-            raise GuardError("the target names a protected index family the engine never reads")
+        if is_protected(part, protected):
+            raise GuardError("the target matches a protected index pattern the engine never reads")
     return target
 
 

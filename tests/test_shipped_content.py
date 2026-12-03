@@ -60,7 +60,7 @@ def test_the_package_copy_is_looked_for_first(tmp_path, monkeypatch):
     assert shipped.shipped_dir("network") == checkout / "network"
     assert shipped.shipped_dir("catalog") == checkout / "catalog"           # missing: the path, not an error
     missing = shipped.missing_shipped()
-    assert [item.split(" ", 1)[0] for item in missing] == ["catalog", "indicators", "mentions"]
+    assert [item.split(" ", 1)[0] for item in missing] == ["catalog", "indicators", "mentions", "questions"]
     assert str(package / "catalog") in missing[0] and str(checkout / "catalog") in missing[0]
     with pytest.raises(shipped.ContentMissingError, match="the rule tags: the directory .* does not exist"):
         shipped.require_dir(shipped.shipped_dir("catalog"), "the rule tags")

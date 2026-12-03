@@ -59,6 +59,10 @@ from romulus.questions.reader import (
 log = logging.getLogger(__name__)
 
 STRONG_NOTE = "a high or urgent finding needs the rule's judge, which this engine does not run yet"
+# The reason a positive-only question's zero carries: its rule cannot prove an absence (a text or list match, or a rule
+# that does not assure negatives), so no match is not a negative.
+POSITIVE_ONLY_REASON = "positive-only: a zero is not a negative"
+ROW_FETCH_CHUNK = 100                   # row queries one record fetch ORs together
 ANSWER_STATES = ("small", "stack_selected", "refined:coarser_keys", "refined:min_count", "refined:exclude_known",
                  "refined:fleet_rarity", "rows_judged", "stream_complete", "stream_partial", "broad")
 LOCATOR_PAGE = 1_000
@@ -162,7 +166,8 @@ class Part:
     fleet_hosts: int | None = None
     no_values: frozenset = frozenset()  # fields without values in the window on these sources
     fields: tuple[str, ...] = ()        # fields fetched with every record (exemplars, rows)
-    positive_only: bool = False         # a text or list match: a zero is never a negative, U is not counted
+    positive_only: bool = False         # the rule cannot prove an absence: a zero is never a negative
+    count_u: bool = True                # count the unjudgeable records (a mention or list lookup does not)
 
     @property
     def run_id(self) -> str:
@@ -200,7 +205,12 @@ class Probe:
     rows: list | None                   # (values, doc_count, measure) rows; None when a budget cut the read
     fits: bool | None                   # None: the paging budget ended the read
     total_rows: int = 0
-    paged: bool = False
+    paged: bool = False                 # read past one page: `rows` then holds only the rows that can be selected
+
+    @property
+    def whole(self) -> int | None:
+        """The number of rows of the whole stack when `rows` is all of it, else None."""
+        return len(self.rows) if self.rows is not None and self.fits and not self.paged else None
 
 
 class Ladder:
@@ -219,6 +229,12 @@ class Ladder:
             self.complete_rows(outcomes)
         return outcomes
 
+    @staticmethod
+    def _fault(o: Outcome, e: Exception) -> None:
+        # a fault ends this question only; its type is recorded, never a message that could hold record values
+        log.error("question %s failed: %s", o.part.run_id, type(e).__name__)
+        Ladder._fail(o, "unresolved", f"engine error: {type(e).__name__}")
+
     def ask(self, part: Part) -> Outcome:
         o = Outcome(part)
         try:
@@ -229,9 +245,8 @@ class Ladder:
             self._fail(o, "unresolved", str(e))
         except GuardError as e:
             self._fail(o, "unresolved", f"refused by the request guard: {e}")
-        except Exception as e:  # a fault ends this question only; its type, never a message with values
-            log.exception("question %s failed", part.run_id)
-            self._fail(o, "unresolved", f"engine error: {type(e).__name__}")
+        except Exception as e:  # noqa: BLE001 - a fault ends this question only
+            self._fault(o, e)
         return o
 
     @staticmethod
@@ -372,8 +387,8 @@ class Ladder:
         while after is not None:
             room = min(budget.PROBE_PAGE, self.budget.rows_room(), budget.REFINE_ROWS - o.refine_rows)
             if room <= 0:
-                o.steps.append({"step": "probe:paged", "rows": total, "budget": "spent"})
-                return Probe(None, None, total, paged=True)
+                o.steps.append({"step": "probe:paged", "rows": total, "kept": len(kept), "budget": "spent"})
+                return Probe(kept, None, total, paged=True)
             page, after = self.reader.composite(o.acct, p.target, query, keys, room, measure, after)
             o.refine_rows += len(page)
             total += len(page)
@@ -459,16 +474,44 @@ class Ladder:
                                                                                            p.contract),
                        query=rq)
 
-    def fetch_answer(self, o: Outcome, query: dict, keys, rows, chosen) -> list[dict]:
-        """The records of the chosen rows (all of `query` when every row is chosen)."""
+    def fetch_answer(self, o: Outcome, query: dict, keys, chosen, whole: int | None) -> list[dict]:
+        """The records of the chosen rows. Only when every row of the whole stack is chosen (`whole` is the stack's
+        row count) is that all of `query`; otherwise the chosen rows' own queries are fetched, a chunk at a time,
+        within the fetch ceiling."""
         if not chosen:
             return []
-        q = query if len(chosen) == len(rows) else AND(query, OR(*[row_query(keys, v) for v, _, _ in chosen]))
-        hits = self._fetch_small(o, q)
+        if whole is not None and len(chosen) == whole:
+            hits = self._fetch_small(o, query)
+        else:
+            hits, seen = [], set()
+            for i in range(0, len(chosen), ROW_FETCH_CHUNK):
+                part = chosen[i:i + ROW_FETCH_CHUNK]
+                for h in self._fetch_small(o, AND(query, OR(*[row_query(keys, v) for v, _, _ in part]))):
+                    k = (h.get("_index"), h.get("_id"))
+                    if k not in seen:
+                        seen.add(k)
+                        hits.append(h)
         S = sum(dc for _, dc, _ in chosen)
         if len(hits) != S:
             o.notes.append(f"selected-row fetch returned {len(hits)} records for {S} row members")
         return hits
+
+    def _row_records(self, o: Outcome, query: dict, keys, rows, limit: int) -> list[dict]:
+        """Records of the given rows, in row order, as a stream (at most `limit`)."""
+        p = o.part
+        out, seen = [], set()
+        for i in range(0, len(rows), ROW_FETCH_CHUNK):
+            room = limit - len(out)
+            if room <= 0:
+                break
+            q = AND(query, OR(*[row_query(keys, v) for v, _, _ in rows[i:i + ROW_FETCH_CHUNK]]))
+            hits, _ = self.reader.fetch(o.acct, p.contract, p.target, q, room, list(p.fields), stream=True)
+            for h in hits:
+                k = (h.get("_index"), h.get("_id"))
+                if k not in seen:
+                    seen.add(k)
+                    out.append(h)
+        return out
 
     # ---- the ladder ---------------------------------------------------------------------------------------------
     def _ladder(self, p: Part, o: Outcome) -> None:
@@ -485,14 +528,12 @@ class Ladder:
 
         N = self.reader.count(o.acct, p.target, base)
         o.n = N
+        o.u = self._unjudgeable(p, o) if p.count_u else None
         if p.positive_only:
-            o.u = None
-            o.steps.append({"step": "positive_only", "note": "a text or list match: a zero is not a negative"})
+            o.steps.append({"step": "positive_only", "note": POSITIVE_ONLY_REASON})
             if N == 0:
-                o.state = "small"
+                o.state, o.reason = "small", POSITIVE_ONLY_REASON
                 return
-        else:
-            o.u = self._unjudgeable(p, o)
         if N == 0:
             if o.u is None and o.declared_no_u:
                 o.state = "small"           # no match; not a negative, since U is unknown
@@ -517,9 +558,7 @@ class Ladder:
             return
 
         if strong and judgment:
-            if self._strong_rows(p, o, base, keys, measure, mc, rs):
-                return
-            self._stream(o, base, N, [], "time (the rule's rows did not fit the row answer)")
+            self._strong_rows(p, o, base, keys, N, measure, mc, rs)
             return
 
         if strong and N <= budget.STREAM_CEILING:
@@ -528,31 +567,48 @@ class Ladder:
 
         self._refine(p, o, base, keys, N, measure, judgment, strong, mc, rs)
 
-    def _strong_rows(self, p, o, base, keys, measure, mc, rs) -> bool:
-        """A strong judgment view's answer: its rows. False when the stack or the selection is too large."""
+    def _strong_rows(self, p, o, base, keys, N, measure, mc, rs) -> None:
+        """A strong judgment view's answer: its rows, the rule's own groups at its threshold, bounded however many
+        records stand behind them. When more rows qualify than one answer holds, or the stack is larger than the
+        paging read, the top rows by measure are kept as the answer's rows (marked incomplete) and the narrow matches
+        are streamed as well, those rows' records first: a strong question is never set aside."""
         pr = self.probe(o, base, keys, False, measure, page_all=True, keep_at=mc)
         o.steps.append({"step": "probe:rows", "N": o.n, "rows": pr.total_rows, "fits": pr.fits})
-        if not pr.fits:
-            return False
+        if pr.rows is None:
+            self._stream(o, base, N, [], "time (the stack could not be read)")
+            return
         chosen, S = self.select(pr.rows, keys, rs, mc)
         ok = self.judgeable(chosen, keys, rs)
         o.steps[-1].update({"rows_selected": len(chosen), "S": S})
-        if not ok:
+        if pr.fits and not ok:
             # every group the rule could judge is below its threshold on this source
             o.state = "stack_selected"
-            return True
-        if len(ok) > budget.ROW_ANSWER:
-            return False
-        rows = self.judgment_rows(o, base, keys, ok, measure, exemplars=True)
-        if o.not_reproduced:
+            return
+        if pr.fits and len(ok) <= budget.ROW_ANSWER:
+            rows = self.judgment_rows(o, base, keys, ok, measure, exemplars=True)
+            if not o.not_reproduced:
+                o.rows = rows
+                o.selected_keys = [tuple(r.key[k] for k in keys) for r in rows]
+                o.state, o.kind, o.complete = "rows_judged", "rows", False
+                o.notes.append(STRONG_NOTE)
+                return
             # a group the rule could raise would leave the answer: stream the narrow matches instead
             o.notes.append("a selected row did not re-count by its own query: the narrow matches are streamed")
-            return False
+            self._stream(o, base, N, [], "time (a selected row did not re-count)")
+            return
+        def measure_of(r):
+            return r[2] if r[2] is not None else r[1]
+        top = sorted(ok, key=lambda r: (-measure_of(r), str(r[0])))[:budget.ROW_ANSWER]
+        rows = self.judgment_rows(o, base, keys, top, measure, exemplars=True)
+        lim = min(budget.STREAM_CEILING, self.budget.stream_room())
+        first = self._row_records(o, base, keys, top, lim) if lim > 0 else []
         o.rows = rows
         o.selected_keys = [tuple(r.key[k] for k in keys) for r in rows]
-        o.state, o.kind, o.complete = "rows_judged", "rows", False
-        o.notes.append(STRONG_NOTE)
-        return True
+        o.rows_total = len(ok) if pr.fits is not None else None
+        o.notes.append("more rows reach the rule's threshold than one answer holds" if pr.fits is not None else
+                       "the stack is larger than the paging read: rows past it were not judged")
+        o.notes.append("the answer's rows are the top rows by the rule's measure; their records are streamed first")
+        self._stream(o, base, N, first, "the top rows by measure, then time", keep_rows=True)
 
     def _refine(self, p, o, base, keys, N, measure, judgment, strong, mc, rs) -> None:
         v = p.variant
@@ -586,7 +642,7 @@ class Ladder:
             chosen, S = self.select(pr.rows, ks, rs, mc)
             rec["S"], rec["rows_selected"] = S, len(chosen)
             if first or step.startswith("coarser_keys"):
-                fit_pages.append((query, ks, pr.rows))
+                fit_pages.append((query, ks, pr.rows, pr.whole))
             ok = self.judgeable(chosen, ks, rs) if judgment and first else []
             if 0 < len(ok) <= budget.ROW_ANSWER and S > budget.FETCH_CEILING and not strong:
                 rows = self.judgment_rows(o, query, ks, ok, measure, exemplars=True)
@@ -596,7 +652,7 @@ class Ladder:
                     return "rows", None
             if S > budget.FETCH_CEILING or (S == 0 and not empty_ends):
                 return "over", None
-            hits = self.fetch_answer(o, query, ks, pr.rows, chosen)
+            hits = self.fetch_answer(o, query, ks, chosen, pr.whole)
             if judgment and first and ok and not strong:
                 o.selected_keys = [tuple(vals) for vals, _, _ in ok]
             return "done", hits
@@ -621,7 +677,7 @@ class Ladder:
             if not fit_pages:
                 o.steps.append({"step": "min_count", "skipped": "no probe page within the row budget"})
                 return "over", None
-            query, ks, rows = fit_pages[0]
+            query, ks, rows, whole = fit_pages[0]
             m = mc
             for _ in range(budget.MAX_DOUBLINGS):
                 m *= 2
@@ -631,7 +687,7 @@ class Ladder:
                     return "over", None
                 if S <= budget.FETCH_CEILING:
                     o.steps.append({"step": "min_count", "min_count": m, "S": S, "rows_selected": len(chosen)})
-                    return "done", self.fetch_answer(o, query, ks, rows, chosen)
+                    return "done", self.fetch_answer(o, query, ks, chosen, whole)
             return "over", None
 
         def history():
@@ -742,8 +798,10 @@ class Ladder:
                        + ("(whole stack)" if last["fits"] else "(first page in key order)"))
 
     # ---- strong streams ---------------------------------------------------------------------------------------------
-    def _stream(self, o: Outcome, base: dict, N: int, first: list[dict], ordered_by: str) -> None:
-        """Every narrow match up to the stream ceiling: refined records first, then the rest in time order."""
+    def _stream(self, o: Outcome, base: dict, N: int, first: list[dict], ordered_by: str,
+                keep_rows: bool = False) -> None:
+        """Every narrow match up to the stream ceiling: refined records first, then the rest in time order. With
+        `keep_rows` the answer's rows are the ones already chosen (the rule's own rows), not rows of the stream."""
         p = o.part
         room = self.budget.stream_room()
         lim = min(budget.STREAM_CEILING, room)
@@ -751,8 +809,8 @@ class Ladder:
             raise Unresolved("hunt cap reached: stream records")
         first = first[:lim]
         seen = {(h["_index"], h["_id"]) for h in first}
-        rest, _total = self.reader.fetch(o.acct, p.contract, p.target, base, min(lim, N), list(p.fields),
-                                         stream=True)
+        rest, _total = self.reader.fetch(o.acct, p.contract, p.target, base, min(lim, N) - len(first),
+                                         list(p.fields), stream=True) if min(lim, N) > len(first) else ([], None)
         hits = list(first)
         for h in rest:
             if len(hits) >= lim:
@@ -766,18 +824,21 @@ class Ladder:
                         "not_reached": not_reached, "ordered_by": ordered_by})
         keys = list(p.variant.stack_key)
         if N <= budget.STREAM_CEILING and len(hits) >= N:
-            o.state, o.complete = "stream_complete", True
-            o.rows, total = self.rows_from_hits(p, hits, keys, base)
-            o.rows_total = total if total > len(o.rows) else None
+            o.state = "stream_complete"
+            o.complete = not keep_rows
+            if not keep_rows:
+                o.rows, total = self.rows_from_hits(p, hits, keys, base)
+                o.rows_total = total if total > len(o.rows) else None
         else:
             o.state, o.complete = "stream_partial", False
             o.reason = f"{not_reached} narrow matches were not reached by the stream"
             if lim < budget.STREAM_CEILING and N > lim:
                 o.notes.append("stream cut by the hunt's stream cap")
-            # rows over the streamed records only: their counts are of cited records, so they carry no query
-            o.rows, total = self.rows_from_hits(p, hits, keys, base, exact=False)
-            o.rows_total = total if total > len(o.rows) else None
-            o.notes.append("row counts of a partial stream are of the streamed records only")
+            if not keep_rows:
+                # rows over the streamed records only: their counts are of cited records, so they carry no query
+                o.rows, total = self.rows_from_hits(p, hits, keys, base, exact=False)
+                o.rows_total = total if total > len(o.rows) else None
+                o.notes.append("row counts of a partial stream are of the streamed records only")
         o.kind = "stream"
         o.notes.append(STRONG_NOTE)
 
@@ -824,8 +885,11 @@ class Ladder:
                         o.rows_total = (o.rows_total or len(o.rows)) + 1
                     o.selected_keys.append(tuple(k))
                     added += 1
-            except (NotAskable, Unresolved) as e:
+            except (NotAskable, Unresolved, GuardError) as e:
                 o.notes.append(f"rows of keys selected on other sources not completed: {e}")
+            except Exception as e:  # noqa: BLE001 - a fault ends this question only
+                self._fault(o, e)
+                continue
             if added:
                 o.notes.append(f"{added} rows added for keys selected on another source of this rule")
                 if o.kind is None:

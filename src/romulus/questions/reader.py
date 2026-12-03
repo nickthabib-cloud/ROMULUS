@@ -147,10 +147,11 @@ class Reader:
         self.budget = hunt_budget
         self.flavor = getattr(client, "flavor", "elasticsearch")
         self.requests = 0
+        self.protected = guard.protected_patterns(getattr(client, "settings", None))
 
     # ---- size-0 searches -----------------------------------------------------------------------------------------
     def search(self, acct: Acct | None, target: str, query: dict, aggs: dict | None = None) -> dict:
-        guard.check_target(target)
+        guard.check_target(target, self.protected)
         body = {"size": 0, "track_total_hits": True, "timeout": budget.TIMEOUT, "query": query}
         if aggs:
             body["aggs"] = aggs
@@ -224,7 +225,7 @@ class Reader:
         """Records of `query` in time order, up to `limit`: [{_index, _id, _source}], and the exact total."""
         if limit <= 0:
             return [], None
-        guard.check_target(target)
+        guard.check_target(target, self.protected)
         tf = contract.time_field
         time_sort: dict = {"order": "asc"}
         if self.flavor != "opensearch" and not contract.zeek_sensor and not numeric_milliseconds(contract):
@@ -251,6 +252,8 @@ class Reader:
                 for h in page:
                     if len(hits) >= limit:
                         break
+                    if guard.is_protected(h.get("_index", ""), self.protected):
+                        raise guard.GuardError("a record came from a protected index")
                     hits.append({"_index": h.get("_index"), "_id": h.get("_id"), "_source": h.get("_source") or {}})
                 if len(hits) >= limit:
                     break

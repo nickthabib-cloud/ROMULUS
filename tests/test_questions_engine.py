@@ -2,6 +2,8 @@
 sink, on a hunt with an EVE flow index and Arkime daily session indices."""
 import json
 
+import pytest
+
 from romulus.questions import budget
 from romulus.questions.engine import run_questions
 from romulus.sources.models import Window
@@ -126,16 +128,39 @@ def test_a_stop_ends_the_run_at_a_safe_point():
     assert any(r.state == "not_asked" and "stopped" in (r.reason or "") for r in sink.runs)
 
 
-def test_protected_targets_are_never_read():
+def test_protected_targets_are_never_read(monkeypatch):
+    monkeypatch.setenv("ROMULUS_PROTECTED_INDEX_PATTERNS", "vault-*")
     docs, contracts = hunt_docs()
-    docs["dedale-net-1"] = docs["net-eve"][:5]
-    contracts["dedale-net-1"] = contract("dedale-net-1")
+    docs["vault-net-1"] = docs["net-eve"][:5]
+    contracts["vault-net-1"] = contract("vault-net-1")
     es = FakeES(docs)
     sink = Sink()
     summary = run_questions(es, {}, list(docs), contracts, W, sink)
     assert summary["orient"]["sources"] == 3
-    assert not any("dedale" in (t or "") for _k, t, _b in es.log)
-    assert sink.run("orient", "dedale-net-1").state == "not_asked"
+    assert not any("vault" in (t or "") for _k, t, _b in es.log)
+    assert sink.run("orient", "vault-net-1").state == "not_asked"
+
+
+def test_a_record_from_a_protected_index_is_refused(monkeypatch):
+    from romulus.questions.reader import Reader
+    monkeypatch.setenv("ROMULUS_PROTECTED_INDEX_PATTERNS", "vault-*")
+    docs = {"vault-x": [{"_id": "1", "@timestamp": T(1), "a": 1}]}
+    es = FakeES(docs)
+    es.docs["logs-alias"] = docs["vault-x"]          # an alias whose records come from a protected index
+
+    def via_alias(q, max_records, page_size=2000, **kw):
+        yield [{"_index": "vault-x", "_id": "1", "_source": {}}], {"problems": [], "total": 1,
+                                                                   "total_relation": "eq"}
+    es.iterate = via_alias
+    from romulus.questions.guard import GuardError
+    with pytest.raises(GuardError):
+        Reader(es, budget.HuntBudget()).fetch(None, contract("logs-alias"), "logs-alias", {"exists": {"field": "a"}}, 5)
+
+
+def test_strong_flag_of_rules_not_asked():
+    _summary, sink, _es = run()
+    corr = [r for r in sink.runs if r.question_id == "corr.network_admin_logon/trigger/eve"]
+    assert corr and corr[0].strong and corr[0].reason == "needs pivot questions"
 
 
 def test_every_catalog_question_has_a_record():

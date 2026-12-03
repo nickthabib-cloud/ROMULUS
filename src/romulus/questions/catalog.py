@@ -54,6 +54,7 @@ class Meaning:
     next_checks: tuple[str, ...] = ()
     severity: str = "medium"
     lane: str = "lead"
+    assures_negative: bool = True   # False: the rule cannot prove an absence, so its questions are positive-only
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,7 @@ class NotAsked:
     rule: str
     reason: str
     question: str | None = None
+    strong: bool = False            # the rule can raise a high or urgent finding
 
 
 @dataclass
@@ -241,7 +243,8 @@ def meaning_of(rule_id: str) -> Meaning:
     if cls is None:
         raise CatalogError(f"rule {rule_id!r} is not in the detection registry")
     return Meaning(title=str(cls.title), attack=tuple(cls.attack), benign=tuple(cls.benign),
-                   next_checks=tuple(cls.next_checks), severity=str(cls.severity), lane=str(cls.lane))
+                   next_checks=tuple(cls.next_checks), severity=str(cls.severity), lane=str(cls.lane),
+                   assures_negative=bool(getattr(cls, "assures_negative", True)))
 
 
 # ---- validation -------------------------------------------------------------------------------------------------
@@ -431,7 +434,9 @@ def load_file(path: Path) -> Catalog:
         meaning_of(item["rule"])
         if site_values(item):
             raise CatalogError(f"{Path(path).name}: a not_asked entry names a site value")
-        out.not_asked.append(NotAsked(item["rule"], item["reason"], item.get("question")))
+        if not isinstance(item.get("strong", False), bool):
+            raise CatalogError(f"{Path(path).name}: a not_asked entry's strong is true or false")
+        out.not_asked.append(NotAsked(item["rule"], item["reason"], item.get("question"), item.get("strong", False)))
     return out
 
 

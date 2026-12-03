@@ -152,7 +152,7 @@ class FakeES:
 
     # ---- search --------------------------------------------------------------------------------------------------
     def search(self, target, body):
-        guard.check_target(target)
+        guard.check_target(target, guard.protected_patterns())
         guard.check_search_body(body)
         self.log.append(("search", target, body))
         if self.fail:

@@ -5833,7 +5833,6 @@
       ]
      ],
      "host_field": "source.ip",
-     "notes": "part B is net.port_scan/view/part-b. Splitting on a key component never splits a row;",
      "name": "eve-typed"
     },
     {
@@ -19711,114 +19710,139 @@
   {
    "rule": "bl.ext_dest",
    "question": "bl.ext_dest/view/arkime",
+   "strong": false,
    "reason": "needs history"
   },
   {
    "rule": "bl.ext_dest",
    "question": "bl.ext_dest/view/dns",
+   "strong": false,
    "reason": "needs history"
   },
   {
    "rule": "bl.ext_dest",
    "question": "bl.ext_dest/view/flow",
+   "strong": false,
    "reason": "needs history"
   },
   {
    "rule": "bl.ext_dest",
    "question": "bl.ext_dest/view/tls",
+   "strong": false,
    "reason": "needs history"
   },
   {
    "rule": "corr.alert_then_host_execution",
    "question": "corr.alert_then_host_execution/trigger-eve",
-   "reason": "needs pivot questions: its alert side is covered by the alert stacks"
+   "strong": true,
+   "reason": "needs pivot questions"
   },
   {
    "rule": "corr.network_admin_logon",
    "question": "corr.network_admin_logon/trigger/arkime",
-   "reason": "needs pivot questions: its alert side is covered by the alert stacks"
+   "strong": true,
+   "reason": "needs pivot questions"
   },
   {
    "rule": "corr.network_admin_logon",
    "question": "corr.network_admin_logon/trigger/eve",
-   "reason": "needs pivot questions: its alert side is covered by the alert stacks"
+   "strong": true,
+   "reason": "needs pivot questions"
   },
   {
    "rule": "corr.process_network_link",
    "question": "corr.process_network_link/trigger-alert",
-   "reason": "needs pivot questions: its alert side is covered by the alert stacks"
+   "strong": false,
+   "reason": "needs pivot questions"
   },
   {
    "rule": "corr.process_network_link",
    "question": "corr.process_network_link/trigger-alert-high",
-   "reason": "needs pivot questions: its alert side is covered by the alert stacks"
+   "strong": true,
+   "reason": "needs pivot questions"
   },
   {
    "rule": "corr.process_network_link",
    "question": "corr.process_network_link/trigger-process",
-   "reason": "needs pivot questions: its alert side is covered by the alert stacks"
+   "strong": true,
+   "reason": "needs pivot questions"
   },
   {
    "rule": "corr.process_network_link",
    "question": "corr.process_network_link/trigger-process-lead",
-   "reason": "needs pivot questions: its alert side is covered by the alert stacks"
+   "strong": false,
+   "reason": "needs pivot questions"
   },
   {
    "rule": "corr.process_network_link",
    "question": "corr.process_network_link/trigger-process-lead/arkime",
-   "reason": "needs pivot questions: its alert side is covered by the alert stacks"
+   "strong": false,
+   "reason": "needs pivot questions"
   },
   {
    "rule": "corr.process_network_link",
    "question": "corr.process_network_link/trigger-process/arkime",
-   "reason": "needs pivot questions: its alert side is covered by the alert stacks"
+   "strong": true,
+   "reason": "needs pivot questions"
   },
   {
    "rule": "net.cleartext_credentials",
+   "strong": false,
    "reason": "reads Zeek application records through the Zeek normalizer's credential typing; no question is written for it yet"
   },
   {
    "rule": "net.epm_dynamic_rpc",
+   "strong": true,
    "reason": "pairs Zeek conn records with endpoint-mapper answers (a join); needs pivot questions"
   },
   {
    "rule": "net.executable_transfer",
+   "strong": true,
    "reason": "joins Zeek files and pe logs by file id; needs pivot questions"
   },
   {
    "rule": "net.kerberos_principal_enumeration",
+   "strong": true,
    "reason": "counts Zeek kerberos records; no question is written for it yet"
   },
   {
    "rule": "net.kerberos_rc4_service_fanout",
+   "strong": true,
    "reason": "counts Zeek kerberos records; no question is written for it yet"
   },
   {
    "rule": "net.kerberos_service_ticket_fanout",
+   "strong": true,
    "reason": "counts Zeek kerberos records; no question is written for it yet"
   },
   {
    "rule": "net.ldap_bulk_response",
+   "strong": true,
    "reason": "judges Zeek conn records with payload counters per connection; no question is written for it yet"
   },
   {
    "rule": "net.remote_shell_fanout",
+   "strong": true,
    "reason": "counts Zeek conn records by history and payload; no question is written for it yet"
   },
   {
    "rule": "net.smb_admin_share_pe",
+   "strong": true,
    "reason": "joins Zeek smb_files, files and pe logs by file id; needs pivot questions"
   },
   {
    "rule": "net.smb_rpc_fanout",
+   "strong": true,
    "reason": "counts Zeek conn records by history; no question is written for it yet"
   },
   {
    "rule": "net.vnc_session",
+   "strong": true,
    "reason": "reads Zeek rfb records; no question is written for it yet"
   },
   {
    "rule": "net.zeek_alert",
+   "strong": true,
    "reason": "asked by the alert stacks (Zeek notice, signature, intel and weird records)"
   }
  ]

@@ -25,7 +25,7 @@ from datetime import datetime, timedelta
 
 from romulus.questions import budget
 from romulus.questions.catalog import Question, Variant
-from romulus.questions.guard import GuardError, validate_query
+from romulus.questions.guard import GuardError, check_target, is_protected, validate_query
 from romulus.questions.ladder import Part, not_asked_run
 from romulus.questions.reader import (
     AND,
@@ -153,8 +153,8 @@ class Orienter:
                 s.error = "no source contract"
                 continue
             try:
-                from romulus.questions.guard import check_target
-                check_target(t)
+                check_target(t, self.reader.protected)
+                self._check_resolved(t)
                 s.caps = field_caps(self.client, t)
             except GuardError as e:
                 s.error = f"refused: {e}"
@@ -167,6 +167,14 @@ class Orienter:
                 self._hosts(s)
             except (NotAskable, Unresolved, GuardError) as e:
                 s.error = f"orient read failed: {e}"
+
+    def _check_resolved(self, target: str) -> None:
+        """Refuse a target whose name is allowed but which resolves to a protected index."""
+        if not self.reader.protected or not hasattr(self.client, "resolve"):
+            return
+        names = self.client.resolve(target)
+        if any(is_protected(n, self.reader.protected) for n in names):
+            raise GuardError("the target resolves to a protected index the engine never reads")
 
     def _coverage(self, s: SourceInfo) -> None:
         c = s.contract
@@ -502,7 +510,25 @@ class Orienter:
         fleet = max((s.hosts or 0) for s in group) or None
         return Part(question=q, variant=v, target=",".join(s.target for s in group), contract=first.contract,
                     host_field=host_field, history=history, fleet_hosts=fleet, no_values=frozenset(no_values),
-                    fields=fields)
+                    fields=fields, positive_only=positive_only(q, v, group))
+
+
+def positive_only(q: Question, v: Variant, group: list[SourceInfo]) -> bool:
+    """Whether a question's zero can never be a negative here: its rule does not assure negatives, or its variant
+    selects records by text (a phrase, or a pattern on an analyzed text field), which a renamed tool or a changed
+    wording escapes."""
+    if not q.meaning.assures_negative:
+        return True
+    forms: set = set()
+    for part in (v.cls, v.ask):
+        if part is not None:
+            validate_query(part, None, forms)
+    for form, f in forms:
+        if form == "match_phrase":
+            return True
+        if form in ("wildcard", "prefix") and any(s.types(f) & TEXT_TYPES for s in group):
+            return True
+    return False
 
 
 def form_phrase_pass(s: SourceInfo) -> bool:

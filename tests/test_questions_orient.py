@@ -105,12 +105,19 @@ def test_missing_fields_and_absent_shapes():
     assert len(star) == 1 and "no source of this hunt holds records" in star[0].reason
 
 
-def test_a_source_that_cannot_be_read_is_recorded():
+def test_a_source_that_cannot_be_read_is_recorded(monkeypatch):
+    monkeypatch.setenv("ROMULUS_PROTECTED_INDEX_PATTERNS", "vault-*")
+
     class Broken(FakeES):
         def field_caps(self, target):
             raise RuntimeError("down")
-    es = Broken({"net-a": flows(3)})
+
+        def resolve(self, target):
+            return ["vault-2024"] if target == "alias-x" else [target]
+    es = Broken({"net-a": flows(3), "alias-x": flows(2)})
     o = Orienter(Reader(es, budget.HuntBudget()), es, *WINDOW)
-    o.sources(["net-a", "dedale-h"], {"net-a": contract("net-a"), "dedale-h": contract("dedale-h")})
+    o.sources(["net-a", "vault-h", "alias-x"], {t: contract(t) for t in ("net-a", "vault-h", "alias-x")})
     assert "field capabilities unavailable" in o.o.sources["net-a"].error
-    assert o.o.sources["dedale-h"].error.startswith("refused")
+    assert o.o.sources["vault-h"].error.startswith("refused")
+    # an allowed name that resolves to a protected index is refused too
+    assert "resolves to a protected index" in o.o.sources["alias-x"].error

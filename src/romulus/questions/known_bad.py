@@ -18,6 +18,7 @@ by source and destination. Signatures past the row limit are one broad entry wit
 """
 from __future__ import annotations
 
+import heapq
 import ipaddress
 import json
 from dataclasses import dataclass, replace
@@ -29,7 +30,7 @@ from romulus.questions import budget
 from romulus.questions.catalog import CatalogError, meaning_of, site_values
 from romulus.questions.entries import LeadEntry, LeadRow, Locator, QuestionRun
 from romulus.questions.guard import FIELD_NAME, GuardError, QueryFormError, validate_query
-from romulus.questions.ladder import entities_of, exemplar, get_path
+from romulus.questions.ladder import POSITIVE_ONLY_REASON, entities_of, exemplar, get_path
 from romulus.questions.reader import (
     AND,
     OR,
@@ -230,28 +231,48 @@ class KnownBad:
         steps: list[dict] = []
         total = 0
         matched: dict[tuple, int] = {}          # (field, record value) -> count
+        overflow: dict[tuple, int] = {}         # (field, indicator value) -> its count, when its stack overflowed
+
+        def stack(cq, f) -> tuple[dict, bool]:
+            """The matched values of one lookup with their counts, and whether every row was read."""
+            out, after, read = {}, None, 0
+            while True:
+                room = min(budget.PROBE_PAGE, budget.REFINE_ROWS - read)
+                if room <= 0:
+                    return out, False
+                rows, after = self.reader.composite(acct, s.target, cq, [f], room, after=after)
+                read += len(rows)
+                for (val,), dc, _m in rows:
+                    if val is not None:
+                        out[val] = out.get(val, 0) + dc
+                if after is None:
+                    return out, True
+
+        def look(f, form, chunk) -> int:
+            """Count a chunk; stack its matches; a chunk whose stack overflows is split, down to one value."""
+            cq = AND(W, _chunk_query(f, form, chunk))
+            n = self.reader.count(acct, s.target, cq)
+            steps.append({"step": "lookup", "field": f, "values": len(chunk), "N": n})
+            if not n:
+                return 0
+            vals_read, complete = stack(cq, f)
+            if not complete and len(chunk) > 1:
+                steps[-1]["split"] = True
+                mid = len(chunk) // 2
+                return look(f, form, chunk[:mid]) + look(f, form, chunk[mid:])
+            for val, dc in vals_read.items():
+                matched[(f, val)] = matched.get((f, val), 0) + dc
+            if not complete:
+                overflow[(f, chunk[0])] = n
+                steps[-1]["rows_read_in_part"] = True
+            return n
+
         try:
             for f, form in usable:
                 size = CHUNK[form]
                 vals = sorted({v for v, _ind in values})
                 for i in range(0, len(vals), size):
-                    chunk = vals[i:i + size]
-                    cq = AND(W, _chunk_query(f, form, chunk))
-                    n = self.reader.count(acct, s.target, cq)
-                    steps.append({"step": "lookup", "field": f, "values": len(chunk), "N": n})
-                    if not n:
-                        continue
-                    total += n
-                    after = None
-                    read = 0
-                    while True:
-                        rows, after = self.reader.composite(acct, s.target, cq, [f], budget.PROBE_PAGE, after=after)
-                        read += len(rows)
-                        for (val,), dc, _m in rows:
-                            if val is not None:
-                                matched[(f, val)] = matched.get((f, val), 0) + dc
-                        if after is None or read >= budget.REFINE_ROWS:
-                            break
+                    total += look(f, form, vals[i:i + size])
             # map record values back to indicators
             per_ind: dict[str, list] = {}
             forms = dict(usable)
@@ -263,13 +284,28 @@ class KnownBad:
                             lst.append((f, val, dc))
             n_rows = sum(len(x[1]) for x in per_ind.values())
             per = budget.exemplars_per_row(n_rows) if n_rows else 0
+            over_ind: dict[str, int] = {}
+            for (f, v), n in overflow.items():
+                for value, ind in values:
+                    if value == v:
+                        over_ind[ind.id] = over_ind.get(ind.id, 0) + n
+                        per_ind.setdefault(ind.id, [ind, []])
             for _iid, (ind, rows) in sorted(per_ind.items()):
-                self._indicator_entry(ind, rows, s, W, acct, per, run_id, kind, meaning)
-            state = "rows_judged" if total else "small"
+                self._indicator_entry(ind, rows, s, W, acct, per, run_id, kind, meaning,
+                                      overflow=over_ind.get(ind.id))
             steps.append({"step": "positive_only", "note": POSITIVE_ONLY})
+            reason = None
+            if overflow:
+                state = "broad"
+                reason = (f"{len(overflow)} indicator value(s) matched more distinct values than the stack read "
+                          f"allows: their entries show the count and the rows read, and the rest was not listed")
+            elif total:
+                state = "rows_judged"
+            else:
+                state, reason = "small", POSITIVE_ONLY_REASON
             self.emit_run(QuestionRun(question_id=run_id, rule_ids=(content.indicator_rule,), target=s.target,
                                       family="indicator", strong=strong, state=state, n=total, u=None,
-                                      steps=tuple(steps), counters=acct.counters()))
+                                      reason=reason, steps=tuple(steps), counters=acct.counters()))
         except (NotAskable, Unresolved, GuardError) as e:
             state = "not_askable" if isinstance(e, NotAskable) else "unresolved"
             self.emit_run(QuestionRun(question_id=run_id, rule_ids=(content.indicator_rule,), target=s.target,
@@ -300,7 +336,7 @@ class KnownBad:
                       query=rq, exemplars=tuple(exemplar(h, fields, s.contract) for h in hits))
         return row, hits
 
-    def _indicator_entry(self, ind, rows, s, W, acct, per, run_id, kind, meaning) -> None:
+    def _indicator_entry(self, ind, rows, s, W, acct, per, run_id, kind, meaning, overflow=None) -> None:
         out, cited = [], []
         for f, val, _dc in rows[:budget.ROW_ANSWER]:
             row, hits = self._row(s, acct, W, [f], [val], per)
@@ -310,14 +346,18 @@ class KnownBad:
         if ind.lane == "high":
             notes.append("the list marks this indicator for the high lane; this engine reports every entry as a lead "
                          "until the rule's judge runs")
+        if overflow:
+            notes.append(f"{overflow} matching records: more distinct values matched than the stack read allows; the "
+                         f"rows shown are those read (first pages in key order), not all of them")
         title = f"{meaning.title}: {ind.label}"
         self._emit_entry(LeadEntry(
             key=f"{run_id}|{s.target}|indicator|{ind.id}", kind="indicator", question_id=run_id,
             rule_ids=(meaning_rule(run_id),), target=s.target, title=title[:300], strong=ind.lane == "high",
-            lane="lead", severity=ind.severity, n=sum(r.count for r in out), n_cited=0,
-            complete=len(rows) <= budget.ROW_ANSWER and all(len(r.exemplars) >= r.count for r in out),
+            lane="lead", severity=ind.severity, n=max(sum(r.count for r in out), overflow or 0), n_cited=0,
+            complete=not overflow and len(rows) <= budget.ROW_ANSWER
+            and all(len(r.exemplars) >= r.count for r in out),
             rows=tuple(out), rows_total=len(rows) if len(rows) > budget.ROW_ANSWER else None,
-            query=AND(W, OR(*[row_query([f], [v]) for f, v, _ in rows[:budget.ROW_ANSWER]])),
+            query=(AND(W, OR(*[row_query([f], [v]) for f, v, _ in rows[:budget.ROW_ANSWER]])) if rows else None),
             first_ts=min((r.first_ts for r in out if r.first_ts), default=None),
             last_ts=max((r.last_ts for r in out if r.last_ts), default=None),
             entities=entities_of(out, cited, [], s.contract, s.host_field),
@@ -417,11 +457,18 @@ class KnownBad:
                     rows_total=len(rest) if after is None else None, query=base,
                     notes=("signatures past the row limit, shown as counts; unresolved for negatives",)),
                     [], s.contract)
-            state = "rows_judged" if N else ("small" if U == 0 else "unresolved")
+            if after is not None:
+                state = "broad"
+                reason = (f"the signature stack is larger than the paging read ({read} rows read): signatures past "
+                          f"it were not listed")
+            elif N:
+                state, reason = "rows_judged", None
+            elif U == 0:
+                state, reason = "small", None
+            else:
+                state, reason = "unresolved", f"no alert matched, but {U} alert records have no signature"
             self.emit_run(QuestionRun(question_id=run_id, rule_ids=(shape.rule,), target=s.target, family="alert",
-                                      strong=True, state=state, n=N, u=U,
-                                      reason=None if state != "unresolved" else
-                                      f"no alert matched, but {U} alert records have no signature",
+                                      strong=True, state=state, n=N, u=U, reason=reason,
                                       steps=tuple(steps), counters=acct.counters()))
         except (NotAskable, Unresolved, GuardError) as e:
             state = "not_askable" if isinstance(e, NotAskable) else "unresolved"
@@ -435,13 +482,31 @@ class KnownBad:
         sq = row.query
         notes = [f"asked: {shape.name} alerts stacked by signature on {s.target}"]
         if dc <= budget.ALERT_RARE_RECORDS or sev == budget.ALERT_SEVERE:
-            pairs, _after = self.reader.composite(acct, s.target, sq, [shape.source, shape.destination],
-                                                  budget.ROW_ANSWER + 1)
-            pairs.sort(key=lambda r: (-r[1], str(r[0])))
-            for pv, pdc, _m in pairs[:budget.ROW_ANSWER - 1]:
-                rows.append(LeadRow(key=dict(zip([shape.source, shape.destination], pv)), count=pdc,
-                                    query=AND(sq, row_query([shape.source, shape.destination], pv))))
-            notes.append("rare or most severe: stacked by source and destination as well")
+            pk = [shape.source, shape.destination]
+            heap: list = []
+            after, read, seen = None, 0, 0
+            while True:
+                room = min(budget.PROBE_PAGE, budget.REFINE_ROWS - read)
+                if room <= 0:
+                    break
+                page, after = self.reader.composite(acct, s.target, sq, pk, room, after=after)
+                read += len(page)
+                for pv, pdc, _m in page:
+                    seen += 1
+                    item = (pdc, str(pv), pv)
+                    if len(heap) < budget.ROW_ANSWER - 1:
+                        heapq.heappush(heap, item)
+                    elif item > heap[0]:
+                        heapq.heapreplace(heap, item)
+                if after is None:
+                    break
+            for pdc, _k, pv in sorted(heap, reverse=True):
+                rows.append(LeadRow(key=dict(zip(pk, pv)), count=pdc, query=AND(sq, row_query(pk, pv))))
+            notes.append("rare or most severe: stacked by source and destination as well, busiest pairs first")
+            if after is not None:
+                notes.append(f"its pairs are more than the paging read ({read} read): the busiest of those are shown")
+            elif seen > len(heap):
+                notes.append(f"{seen} pairs in all; the busiest are shown")
         label = None
         if shape.label in keys:
             label = vals[keys.index(shape.label)]
