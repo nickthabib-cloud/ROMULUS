@@ -18,6 +18,7 @@ from typing import Any
 
 from sqlalchemy import Engine, delete, func, or_, select, tuple_
 from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.exc import IntegrityError
 
 from romulus.store import schema as t
 from romulus.store.db import write_txn
@@ -64,6 +65,20 @@ def _fence(c, hunt_id: str, owner_token: str | None) -> None:
         Repo._fence_lease(c, hunt_id, owner_token)
 
 
+class DuplicateKey(ValueError):
+    """A record handed to the board under a key it already holds in this run. The board is emptied when a run
+    starts, so a repeated key is a defect of whoever made the key: it is refused, never merged or overwritten."""
+
+
+def _insert_once(c, table, values: dict, what: str, key: str) -> None:
+    # the whole write transaction rolls back with the refusal: nothing of the repeated record is kept
+    try:
+        c.execute(table.insert().values(**values))
+    except IntegrityError as exc:
+        raise DuplicateKey(f"{what} {key!r} was already stored in this run; refused (no record is overwritten)") \
+            from exc
+
+
 def _row(row) -> dict:
     out = dict(row)
     for key in ("first_ts", "last_ts", "ts"):
@@ -79,9 +94,10 @@ class LeadStore:
         self.engine = engine
 
     # ------------------------------------------------------------------------------------------------- writes
-    def clear(self, hunt_id: str, *, owner_token: str | None = None, batch: int = CLEAR_BATCH) -> dict[str, int]:
+    def clear(self, hunt_id: str, *, owner_token: str | None = None, batch: int = CLEAR_BATCH,
+              heartbeat=None) -> dict[str, int]:
         """Remove every question-engine row of the hunt (a run that starts again asks every question anew), in
-        transactions of at most `batch` rows each."""
+        transactions of at most `batch` rows each; `heartbeat()` is called between transactions."""
         counts: dict[str, int] = {}
         for table in TABLES:
             key = list(table.primary_key.columns)
@@ -91,6 +107,8 @@ class LeadStore:
                     picked = select(*key).where(table.c.hunt_id == hunt_id).limit(batch)
                     done = c.execute(delete(table).where(tuple_(*key).in_(picked))).rowcount or 0
                 counts[table.name] = counts.get(table.name, 0) + done
+                if heartbeat is not None:
+                    heartbeat()
                 if done < batch:
                     break
         return counts
@@ -106,14 +124,12 @@ class LeadStore:
         }
         with write_txn(self.engine) as c:
             _fence(c, hunt_id, owner_token)
-            c.execute(insert(t.question_run).values(**values).on_conflict_do_update(
-                index_elements=["hunt_id", "question_id", "target"],
-                set_={key: value for key, value in values.items()
-                      if key not in ("hunt_id", "question_id", "target")}))
+            _insert_once(c, t.question_run, values, "question run",
+                         f"{values['question_id']} on {values['target']}")
 
     def save_entry(self, hunt_id: str, entry, *, seq: int, sort_key: str, hosts: int | None,
                    owner_token: str | None = None) -> None:
-        """Store one entry and replace its rows (an entry handed again replaces the earlier copy)."""
+        """Store one entry with its rows. A key this run already stored is refused (`DuplicateKey`)."""
         values = {
             "hunt_id": hunt_id, "entry_key": text(entry.key), "seq": seq, "kind": text(entry.kind),
             "question_id": text(entry.question_id), "rule_ids": plain(list(entry.rule_ids)),
@@ -136,11 +152,7 @@ class LeadStore:
         } for ordinal, row in enumerate(entry.rows)]
         with write_txn(self.engine) as c:
             _fence(c, hunt_id, owner_token)
-            c.execute(insert(t.lead_entry).values(**values).on_conflict_do_update(
-                index_elements=["hunt_id", "entry_key"],
-                set_={key: value for key, value in values.items() if key not in ("hunt_id", "entry_key")}))
-            c.execute(t.lead_row.delete().where(t.lead_row.c.hunt_id == hunt_id,
-                                                t.lead_row.c.entry_key == values["entry_key"]))
+            _insert_once(c, t.lead_entry, values, "lead entry", values["entry_key"])
             if rows:
                 c.execute(t.lead_row.insert(), rows)
 
@@ -170,14 +182,12 @@ class LeadStore:
                   "partial": bool(view.partial), "query": plain(view.query)}
         with write_txn(self.engine) as c:
             _fence(c, hunt_id, owner_token)
-            c.execute(insert(t.view_result).values(**values).on_conflict_do_update(
-                index_elements=["hunt_id", "view_id", "target"],
-                set_={key: value for key, value in values.items()
-                      if key not in ("hunt_id", "view_id", "target")}))
+            _insert_once(c, t.view_result, values, "network view", f"{values['view_id']} on {values['target']}")
 
-    def assign_ranks(self, hunt_id: str, *, owner_token: str | None = None, batch: int = RANK_BATCH) -> int:
+    def assign_ranks(self, hunt_id: str, *, owner_token: str | None = None, batch: int = RANK_BATCH,
+                     heartbeat=None) -> int:
         """Number the hunt's entries 1, 2, ... in sort-key order, `batch` entries per transaction (an ordered keyset
-        read through the sort index). Returns how many were ranked."""
+        read through the sort index); `heartbeat()` is called between transactions. Returns how many were ranked."""
         e = t.lead_entry
         position, after = 0, None
         while True:
@@ -191,19 +201,40 @@ class LeadStore:
                     position += 1
                     c.execute(e.update().where(e.c.hunt_id == hunt_id, e.c.entry_key == entry_key)
                               .values(rank=position))
+            if heartbeat is not None:
+                heartbeat()
             if len(keys) < batch:
                 return position
             after = keys[-1].sort_key
 
     # -------------------------------------------------------------------------------------------------- reads
-    def entries(self, hunt_id: str, *, after: str | None = None, limit: int = 50) -> list[dict]:
-        """A page of entries in board order (sort key); `after` is the last sort key of the previous page."""
+    def entries(self, hunt_id: str, *, limit: int = 50) -> list[dict]:
+        """The first `limit` entries in board order (sort key: the rank order, also before ranks are assigned)."""
         e = t.lead_entry
-        query = select(e).where(e.c.hunt_id == hunt_id)
-        if after is not None:
-            query = query.where(e.c.sort_key > after)
         with self.engine.connect() as c:
-            return [_row(row) for row in c.execute(query.order_by(e.c.sort_key).limit(limit)).mappings()]
+            return [_row(row) for row in c.execute(select(e).where(e.c.hunt_id == hunt_id)
+                                                   .order_by(e.c.sort_key).limit(limit)).mappings()]
+
+    def ranked(self, hunt_id: str) -> bool:
+        """Whether the board's entries have their ranks (the run finished ranking them)."""
+        e = t.lead_entry
+        with self.engine.connect() as c:
+            return c.execute(select(e.c.rank).where(e.c.hunt_id == hunt_id, e.c.rank.is_not(None))
+                             .limit(1)).first() is not None
+
+    def entry_page(self, hunt_id: str, *, after: int = 0, limit: int = 50) -> tuple[list[dict], bool]:
+        """A page of entries after position `after`, and whether they are ranked: by rank once the board is ranked,
+        else (a run still writing) in the order they arrived. The cursor is an integer, whatever the keys hold."""
+        e = t.lead_entry
+        ranked = self.ranked(hunt_id)
+        column = e.c.rank if ranked else e.c.seq
+        floor = after if ranked else after - 1          # seq starts at 0, a position at 1
+        with self.engine.connect() as c:
+            rows = [_row(row) for row in c.execute(select(e).where(e.c.hunt_id == hunt_id, column > floor)
+                                                   .order_by(column).limit(limit)).mappings()]
+        for row in rows:
+            row["position"] = row["rank"] if ranked else row["seq"] + 1
+        return rows, ranked
 
     def entry(self, hunt_id: str, *, rank: int | None = None, entry_key: str | None = None) -> dict | None:
         e = t.lead_entry
@@ -277,13 +308,23 @@ class LeadStore:
             undone = int(c.execute(base.where(self._undone(undone_prefixes))).scalar_one())
         return undone, total - undone
 
-    def deferred_runs(self, hunt_id: str, undone_prefixes: tuple[str, ...], *, limit: int = 1_000) -> list[dict]:
+    def deferred_runs(self, hunt_id: str, undone_prefixes: tuple[str, ...], *, after_seq: int = -1,
+                      limit: int = 1_000) -> list[dict]:
         """The not_asked runs that are not undone work (see `not_asked_split`), in recorded order."""
         q = t.question_run
         with self.engine.connect() as c:
             return [dict(row) for row in c.execute(
-                select(q).where(q.c.hunt_id == hunt_id, q.c.state == "not_asked", ~self._undone(undone_prefixes))
+                select(q).where(q.c.hunt_id == hunt_id, q.c.state == "not_asked", q.c.seq > after_seq,
+                                ~self._undone(undone_prefixes))
                 .order_by(q.c.seq).limit(limit)).mappings()]
+
+    def reason_count(self, hunt_id: str, state: str, prefix: str) -> int:
+        """Question runs in `state` whose reason starts with `prefix`."""
+        q = t.question_run
+        with self.engine.connect() as c:
+            return int(c.execute(select(func.count()).select_from(q).where(
+                q.c.hunt_id == hunt_id, q.c.state == state,
+                q.c.reason.startswith(prefix, autoescape=True))).scalar_one())
 
     def partial_view_count(self, hunt_id: str) -> int:
         v = t.view_result
@@ -320,11 +361,12 @@ class LeadStore:
                 "cost": dict(zip(COUNTER_FIELDS, map(int, total[1:]), strict=True)),
                 "cost_by_target": by_target, "cost_by_family": by_family}
 
-    def views(self, hunt_id: str, *, limit: int = 200) -> list[dict]:
+    def views(self, hunt_id: str, *, after_seq: int = -1, limit: int = 200) -> list[dict]:
         v = t.view_result
         with self.engine.connect() as c:
             return [dict(row) for row in c.execute(
-                select(v).where(v.c.hunt_id == hunt_id).order_by(v.c.seq).limit(limit)).mappings()]
+                select(v).where(v.c.hunt_id == hunt_id, v.c.seq > after_seq).order_by(v.c.seq).limit(limit))
+                .mappings()]
 
     def view_count(self, hunt_id: str) -> int:
         v = t.view_result

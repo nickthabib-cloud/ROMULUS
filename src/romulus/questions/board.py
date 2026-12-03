@@ -93,8 +93,8 @@ class LeadBoard:
         # a system record: it goes with the hunt when the hunt is deleted
         self.repo.audit("system", ORIENT_ACTION, self.hunt_id, plain(summary), owner_token=self.owner_token)
 
-    def finish(self) -> dict:
-        """Rank the stored entries; returns the board's counts."""
-        ranked = self.store.assign_ranks(self.hunt_id, owner_token=self.owner_token)
+    def finish(self, heartbeat=None) -> dict:
+        """Rank the stored entries (calling `heartbeat()` between batches); returns the board's counts."""
+        ranked = self.store.assign_ranks(self.hunt_id, owner_token=self.owner_token, heartbeat=heartbeat)
         return {"entries": ranked, "by_kind": self.store.entry_counts(self.hunt_id),
                 "locators": self.store.locator_count(self.hunt_id), "views": self.store.view_count(self.hunt_id)}

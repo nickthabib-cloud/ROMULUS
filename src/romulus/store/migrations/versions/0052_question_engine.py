@@ -80,6 +80,7 @@ def upgrade() -> None:
     )
     op.create_index("ix_lead_entry_sort", "lead_entry", ["hunt_id", "sort_key"])
     op.create_index("ix_lead_entry_rank", "lead_entry", ["hunt_id", "rank"])
+    op.create_index("ix_lead_entry_seq", "lead_entry", ["hunt_id", "seq"])
     op.create_table(
         "lead_row",
         _hunt(),
@@ -125,6 +126,7 @@ def downgrade() -> None:
     op.drop_table("view_result")
     op.drop_table("lead_locator")
     op.drop_table("lead_row")
+    op.drop_index("ix_lead_entry_seq", table_name="lead_entry")
     op.drop_index("ix_lead_entry_rank", table_name="lead_entry")
     op.drop_index("ix_lead_entry_sort", table_name="lead_entry")
     op.drop_table("lead_entry")

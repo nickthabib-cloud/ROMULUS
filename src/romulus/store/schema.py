@@ -1771,6 +1771,7 @@ lead_entry = Table(
 )
 Index("ix_lead_entry_sort", lead_entry.c.hunt_id, lead_entry.c.sort_key)
 Index("ix_lead_entry_rank", lead_entry.c.hunt_id, lead_entry.c.rank)
+Index("ix_lead_entry_seq", lead_entry.c.hunt_id, lead_entry.c.seq)
 
 # An entry's answer rows (at most 200 per entry), each with its bounded exemplars.
 lead_row = Table(

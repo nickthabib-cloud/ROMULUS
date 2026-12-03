@@ -13,7 +13,7 @@ from romulus.questions.entries import Counters, Exemplar, LeadEntry, LeadRow, Lo
 from romulus.store import leads as leads_module
 from romulus.store import schema as t
 from romulus.store.db import make_engine, migrate
-from romulus.store.leads import LeadStore
+from romulus.store.leads import DuplicateKey, LeadStore
 from romulus.store.repo import Repo
 
 T = datetime(2024, 11, 18, 10, 0, tzinfo=UTC)
@@ -83,15 +83,44 @@ def test_an_entry_round_trips_with_its_rows_exemplars_and_pivot_keys():
     assert view["partial"] is True and view["rows_total"] == 50 and view["rows"][0]["count"] == 3
 
 
-def test_an_entry_handed_again_replaces_its_rows_and_a_locator_is_kept_once():
+def test_a_key_handed_twice_in_one_run_is_refused_and_nothing_is_overwritten():
+    """The board is emptied when a run starts, so a repeated key is a defect of whoever made it: refused loudly,
+    the first record kept as it was (an entry, a question run and a view alike). A repeated locator is kept once."""
     repo = _repo()
     hunt_id = _hunt(repo)
     board = LeadBoard(repo, hunt_id)
     board.entry(_entry("e1", rows=3))
-    board.entry(_entry("e1", rows=1))
+    with pytest.raises(DuplicateKey, match="lead entry 'e1'"):
+        board.entry(_entry("e1", rows=1))
+    board.question_run(QuestionRun("q/v", (), "logs-a", "network", False, "small", n=4))
+    with pytest.raises(DuplicateKey, match="question run"):
+        board.question_run(QuestionRun("q/v", (), "logs-a", "network", False, "unresolved"))
+    board.view(ViewResult("talkers", "logs-a", "first", rows=(), rows_total=0, partial=False))
+    with pytest.raises(DuplicateKey, match="network view"):
+        board.view(ViewResult("talkers", "logs-a", "second", rows=(), rows_total=9, partial=True))
     board.locators("e1", [Locator("logs-a", "doc-1", T)] * 3)
     store = LeadStore(repo.engine)
-    assert len(store.rows(hunt_id, "e1")) == 1 and store.locator_count(hunt_id, "e1") == 1
+    assert len(store.rows(hunt_id, "e1")) == 3 and store.locator_count(hunt_id, "e1") == 1
+    assert store.question_runs(hunt_id)[0]["state"] == "small" and store.views(hunt_id)[0]["title"] == "first"
+    # the sequence counters did not move past a refused record
+    board.entry(_entry("e2"))
+    assert store.entry(hunt_id, entry_key="e2")["seq"] == 1
+
+
+def test_entry_pages_use_integer_positions_ranked_or_not():
+    repo = _repo()
+    hunt_id = _hunt(repo)
+    board = LeadBoard(repo, hunt_id)
+    for k in range(7):
+        board.entry(_entry(f"e{k}", n=10 - k))      # arrival order is the reverse of rank order (smaller n first)
+    store = LeadStore(repo.engine)
+    rows, ranked = store.entry_page(hunt_id, after=0, limit=3)
+    assert not ranked and [row["position"] for row in rows] == [1, 2, 3] and rows[0]["entry_key"] == "e0"
+    rows, _ = store.entry_page(hunt_id, after=6, limit=3)
+    assert [row["entry_key"] for row in rows] == ["e6"]
+    board.finish()
+    rows, ranked = store.entry_page(hunt_id, after=3, limit=3)
+    assert ranked and [row["position"] for row in rows] == [4, 5, 6] and rows[0]["entry_key"] == "e3"
 
 
 def test_ranking_follows_the_kind_tiers_then_hosts_count_time_and_key():
