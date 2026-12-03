@@ -7559,7 +7559,7 @@
         {
          "range": {
           "cert.notBefore": {
-           "gt": "2024-11-16T14:05:00Z"
+           "gt": "window.start-2d"
           }
          }
         },
@@ -7629,89 +7629,6 @@
      ],
      "host_field": "source.ip",
      "name": "arkime"
-    },
-    {
-     "class": {
-      "exists": {
-       "field": "firstPacket"
-      }
-     },
-     "ask": {
-      "bool": {
-       "should": [
-        {
-         "range": {
-          "cert.notBefore": {
-           "gt": "2022-01-11T00:00:00Z"
-          }
-         }
-        },
-        {
-         "range": {
-          "cert.validSeconds": {
-           "lte": 1296000
-          }
-         }
-        },
-        {
-         "range": {
-          "cert.validDays": {
-           "lte": 15
-          }
-         }
-        },
-        {
-         "bool": {
-          "filter": [
-           {
-            "exists": {
-             "field": "cert.notAfter"
-            }
-           },
-           {
-            "bool": {
-             "must_not": [
-              {
-               "exists": {
-                "field": "cert.validSeconds"
-               }
-              }
-             ]
-            }
-           },
-           {
-            "bool": {
-             "must_not": [
-              {
-               "exists": {
-                "field": "cert.validDays"
-               }
-              }
-             ]
-            }
-           }
-          ]
-         }
-        }
-       ],
-       "minimum_should_match": 1
-      }
-     },
-     "required_fields": [],
-     "stack_key": [
-      "cert.issuerCN",
-      "destination.ip"
-     ],
-     "coarser_keys": [
-      [
-       "cert.issuerCN"
-      ]
-     ],
-     "rarity_key": [
-      "cert.issuerCN"
-     ],
-     "host_field": "source.ip",
-     "name": "arkime-2"
     },
     {
      "class": {
@@ -7790,7 +7707,7 @@
      "name": "eve-typed"
     }
    ],
-   "notes": "Short validity (<= 14 days) or issued < 2 days before the session. Narrowed to the judge's own arms (tls.py): validity_days() is (notAfter - notBefore) / 86400 when both bounds are read, else validDays, and must be <= SHORT_VALIDITY_DAYS = 14; age_days() is session time - notBefore and must be < FRESH_DAYS = 2 (negative: not yet valid). Every session lies in the hunt window, so a fresh or not-yet-valid certificate has notBefore after (window start - 2 days): that bound is written per set. Arkime writes validSeconds as notAfter - notBefore and validDays as its day count; one day of margin is kept on each, and a record carrying neither computed field but a notAfter is kept whole. Multi-valued certificate fields match when any certificate does (the judge reads every candidate). required_fields lists only fields every branch of the ask needs; alternative-field OR branches are left out so U is not inflated by records that carry the other alternative."
+   "notes": "Short validity (<= 14 days) or issued < 2 days before the session. Narrowed to the judge's own arms (tls.py): validity_days() is (notAfter - notBefore) / 86400 when both bounds are read, else validDays, and must be <= SHORT_VALIDITY_DAYS = 14; age_days() is session time - notBefore and must be < FRESH_DAYS = 2 (negative: not yet valid). Every session lies in the hunt window, so a fresh or not-yet-valid certificate has notBefore after (window start - 2 days): that bound is written against the window (window.start-2d) and takes each hunt's own time. Arkime writes validSeconds as notAfter - notBefore and validDays as its day count; one day of margin is kept on each, and a record carrying neither computed field but a notAfter is kept whole. Multi-valued certificate fields match when any certificate does (the judge reads every candidate). required_fields lists only fields every branch of the ask needs; alternative-field OR branches are left out so U is not inflated by records that carry the other alternative."
   },
   {
    "id": "net.tool_user_agent_http/ask",

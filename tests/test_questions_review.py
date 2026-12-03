@@ -240,3 +240,20 @@ def test_protected_patterns_are_read_from_the_env_file(tmp_path, monkeypatch):
     env.write_text(f"ROMULUS_HOME={tmp_path}\nROMULUS_PROTECTED_INDEX_PATTERNS=vault-*, Archive-*\n")
     s = load_settings(env)
     assert protected_patterns(s) == ("vault-*", "archive-*")
+
+
+# ---- a field under a list of objects that holds a list itself (lists inside a list) -------------------------------
+def test_a_key_field_holding_lists_inside_a_list_is_answered_by_each_value():
+    nested = {"cert": [{"issuerCN": ["ca one", "ca two"]}, {"issuerCN": ["ca three"]}, {"serial": "01"}]}
+    assert L.get_path(nested, "cert.issuerCN") == [["ca one", "ca two"], ["ca three"]]
+    assert L._values(L.get_path(nested, "cert.issuerCN")) == ["ca one", "ca two", "ca three"]
+    assert L._values(L.get_path(nested, "cert")) == []           # objects are not values
+    docs = [flow("c1", T(1, 0, hour=14), source__ip="10.0.0.5", cert__issuerCN=[["ca one", "ca two"], ["ca three"]]),
+            flow("c2", T(2, 0, hour=14), source__ip="10.0.0.6", cert__issuerCN=[["ca one"]])]
+    q = question(kind="ask", stack_key=["cert.issuerCN"])
+    _o, sink, _es, _ = run(docs, q)
+    assert sink.runs[0].state == "small" and sink.runs[0].reason is None
+    e = only_entry(sink)
+    assert e.n == 2 and e.n_cited == 2
+    assert {row.key["cert.issuerCN"]: row.count for row in e.rows} == {"ca one": 2, "ca two": 1, "ca three": 1}
+    assert all("[" not in text for row in e.rows for x in row.exemplars for text in x.fields.values())

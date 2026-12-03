@@ -19,7 +19,8 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from romulus.content.shipped import require_dir, shipped_dir
@@ -39,6 +40,10 @@ _INDEX_LIKE = re.compile(r"[a-z0-9_]-logs-[a-z0-9]|arkime_sessions\d*-|(?<![\w.]
                          r"\d{4}\.\d{2}\.\d{2})\b", re.IGNORECASE)
 _IP_LIKE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\w.])|(?<![\w:])[0-9a-fA-F]{0,4}"
                       r"(?::[0-9a-fA-F]{0,4}){2,7}(?:/\d{1,3})?(?![\w:])")
+# A calendar date is a site value too: a question is asked on any hunt window, so a time bound is written against the
+# window ("window.start", "window.start-2d", "window.start-6h") and bound to the hunt's own window when it runs.
+_DATE_LIKE = re.compile(r"(?<!\d)(?:19|20)\d{2}-\d{2}-\d{2}(?!\d)")
+WINDOW_BOUND = re.compile(r"window\.start(?:-(\d{1,3})([dh]))?")
 
 
 class CatalogError(ValueError):
@@ -127,9 +132,44 @@ class Catalog:
     not_asked: list[NotAsked] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
 
+    def bound(self, start: datetime) -> Catalog:
+        """This catalog for one hunt: time bounds written against the window become that hunt's times."""
+        questions = [replace(q, variants=tuple(
+            replace(v, cls=bind_window(v.cls, start), ask=None if v.ask is None else bind_window(v.ask, start))
+            for v in q.variants)) for q in self.questions]
+        return Catalog(questions=questions, not_asked=list(self.not_asked), files=list(self.files))
+
     def ordered(self) -> list[Question]:
         """Strong questions first (by rule id), then the rest (by rule id), each by question id."""
         return sorted(self.questions, key=lambda q: (not q.strong, q.rules[0], q.id))
+
+
+# ---- time bounds written against the hunt window ------------------------------------------------------------------
+def bind_window(node, start: datetime):
+    """The query with every range bound written against the window ("window.start-2d") replaced by that time of
+    this hunt. Other values are returned as they are."""
+    if isinstance(node, list):
+        return [bind_window(x, start) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for k, v in node.items():
+        if k == "range" and isinstance(v, dict):
+            out[k] = {f: ({bk: _bound(bv, start) for bk, bv in p.items()} if isinstance(p, dict) else p)
+                      for f, p in v.items()}
+        else:
+            out[k] = bind_window(v, start)
+    return out
+
+
+def _bound(value, start: datetime):
+    m = WINDOW_BOUND.fullmatch(value) if isinstance(value, str) else None
+    if m is None:
+        return value
+    step = timedelta(0) if m.group(1) is None else (
+        timedelta(days=int(m.group(1))) if m.group(2) == "d" else timedelta(hours=int(m.group(1))))
+    at = (start if start.tzinfo else start.replace(tzinfo=UTC)).astimezone(UTC) - step
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # ---- row_select: a condition on stack-key values -------------------------------------------------------------------
@@ -249,13 +289,14 @@ def meaning_of(rule_id: str) -> Meaning:
 
 # ---- validation -------------------------------------------------------------------------------------------------
 def site_values(obj) -> list[str]:
-    """Strings in question content that look like site values: an address or network, or an evaluation index name.
+    """Strings in question content that look like site values: an address or network, an index name, or a date.
     Field names and query keys are not values; every string value and text is checked."""
     found = []
 
     def text(s: str):
         low = s.lower()
         found.extend(m.group(0) for m in _INDEX_LIKE.finditer(low))
+        found.extend(m.group(0) for m in _DATE_LIKE.finditer(s))
         for m in _IP_LIKE.finditer(s):
             candidate = m.group(0)
             try:

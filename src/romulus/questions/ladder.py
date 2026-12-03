@@ -127,13 +127,21 @@ def get_path(source, path: str):
 
 
 def _values(v) -> list:
-    if v is None:
+    """A field's scalar values, in order. A field under a list of objects that itself holds a list (a session's
+    certificates, each with several names) arrives as lists inside a list: they are flattened, so every value is one
+    scalar that can be a row key. An object is not a value and is left out."""
+    if v is None or isinstance(v, dict):
         return []
-    return [x for x in v if x is not None] if isinstance(v, list) else [v]
+    if not isinstance(v, list):
+        return [v]
+    out: list = []
+    for x in v:
+        out.extend(_values(x))
+    return out
 
 
 def bounded_text(value) -> str:
-    text = ", ".join(str(x) for x in value) if isinstance(value, list) else str(value)
+    text = ", ".join(str(x) for x in _values(value)) if isinstance(value, list) else str(value)
     if len(text) > EXEMPLAR_FIELD_CHARS:
         return text[:EXEMPLAR_FIELD_CHARS - len(TRUNCATED)] + TRUNCATED
     return text

@@ -49,6 +49,9 @@ def test_site_values_detects_addresses_and_index_names():
     assert site_values({"a": "fe80::1"})
     assert site_values({"a": "corp-network-logs-x"})
     assert site_values({"a": "arkime_sessions3-240101"})
+    assert site_values({"a": {"range": {"cert.notBefore": {"gt": "2031-02-03T04:05:00Z"}}}})   # a date is one too
+    assert site_values({"a": "seen since 1999-12-31"})
+    assert not site_values({"a": {"range": {"cert.notBefore": {"gt": "window.start-2d"}}}})
     assert site_values({"a": "winlogbeat-2024.01.01"})
     assert site_values({"a": "fw-20240101"})
     assert not site_values({"a": "suricata.eve.flow", "b": "*ngrok.io", "c": 6, "d": "v1.2.3",
@@ -145,3 +148,35 @@ def test_file_level_errors(tmp_path):
         load_file(p)
     with pytest.raises(FileNotFoundError):
         load_catalog(Path(tmp_path) / "missing")
+
+
+# ---- time bounds written against the hunt window -----------------------------------------------------------------
+def test_a_window_bound_takes_each_hunts_own_time():
+    from datetime import UTC, datetime, timedelta
+
+    from romulus.questions.catalog import bind_window
+    start = datetime(2031, 2, 3, 4, 5, tzinfo=UTC)
+    q = {"bool": {"should": [{"range": {"t": {"gt": "window.start-2d", "lte": "window.start"}}},
+                             {"range": {"n": {"lte": 15}}}, {"range": {"t": {"gte": "window.start-6h"}}},
+                             {"term": {"note": "window.start-2d"}}], "minimum_should_match": 1}}
+    bound = bind_window(q, start)
+    should = bound["bool"]["should"]
+    assert should[0] == {"range": {"t": {"gt": "2031-02-01T04:05:00Z", "lte": "2031-02-03T04:05:00Z"}}}
+    assert should[1] == {"range": {"n": {"lte": 15}}}
+    assert should[2] == {"range": {"t": {"gte": "2031-02-02T22:05:00Z"}}}
+    assert should[3] == {"term": {"note": "window.start-2d"}}        # only a range bound is a time bound
+    assert q["bool"]["should"][0]["range"]["t"]["gt"] == "window.start-2d"   # the shipped question is not changed
+    assert bind_window(q, start + timedelta(days=1))["bool"]["should"][0]["range"]["t"]["gt"] == "2031-02-02T04:05:00Z"
+    naive = bind_window(q, datetime(2031, 2, 3, 4, 5))
+    assert naive["bool"]["should"][0]["range"]["t"]["gt"] == "2031-02-01T04:05:00Z"
+
+
+def test_the_catalog_bound_to_a_hunt_carries_no_unbound_time():
+    from datetime import UTC, datetime
+    shipped = load_catalog()
+    assert "window.start" in json.dumps([[v.cls, v.ask] for q in shipped.questions for v in q.variants])
+    bound = shipped.bound(datetime(2031, 2, 3, 4, 5, tzinfo=UTC))
+    text = json.dumps([[v.cls, v.ask] for q in bound.questions for v in q.variants])
+    assert "window.start" not in text and "2031-02-01T04:05:00Z" in text
+    assert [q.id for q in bound.ordered()] == [q.id for q in shipped.ordered()]
+    assert bound.not_asked == shipped.not_asked

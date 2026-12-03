@@ -114,7 +114,7 @@ class _Run:
         start, end = self.window.start, self.window.end
         refused = [t for t in targets if is_protected(t, self.reader.protected)]
         usable = [t for t in targets if t not in refused]
-        catalog = load_catalog()
+        catalog = load_catalog().bound(start)
         kb = load_known_bad()
         shapes = load_views()
         orienter = Orienter(self.reader, self.client, start, end)
