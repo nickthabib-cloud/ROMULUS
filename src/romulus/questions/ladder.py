@@ -809,7 +809,9 @@ class Ladder:
             raise Unresolved("hunt cap reached: stream records")
         first = first[:lim]
         seen = {(h["_index"], h["_id"]) for h in first}
-        rest, _total = self.reader.fetch(o.acct, p.contract, p.target, base, min(lim, N) - len(first),
+        # the refined records come again in the time-ordered read and are skipped there, so the read asks for the
+        # whole ceiling and stops once it is filled
+        rest, _total = self.reader.fetch(o.acct, p.contract, p.target, base, min(lim, N),
                                          list(p.fields), stream=True) if min(lim, N) > len(first) else ([], None)
         hits = list(first)
         for h in rest:

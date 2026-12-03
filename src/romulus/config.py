@@ -156,6 +156,9 @@ class Settings(BaseModel):
     # records outside the sweep's selection the mention sweep reads per source target (0: none are read; the pool
     # then names them as not offered). Past it the smallest datasets are read whole first and the rest share it.
     mention_residue_records: int = Field(default=1_000_000, ge=0, le=100_000_000)
+    # index patterns the question engine never reads (comma-separated shell patterns, case-insensitive): checked on
+    # target names, on the indices they resolve to and on every record's index
+    protected_index_patterns: str = ""
 
     es_url: str = "http://127.0.0.1:9200"
     es_flavor: str = "elasticsearch"
@@ -457,6 +460,7 @@ class Settings(BaseModel):
 ENV_MAP = {
     "ROMULUS_HOME": "home", "ROMULUS_SITE": "site", "ROMULUS_EVAL_ROOT": "eval_root",
     "ROMULUS_MENTION_DIR": "mention_dir", "ROMULUS_MENTION_RESIDUE_RECORDS": "mention_residue_records",
+    "ROMULUS_PROTECTED_INDEX_PATTERNS": "protected_index_patterns",
     "ROMULUS_WEB_BIND": "web_bind", "ROMULUS_SECRET_KEY": "secret_key",
     "ROMULUS_WEB_TLS_CERT": "web_tls_cert", "ROMULUS_WEB_TLS_KEY": "web_tls_key",
     "ROMULUS_WEB_ALLOW_PLAINTEXT": "web_allow_plaintext", "ROMULUS_WEB_TRUSTED_PROXIES": "web_trusted_proxies",

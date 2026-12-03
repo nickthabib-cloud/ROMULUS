@@ -214,3 +214,29 @@ def test_a_mention_zero_counts_unindexed_keyword_values(tmp_path, monkeypatch):
     r = sink.run("mention.tool_linpeas/text", "host-a")
     assert r.state == "small" and r.n == 0 and r.reason == "positive-only: a zero is not a negative"
     assert r.u == 2 and any("too long to index" in str(s) for s in r.steps)
+
+
+# ---- a strong stream fills its ceiling: refined records read again in time order are skipped, not charged as room ---
+def test_top_rows_stream_cites_every_match_within_the_ceiling(small):
+    docs = []
+    for s in range(4):
+        docs += sweep_docs(f"10.0.0.{s}", 5, port=s + 1, start=30)
+    docs += sweep_docs("10.0.0.9", 1, port=9, start=0)
+    docs += [dict(d, _id=f"early{i}") for i, d in enumerate(sweep_docs("10.0.0.8", 15, port=8, start=0))]
+    q = question(**dict(SWEEP, min_count=5))
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.n <= budget.STREAM_CEILING
+    assert r.state == "stream_complete", (r.state, r.reason)
+    stream = [s for s in r.steps if s.get("step") == "stream"][0]
+    assert stream["streamed"] == r.n and stream["not_reached"] == 0
+
+
+def test_protected_patterns_are_read_from_the_env_file(tmp_path, monkeypatch):
+    from romulus.config import load_settings
+    from romulus.questions.guard import protected_patterns
+    monkeypatch.delenv("ROMULUS_PROTECTED_INDEX_PATTERNS", raising=False)
+    env = tmp_path / ".env"
+    env.write_text(f"ROMULUS_HOME={tmp_path}\nROMULUS_PROTECTED_INDEX_PATTERNS=vault-*, Archive-*\n")
+    s = load_settings(env)
+    assert protected_patterns(s) == ("vault-*", "archive-*")
