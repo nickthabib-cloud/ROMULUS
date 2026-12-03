@@ -447,3 +447,29 @@ def test_a_long_members_query_is_kept_once_on_the_entry(monkeypatch):
     assert Reader(es, budget.HuntBudget()).count(None, IDX, e.query) == e.n == e.n_cited == 3
     assert e.rows and all(row.query is None for row in e.rows)
     assert any("a row re-counts with the entry's query" in note for note in e.notes)
+
+
+def test_rows_added_to_an_answer_make_it_the_whole_question_again():
+    # sensor a judges one key by rows; sensor b answers another key by its records and holds 5 records of a's key
+    a = sweep_docs("10.0.0.5", 30)
+    b = [dict(d, _id=d["_id"] + "b") for d in sweep_docs("10.0.0.5", 5)] + sweep_docs("10.0.0.6", 12, port=22)
+    for s in range(3):
+        b += [dict(d, _id=f"f{s}-{i}", **{"destination.ip": "10.9.9.9"})
+              for i, d in enumerate(sweep_docs(f"10.0.3.{s}", 4, port=80))]
+    es = FakeES({"net-a": a, "net-b": b})
+    q = question(**{**SWEEP, "strong": False, "min_count": 20})
+    hb = budget.HuntBudget()
+    lad = Ladder(Reader(es, hb), hb, *WINDOW)
+    outs = lad.run_question([Part(question=q, variant=q.variants[0], target=t, contract=contract(t),
+                                  host_field="source.ip", parts=2,
+                                  fields=("@timestamp", "source.ip", "destination.port")) for t in ("net-a", "net-b")])
+    assert [(o.state, o.kind) for o in outs] == [("rows_judged", "rows"), ("stack_selected", "answer")]
+    sink = Sink()
+    for o in outs:
+        emit(o, sink, WINDOW)
+    e = next(x for x in sink.entries.values() if x.target == "net-b")
+    reader = Reader(es, budget.HuntBudget())
+    assert {(row.key["source.ip"], row.count) for row in e.rows} == {("10.0.0.6", 12), ("10.0.0.5", 5)}
+    assert all(reader.count(None, "net-b", row.query) == row.count for row in e.rows)
+    # 17 records are cited (the answer's 12 and the added row's 5) of the 29 the question matches on this sensor
+    assert e.n_cited == 17 and e.n == 29 == reader.count(None, "net-b", e.query) and not e.complete

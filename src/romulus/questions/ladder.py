@@ -927,6 +927,10 @@ class Ladder:
                     o.kind, o.complete = "rows", False
                 elif o.kind == "stream":
                     o.complete = False
+                elif o.kind == "answer":
+                    # the added rows lie outside the answer's members and are cited by exemplars only: the entry is
+                    # the whole question on this source again, with its selected rows cited
+                    o.complete, o.answer_n, o.query = False, None, base
 
 
 # ---- what the sink receives ----------------------------------------------------------------------------------------
