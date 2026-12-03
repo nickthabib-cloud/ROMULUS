@@ -182,14 +182,30 @@ def run_question_hunt(s: Settings, hunt_id: str, *, claimed_owner: str | None = 
         repo.set_hunt_state(hunt_id, "failed", owner_token=owner, stop_reason=f"source preflight error: {exc}")
         raise
     store = LeadStore(repo.engine)
-    # a run that starts again asks every question anew: nothing of an earlier run is mixed into its answers
-    store.clear(hunt_id, owner_token=owner)
     board = LeadBoard(repo, hunt_id, owner_token=owner)
     watch = StopWatch(repo, hunt_id, ("hunt",))
 
     def heartbeat():
         repo.heartbeat_hunt(hunt_id, lease, owner_token=owner)
 
+    def fail(stage: str, exc: BaseException) -> None:
+        """End the hunt failed, naming the stage and the error, so it never waits as running for its lease to
+        expire. A lost lease leaves the hunt to its new owner; the original error is raised either way."""
+        log.exception("question hunt %s failed in %s", hunt_id, stage)
+        try:
+            repo.audit("system", SUMMARY_ACTION, hunt_id, {"run": {
+                "finished": False, "stage": stage, "error": f"{type(exc).__name__}: {exc}"[:500]}},
+                owner_token=owner)
+            repo.set_hunt_state(hunt_id, "failed", owner_token=owner, stop_reason=f"{stage} error: {exc}"[:500])
+        except Exception:
+            log.exception("could not record question hunt %s's failure", hunt_id)
+
+    try:
+        # a run that starts again asks every question anew: nothing of an earlier run is mixed into its answers
+        store.clear(hunt_id, owner_token=owner, heartbeat=heartbeat)
+    except Exception as exc:
+        fail("clearing the earlier run", exc)
+        raise
     stopped = None
     try:
         from romulus.questions.engine import run_questions
@@ -200,31 +216,30 @@ def run_question_hunt(s: Settings, hunt_id: str, *, claimed_owner: str | None = 
     except HuntStopped as stop:
         stopped, summary = stop.detail, {}
     except Exception as exc:
-        log.exception("question hunt %s failed", hunt_id)
-        try:
-            repo.audit("system", SUMMARY_ACTION, hunt_id, {"run": {"finished": False,
-                                                                    "error": f"{type(exc).__name__}: {exc}"[:500]}},
-                       owner_token=owner)
-            repo.set_hunt_state(hunt_id, "failed", owner_token=owner, stop_reason=f"question engine error: {exc}"[:500])
-        except Exception:
-            log.exception("could not record question hunt %s's failure", hunt_id)
+        fail("question engine", exc)
         raise
-    board_counts = board.finish()
-    totals = store.question_totals(hunt_id)
-    undone, _deferred = store.not_asked_split(hunt_id, UNDONE_REASON_PREFIXES)
-    reasons = _partial_reasons(summary, totals["states"], stopped, undone=undone,
-                               cut_views=store.partial_view_count(hunt_id))
-    state = "partial" if reasons else "completed_within_scope"
-    result = "leads_only" if board_counts["entries"] else "no_qualifying_observation_in_assessed_scope"
-    repo.audit("system", SUMMARY_ACTION, hunt_id, {
-        **plain(summary),
-        "run": {"finished": stopped is None, "stopped": stopped, "partial_reasons": reasons},
-        "board": board_counts, "question_runs": {"total": totals["questions"], "states": totals["states"]},
-    }, owner_token=owner)
-    # the report's agent record: this engine runs without the agent
-    repo.audit("system", "hunt.agent_summary", hunt_id, {"status": "disabled", "mode": "off"}, owner_token=owner)
-    stop_reason = "; ".join(reasons[:10]) or "every question asked was answered within its budget"
-    repo.set_hunt_state(hunt_id, state, owner_token=owner, detection_result=result, stop_reason=stop_reason[:2000])
+    try:
+        board_counts = board.finish(heartbeat=heartbeat)
+        totals = store.question_totals(hunt_id)
+        undone, _deferred = store.not_asked_split(hunt_id, UNDONE_REASON_PREFIXES)
+        reasons = _partial_reasons(summary, totals["states"], stopped, undone=undone,
+                                   cut_views=store.partial_view_count(hunt_id))
+        state = "partial" if reasons else "completed_within_scope"
+        result = "leads_only" if board_counts["entries"] else "no_qualifying_observation_in_assessed_scope"
+        repo.audit("system", SUMMARY_ACTION, hunt_id, {
+            **plain(summary),
+            "run": {"finished": stopped is None, "stopped": stopped, "partial_reasons": reasons},
+            "board": board_counts, "question_runs": {"total": totals["questions"], "states": totals["states"]},
+        }, owner_token=owner)
+        # the report's agent record: this engine runs without the agent
+        repo.audit("system", "hunt.agent_summary", hunt_id, {"status": "disabled", "mode": "off"},
+                   owner_token=owner)
+        stop_reason = "; ".join(reasons[:10]) or "every question asked was answered within its budget"
+        repo.set_hunt_state(hunt_id, state, owner_token=owner, detection_result=result,
+                            stop_reason=stop_reason[:2000])
+    except Exception as exc:
+        fail("ranking and recording the board", exc)
+        raise
     if stopped:
         watch.honor("questions")
         repo.honor_open_stops(hunt_id, "questions")

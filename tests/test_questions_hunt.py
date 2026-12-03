@@ -343,3 +343,34 @@ def test_a_not_asked_run_with_no_reason_and_a_cut_view_each_leave_the_hunt_parti
     assert result["execution_state"] == "partial"
     assert "1 network view(s) cut at their row limit" in result["partial_reasons"]
     assert any(reason.startswith("1 question(s) not asked") for reason in result["partial_reasons"])
+
+
+@pytest.mark.parametrize("stage, broken", [
+    ("clearing the earlier run", "romulus.store.leads.LeadStore.clear"),
+    ("ranking and recording the board", "romulus.store.leads.LeadStore.assign_ranks"),
+])
+def test_a_failure_outside_the_engine_ends_the_hunt_failed_with_its_stage(env, monkeypatch, stage, broken):
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+    _engine(monkeypatch, _answering())
+    hid = qhunt.create_question_hunt(env.settings, START, END, created_by="t")
+    monkeypatch.setattr(broken, boom)
+    with pytest.raises(RuntimeError, match="disk full"):
+        qhunt.run_question_hunt(env.settings, hid)
+    hunt = env.repo.get_hunt(hid)
+    assert hunt["execution_state"] == "failed" and hunt["lease_owner"] is None
+    assert hunt["stop_reason"].startswith(f"{stage} error: disk full")
+    assert env.repo.latest_audit(hid, qhunt.SUMMARY_ACTION)["detail"]["run"]["stage"] == stage
+
+
+def test_clearing_and_ranking_heartbeat_between_batches(env, monkeypatch):
+    from romulus.store.leads import LeadStore as Store
+    _engine(monkeypatch, _answering(keys=tuple(f"e{i}" for i in range(7))))
+    hid = qhunt.create_question_hunt(env.settings, START, END, created_by="t")
+    ranks = Store.assign_ranks
+    monkeypatch.setattr(Store, "assign_ranks", lambda self, hunt_id, **k: ranks(self, hunt_id, **{**k, "batch": 2}))
+    beats = []
+    real = env.repo.heartbeat_hunt
+    monkeypatch.setattr(env.repo, "heartbeat_hunt", lambda *a, **k: (beats.append(1), real(*a, **k))[1])
+    qhunt.run_question_hunt(env.settings, hid)
+    assert len(beats) >= 5 + 1 + 4          # one per table cleared, the engine's, one per ranking batch
