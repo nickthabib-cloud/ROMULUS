@@ -18,6 +18,7 @@ by source and destination. Signatures past the row limit are one broad entry wit
 """
 from __future__ import annotations
 
+import hashlib
 import heapq
 import ipaddress
 import json
@@ -113,6 +114,9 @@ def load_known_bad(directory: Path | None = None) -> KnownBadContent:
                                      severity=raw.get("severity"), notes=raw.get("notes")))
         except (KeyError, TypeError, QueryFormError) as e:
             raise CatalogError(f"known_bad.json: alert shape not valid ({type(e).__name__})") from None
+    names = [a.name for a in alerts]
+    if len(set(names)) != len(names):
+        raise CatalogError("known_bad.json: alert shape names repeat")
     return KnownBadContent(rule, fields, alerts)
 
 
@@ -514,15 +518,21 @@ class KnownBad:
         severity = SEVERITY.get(sev, "low") if sev is not None else meaning.severity
         if sev == 1:
             notes.append("severity 1 alerts can raise the rule's high lane once judged; reported as a lead here")
-        sig = str(vals[0])[:200]
         self._emit_entry(LeadEntry(
-            key=f"{run_id}|{s.target}|alert|{sig}", kind="alert", question_id=run_id, rule_ids=(shape.rule,),
+            key=alert_key(run_id, s.target, vals), kind="alert", question_id=run_id, rule_ids=(shape.rule,),
             target=s.target, title=title[:300], strong=sev == 1 or sev is None, lane="lead", severity=severity,
             n=dc, complete=dc <= len(row.exemplars), rows=tuple(rows), query=sq,
             first_ts=row.first_ts, last_ts=row.last_ts,
             entities=entities_of(rows, hits, [shape.source, shape.destination], s.contract, s.host_field),
             attack=meaning.attack, benign=meaning.benign, next_checks=meaning.next_checks, notes=tuple(notes)),
             hits, s.contract)
+
+
+def alert_key(run_id: str, target: str, vals) -> str:
+    """An alert entry's key: the stack row's whole key (signature, its text and its severity), so one signature id
+    under two texts or two severities is two entries. A readable prefix, then a digest of the key values."""
+    digest = hashlib.sha256(json.dumps([None if v is None else str(v) for v in vals]).encode()).hexdigest()[:16]
+    return f"{run_id}|{target}|alert|{str(vals[0])[:80]}|{digest}"
 
 
 def meaning_rule(run_id: str) -> str:

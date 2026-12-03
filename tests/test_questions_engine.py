@@ -59,7 +59,8 @@ def test_summary_totals_by_source_and_family():
     assert sink.orients and sink.orients[0]["sources"][0]["target"] == "net-eve"
     json.dumps(summary)       # the summary is plain data (the audit record stores it)
     imported = sink.run("ioc.indicator_match/imported-lists", "*")
-    assert imported.state == "not_asked" and "shipped lists" in imported.reason
+    assert imported.state == "unresolved"
+    assert imported.reason.startswith("imported indicator lists pinned by the hunt were not read: ")
 
 
 def test_the_sweep_is_one_question_over_both_sensors_and_the_daily_indices():

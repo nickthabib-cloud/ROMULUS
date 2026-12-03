@@ -207,9 +207,9 @@ class _Run:
         if pins.get("applied"):
             self.record(QuestionRun(
                 question_id=f"{kb.indicator_rule}/imported-lists", rule_ids=(kb.indicator_rule,), target="*",
-                family="indicator", strong=True, state="not_asked",
-                reason="indicator lists imported into the store are pinned by this hunt, but this engine reads the "
-                       "shipped lists only"))
+                family="indicator", strong=True, state="unresolved",
+                reason="imported indicator lists pinned by the hunt were not read: this engine reads the shipped "
+                       "lists only"))
 
     def _patterns(self):
         from romulus.content.mention_patterns import SHIPPED_DIR, load_mention_patterns
@@ -231,7 +231,10 @@ class _Run:
         try:
             patterns, differs = self._patterns()
         except Exception as e:  # noqa: BLE001 - a missing pattern directory is recorded, not fatal
-            self.notes.append(f"mention patterns not loaded ({type(e).__name__})")
+            reason = f"mention patterns not loaded: {type(e).__name__}"
+            self.notes.append(reason)
+            self.record(QuestionRun(question_id="mention/all", rule_ids=(), target="*", family="mention",
+                                    strong=False, state="unresolved", reason=reason))
             return {"asked": 0, "error": type(e).__name__}
         o = orienter.o
         asked = not_askable = 0

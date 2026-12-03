@@ -15,7 +15,7 @@ from romulus.questions.orient import positive_only
 from romulus.questions.reader import Reader
 from romulus.sources.models import Window
 from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
-from tests.test_questions_known_bad import alert, ind, net_docs, setup
+from tests.test_questions_known_bad import alert, alert_entry, ind, net_docs, setup
 from tests.test_questions_ladder import IDX, SWEEP, flow, only_entry, question, run, sweep_docs
 
 
@@ -184,7 +184,7 @@ def test_alert_pairs_are_the_busiest_not_the_first_in_key_order(monkeypatch):
     docs += [alert(100 + i, 5, 1, src="10.9.9.9") for i in range(5)]       # one pair seen five times
     kb, o, sink, _es = setup({"net-a": docs})
     kb.alerts(K.load_known_bad(), o, list)
-    e = sink.entries["net.suricata_alert_stack/alerts/eve-typed|net-a|alert|5"]
+    e = alert_entry(sink, "5")
     assert e.rows[1].key["source.ip"] == "10.9.9.9" and e.rows[1].count == 5 and len(e.rows) == 3
 
 

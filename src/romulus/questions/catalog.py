@@ -457,4 +457,24 @@ def load_catalog(directory: Path | None = None) -> Catalog:
         out.questions.extend(part.questions)
         out.not_asked.extend(part.not_asked)
         out.files.extend(part.files)
+    check_record_ids(out)
     return out
+
+
+def check_record_ids(catalog: Catalog) -> None:
+    """Every record the engine emits names its question: a question id (a question asked nowhere), a question id
+    plus a variant name (a question asked on a source), or a deferred rule's question or rule id. All of them must be
+    distinct, or two records would share one identity and one would replace the other."""
+    seen: dict[str, str] = {}
+
+    def add(record_id: str, what: str) -> None:
+        if record_id in seen:
+            raise CatalogError(f"record id {record_id!r} names both {seen[record_id]} and {what}")
+        seen[record_id] = what
+
+    for q in catalog.questions:
+        add(q.id, f"question {q.id}")
+        for v in q.variants:
+            add(f"{q.id}/{v.name}", f"variant {v.name} of {q.id}")
+    for na in catalog.not_asked:
+        add(na.question or na.rule, f"a deferred entry of {na.rule}")

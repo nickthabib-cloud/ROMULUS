@@ -67,6 +67,8 @@ def load_views(directory: Path | None = None) -> list[FlowShape]:
             out.append(FlowShape(raw["name"], raw["class"], raw["source"], raw["destination"]))
         except (KeyError, TypeError, QueryFormError) as e:
             raise CatalogError(f"views.json: flow shape not valid ({type(e).__name__})") from None
+    if len({s.name for s in out}) != len(out):
+        raise CatalogError("views.json: flow shape names repeat")
     return out
 
 

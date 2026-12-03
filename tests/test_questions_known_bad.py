@@ -88,6 +88,13 @@ def test_program_names_match_by_basename_on_host_sources():
     assert e.lane == "lead" and e.strong and any("high lane" in n for n in e.notes)
 
 
+def alert_entry(sink, sig):
+    """The one alert entry of a signature id (its key also digests the signature text and severity)."""
+    found = [e for k, e in sink.entries.items() if e.kind == "alert" and k.split("|")[3] == sig]
+    assert len(found) == 1, sorted(sink.entries)
+    return found[0]
+
+
 def alert(i, sig, sev, src="10.0.0.1", dst="10.0.0.2"):
     return {"_id": f"a{i}", "@timestamp": T(i % 60), "event.dataset": "suricata.eve",
             "suricata.eve.event_type": "alert", "suricata.eve.alert.signature_id": sig,
@@ -103,14 +110,14 @@ def test_alert_stacks_rare_and_severe_first_with_pairs(monkeypatch):
     kb.alerts(K.load_known_bad(), o, list)
     run = sink.run("net.suricata_alert_stack/alerts/eve-typed", "net-a")
     assert run.state == "rows_judged" and run.n == 72 and run.u == 0
-    order = [x[1].rsplit("|", 1)[1] for x in sink.order if x[0] == "entry"]
+    order = [x[1].split("|")[3] for x in sink.order if x[0] == "entry"]
     assert order == ["200", "300", "100"]
-    severe = sink.entries["net.suricata_alert_stack/alerts/eve-typed|net-a|alert|200"]
+    severe = alert_entry(sink, "200")
     assert severe.severity == "high" and severe.n == 30 and severe.strong and len(severe.rows) == 1 + 3
     assert severe.title.endswith("SIG 200") and "ip" in severe.entities
-    rare = sink.entries["net.suricata_alert_stack/alerts/eve-typed|net-a|alert|300"]
+    rare = alert_entry(sink, "300")
     assert rare.severity == "medium" and len(rare.rows) == 2
-    common = sink.entries["net.suricata_alert_stack/alerts/eve-typed|net-a|alert|100"]
+    common = alert_entry(sink, "100")
     assert common.severity == "low" and len(common.rows) == 1 and common.rows[0].count == 40
 
 
