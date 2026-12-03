@@ -207,3 +207,21 @@ def test_a_cluster_that_times_out_everything_still_returns_a_summary():
              and r.reason and "could not be read" in r.reason]
     assert stars and all(r.state == "unresolved" for r in stars)
     assert summary["states"].get("small", 0) == 0
+
+
+def test_a_time_bound_reaches_the_cluster_as_this_hunts_time():
+    from datetime import timedelta
+    docs, contracts = hunt_docs()
+    for name in ("sess-1", "sess-2"):
+        for i, d in enumerate(docs[name]):
+            d.update({"cert.issuerCN": f"ca {i % 3}", "cert.notBefore": 1, "cert.notAfter": 2,
+                      "cert.validSeconds": 86_400 * 400, "cert.validDays": 400})
+    es = FakeES(docs)
+    sink = Sink()
+    run_questions(es, {"indicator_lists": {"applied": [{"id": "x"}]}}, list(docs), contracts, W, sink)
+    tls = [r for r in sink.runs if r.question_id.startswith("net.tls_short_lived_or_new_certificate_outbound/")
+           and r.target.startswith("sess-")]
+    assert tls and all(r.state != "not_askable" and r.n is not None for r in tls), [(r.state, r.reason) for r in tls]
+    bodies = json.dumps([entry[2] for entry in es.log], default=str)
+    assert "window.start" not in bodies
+    assert (W.start - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ") in bodies

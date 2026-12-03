@@ -180,3 +180,15 @@ def test_the_catalog_bound_to_a_hunt_carries_no_unbound_time():
     assert "window.start" not in text and "2031-02-01T04:05:00Z" in text
     assert [q.id for q in bound.ordered()] == [q.id for q in shipped.ordered()]
     assert bound.not_asked == shipped.not_asked
+
+
+@pytest.mark.parametrize("bound", ["window.start-2w", "window.end", "window.start-1000d", "window.start - 2d",
+                                   "window.start+2d", "now-2d", "NOW", " window.start"])
+def test_a_time_bound_this_engine_does_not_bind_is_refused(bound):
+    raw = {"id": "net.port_scan/t", "rules": ["net.port_scan"], "kind": "ask", "strong": False, "judgment": False,
+           "variants": [{"name": "eve", "class": {"term": {"event.dataset": "flow"}},
+                         "ask": {"range": {"cert.notBefore": {"gt": bound}}}, "stack_key": ["source.ip"]}]}
+    with pytest.raises(CatalogError, match="time bound"):
+        check_question(raw, "network")
+    raw["variants"][0]["ask"] = {"range": {"cert.notBefore": {"gt": "window.start-36h"}}}
+    check_question(raw, "network")

@@ -63,6 +63,14 @@ def only_entry(sink):
     return next(iter(sink.entries.values()))
 
 
+def assert_reproduces(es, entry):
+    """The entry's own query re-counts to its members, and each row's query to the row's count."""
+    reader = Reader(es, budget.HuntBudget())
+    assert reader.count(None, IDX, entry.query) == entry.n == entry.n_cited
+    for row in entry.rows:
+        assert row.query is not None and reader.count(None, IDX, row.query) == row.count, row.key
+
+
 def assert_no_values_in_steps(sink):
     assert "SENTINEL" not in json.dumps([r.steps for r in sink.runs], default=str)
 
@@ -117,8 +125,8 @@ def test_stack_selected_by_the_row_measure():
     e = only_entry(sink)
     assert e.n == 20 and e.n_cited == 20 and [row.key for row in e.rows] == [{"source.ip": "10.9.9.9"}]
     # the entry's own query re-counts to its members (the selected rows), not to the whole question's 80
-    recount = Reader(es, budget.HuntBudget()).count(None, IDX, e.query)
-    assert recount == e.n == 20 and e.complete
+    assert_reproduces(es, e)
+    assert e.n == 20 and e.complete
     assert any(s.get("step") == "threshold" and s["asked_at"] == 19 for s in r.steps)
 
 
@@ -158,7 +166,9 @@ def test_exclude_known_needs_history_before_the_window():
     _o, sink, _es, _ = run(docs, q, history=(WINDOW[0].replace(hour=8), WINDOW[0]))
     r = sink.runs[0]
     assert r.state == "refined:exclude_known"
-    assert only_entry(sink).n_cited == 3
+    e = only_entry(sink)
+    assert e.n_cited == 3
+    assert_reproduces(_es, e)
 
 
 def test_fleet_rarity_keeps_values_seen_on_few_hosts():
@@ -170,7 +180,9 @@ def test_fleet_rarity_keeps_values_seen_on_few_hosts():
     _o, sink, _es, _ = run(docs, q)
     r = sink.runs[0]
     assert r.state == "refined:fleet_rarity"
-    assert only_entry(sink).n_cited == 1
+    e = only_entry(sink)
+    assert e.n_cited == 1
+    assert_reproduces(_es, e)
 
 
 def test_judgment_rows_reproduce_and_bound_exemplars():
@@ -385,3 +397,38 @@ def test_a_strong_row_that_does_not_reproduce_falls_back_to_the_stream():
     o, sink, _es, _ = run(docs, question(**SWEEP), fail=recount_differs)
     assert o.state == "stream_partial" and only_entry(sink).kind == "stream"
     assert any("streamed" in n for n in o.notes)
+
+
+# ---- what an answer's queries reproduce ----------------------------------------------------------------------------
+def test_rows_of_a_coarser_key_answer_reproduce():
+    # two records per source address, of which the selection keeps one: a row's query must not count the other
+    docs = [flow(i, T(i % 60), source__ip=f"10.0.0.{i % 15}", proc="good" if i >= 3 else "evil") for i in range(30)]
+    q = question(kind="ask", stack_key=["source.ip"], coarser_keys=[["proc"]], row_select=["eq", "proc", "EVIL"])
+    _o, sink, es, _ = run(docs, q)
+    assert sink.runs[0].state == "refined:coarser_keys"
+    e = only_entry(sink)
+    assert e.n == 3 and [row.count for row in e.rows] == [1, 1, 1]
+    assert_reproduces(es, e)
+
+
+def test_a_record_holding_one_key_value_twice_counts_once_in_its_row():
+    docs = [flow("d1", T(1), source__ip="10.0.0.5", issuer=["ca one", "ca one", "ca two"]),
+            flow("d2", T(2), source__ip="10.0.0.6", issuer=["ca one"])]
+    _o, sink, _es, _ = run(docs, question(kind="ask", stack_key=["issuer"]))
+    e = only_entry(sink)
+    assert {row.key["issuer"]: row.count for row in e.rows} == {"ca one": 2, "ca two": 1}
+    assert all(len({x.doc_id for x in row.exemplars}) == len(row.exemplars) for row in e.rows)
+
+
+def test_a_selection_past_one_chunk_of_rows_says_its_query_is_the_whole_question(monkeypatch):
+    monkeypatch.setattr(L, "ROW_FETCH_CHUNK", 2)
+    docs = [flow(f"a{i}", T(i), source__ip=f"10.0.0.{i % 3}", destination__port=1000 + i) for i in range(9)]
+    docs += [flow(f"b{i}", T(i), source__ip=f"10.0.1.{i % 5}", destination__port=1) for i in range(30)]
+    q = question(min_count=3, measure={"type": "distinct", "field": "destination.port"})
+    _o, sink, es, _ = run(docs, q)
+    assert sink.runs[0].state == "stack_selected"
+    e = only_entry(sink)
+    assert e.n == 9 and e.n_cited == 9 and len(e.rows) == 3
+    assert any("its members are the selected rows only" in note for note in e.notes)
+    assert all(row.query is None for row in e.rows)
+    assert Reader(es, budget.HuntBudget()).count(None, IDX, e.query) == 39       # the whole question, as the note says

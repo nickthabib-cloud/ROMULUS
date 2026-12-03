@@ -162,6 +162,24 @@ def bind_window(node, start: datetime):
     return out
 
 
+def check_bounds(node, where: str) -> None:
+    """A range bound that names the window or the present must be one this engine binds: a mistyped one would
+    reach the cluster as text, and "now" is the day of the hunt, not of the window."""
+    if isinstance(node, list):
+        for x in node:
+            check_bounds(x, where)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            if k == "range" and isinstance(v, dict):
+                for p in v.values():
+                    for bv in (p.values() if isinstance(p, dict) else ()):
+                        if isinstance(bv, str) and bv.strip().lower().startswith(("window", "now"))                                 and not WINDOW_BOUND.fullmatch(bv):
+                            raise CatalogError(f"{where}: a time bound is window.start, window.start-<N>d or "
+                                               f"window.start-<N>h")
+            else:
+                check_bounds(v, where)
+
+
 def _bound(value, start: datetime):
     m = WINDOW_BOUND.fullmatch(value) if isinstance(value, str) else None
     if m is None:
@@ -349,8 +367,10 @@ def _variant(raw, qid: str, kind: str, measured: bool) -> Variant:
         if raw.get("class") is None:
             raise CatalogError(f"{where}: class is required")
         validate_query(raw["class"])
+        check_bounds(raw["class"], where)
         if raw.get("ask") is not None:
             validate_query(raw["ask"])
+            check_bounds(raw["ask"], where)
         elif kind == "ask":
             raise CatalogError(f"{where}: an ask question needs an ask")
     except QueryFormError as e:

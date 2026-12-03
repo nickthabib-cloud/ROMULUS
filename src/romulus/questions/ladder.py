@@ -345,7 +345,8 @@ class Ladder:
         per = budget.EXEMPLARS
         for h in hits:
             src = h.get("_source") or {}
-            choices = [(_values(get_path(src, f)) or [None])[:8] for f in keys]
+            # a record counts once per distinct value of a key, as a stack counts it
+            choices = [(list(dict.fromkeys(_values(get_path(src, f)))) or [None])[:8] for f in keys]
             ts = parse_time(get_path(src, p.contract.time_field), p.contract)
             host_vals = _values(get_path(src, p.host_field)) if p.host_field else []
             for combo in itertools.product(*choices):
@@ -489,16 +490,15 @@ class Ladder:
         within the fetch ceiling."""
         if not chosen:
             return []
+        # the query that reproduces the answer's members: the query asked here (the whole question, or a narrowed
+        # one) when every row is chosen, else that query and the chosen rows; None past one chunk of rows
         o.members_query = None
         if whole is not None and len(chosen) == whole:
+            o.members_query = query
             hits = self._fetch_small(o, query)
         else:
             if len(chosen) <= ROW_FETCH_CHUNK:
-                # the entry's query then reproduces its members, not the whole question
                 o.members_query = AND(query, OR(*[row_query(keys, v) for v, _, _ in chosen]))
-            else:
-                o.notes.append(f"the entry's query is the whole question; its members are the {len(chosen)} "
-                               f"selected rows, each with its own query")
             hits, seen = [], set()
             for i in range(0, len(chosen), ROW_FETCH_CHUNK):
                 part = chosen[i:i + ROW_FETCH_CHUNK]
@@ -641,8 +641,13 @@ class Ladder:
             o.hits = hits
             o.answer_n = len(hits)
             if o.members_query is not None:
+                # the entry's query and each row's query re-count to the members, not to the whole question
                 o.query = o.members_query
-            o.rows, total = self.rows_from_hits(p, hits, keys, base)
+                o.rows, total = self.rows_from_hits(p, hits, keys, o.query)
+            else:
+                o.notes.append("the entry's query is the whole question; its members are the selected rows only, "
+                               "so the rows carry no query of their own")
+                o.rows, total = self.rows_from_hits(p, hits, keys, base, exact=False)
             o.rows_total = total if total > len(o.rows) else None
             o.state, o.kind = state, "answer"
 
