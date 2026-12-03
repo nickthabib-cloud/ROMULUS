@@ -216,11 +216,14 @@ class LeadStore:
                                                    .order_by(e.c.sort_key).limit(limit)).mappings()]
 
     def ranked(self, hunt_id: str) -> bool:
-        """Whether the board's entries have their ranks (the run finished ranking them)."""
+        """Whether every entry of the board has its rank (the run finished ranking them). A board with any entry
+        still unranked (a run writing, or ranking stopped part way) is paged in arrival order, so no entry hides."""
         e = t.lead_entry
         with self.engine.connect() as c:
-            return c.execute(select(e.c.rank).where(e.c.hunt_id == hunt_id, e.c.rank.is_not(None))
-                             .limit(1)).first() is not None
+            if c.execute(select(e.c.seq).where(e.c.hunt_id == hunt_id).limit(1)).first() is None:
+                return False
+            return c.execute(select(e.c.seq).where(e.c.hunt_id == hunt_id, e.c.rank.is_(None))
+                             .limit(1)).first() is None
 
     def entry_page(self, hunt_id: str, *, after: int = 0, limit: int = 50) -> tuple[list[dict], bool]:
         """A page of entries after position `after`, and whether they are ranked: by rank once the board is ranked,

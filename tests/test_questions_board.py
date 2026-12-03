@@ -287,3 +287,21 @@ def test_the_migration_downgrades_and_upgrades_again(tmp_path):
         command.upgrade(config(connection), "0052")
         assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     engine.dispose()
+
+
+def test_a_board_whose_ranking_stopped_part_way_is_paged_in_arrival_order_so_no_entry_hides(monkeypatch):
+    repo = _repo()
+    hunt_id = _hunt(repo)
+    board = LeadBoard(repo, hunt_id)
+    for k in range(5):
+        board.entry(_entry(f"e{k}"))
+    store = LeadStore(repo.engine)
+    with repo.engine.begin() as c:                  # ranking stopped after two entries
+        c.execute(t.lead_entry.update().where(t.lead_entry.c.entry_key.in_(["e0", "e1"]))
+                  .values(rank=t.lead_entry.c.seq + 1))
+    assert not store.ranked(hunt_id)
+    rows, ranked = store.entry_page(hunt_id, limit=10)
+    assert not ranked and [row["entry_key"] for row in rows] == ["e0", "e1", "e2", "e3", "e4"]
+    board.finish()
+    assert store.ranked(hunt_id) and len(store.entry_page(hunt_id, limit=10)[0]) == 5
+    assert not LeadStore(repo.engine).ranked("no-such-hunt")

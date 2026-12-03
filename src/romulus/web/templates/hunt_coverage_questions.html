@@ -1,0 +1,17 @@
+{% extends "hunt_base.html" %}
+{% block tab_title %}Coverage · {% endblock %}
+{% block tab %}
+{# The Coverage tab of a question hunt: it evaluates no rule over every record, so the rule tables, gaps and data
+   not assessed of a sweep hunt do not apply; its coverage is per question and source. #}
+<section class="panel" id="question-coverage">
+  <div class="panel-head"><h2>Coverage by question</h2><div class="end"><a href="{{ head.hunt_url(h.id, '/questions') }}">Question coverage →</a></div></div>
+  <div class="panel-body">
+  <p>{{ qc.note }}.</p>
+  <p class="help small">{{ qc.meaning }}.</p>
+  <p class="small">{{ qc.total }} question run(s) in all. What none of these runs is: a negative.</p>
+  <div class="table-wrap"><table class="grid"><thead><tr><th>Runs a reader must not take as negatives</th><th class="n">Runs</th></tr></thead><tbody>
+  {% for label, count, state in qc.counts %}<tr><td>{% if state and count %}<a href="{{ head.hunt_url(h.id, '/questions', state=state) }}">{{ label }}</a>{% elif count and not state and 'not assessed' in label %}<a href="{{ head.hunt_url(h.id, '/questions') }}#deferred">{{ label }}</a>{% else %}{{ label }}{% endif %}</td><td class="n">{{ count }}</td></tr>{% endfor %}
+  </tbody></table></div>
+  </div>
+</section>
+{% endblock %}

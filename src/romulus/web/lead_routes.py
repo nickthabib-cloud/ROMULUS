@@ -42,6 +42,27 @@ def top_leads(repo, hunt: dict) -> list[dict] | None:
     return [{**report_questions.entry_view(row, []), "position": row["position"]} for row in rows]
 
 
+def question_coverage_counts(repo, hunt: dict) -> dict | None:
+    """What the Coverage tab of a question hunt shows in place of the rule tables (None for any other hunt): the
+    note naming where its coverage is, and the runs a reader must not take as negatives, counted."""
+    if not is_question_hunt(hunt):
+        return None
+    store = LeadStore(repo.engine)
+    totals = store.question_totals(hunt["id"])
+    states = totals["states"]
+    undone, deferred = store.not_asked_split(hunt["id"], UNDONE_REASON_PREFIXES)
+    return {"note": report_questions.QUESTION_COVERAGE_NOTE, "meaning": report_questions.COVERAGE_MEANING,
+            "total": totals["questions"], "counts": [
+                ("unresolved", states.get("unresolved", 0), "unresolved"),
+                ("not askable on a source", states.get("not_askable", 0), "not_askable"),
+                ("broad (unresolved for negatives)", states.get("broad", 0), "broad"),
+                ("stream cut at its cap", states.get("stream_partial", 0), "stream_partial"),
+                ("not asked: a hunt cap or a stop left them unasked", undone, "not_asked"),
+                ("not assessed in this engine yet", deferred, ""),
+                ("positive-only zeros (not negatives)",
+                 store.reason_count(hunt["id"], "small", report_questions.POSITIVE_ONLY_PREFIX), "")]}
+
+
 def register_lead_routes(app, repo, need, hunt_page, hunt_url):
     store = LeadStore(repo.engine)
 

@@ -371,3 +371,20 @@ def test_lists_cut_in_the_manifest_say_how_many_more_and_where(seeded, monkeypat
     text = render(_manifest(repo, hunt_id))
     assert "Not assessed in this engine yet** (5)" in text
     assert "3 more on the web Question coverage page (Not assessed in this engine yet)" in text
+
+
+def test_the_coverage_tab_of_a_question_hunt_points_at_its_question_coverage(env):  # noqa: F811
+    client, repo, _settings, password = env
+    hunt_id = _seed(repo, "q-cov")
+    _login(client, "analyst1", password)
+    page = client.get(f"/hunts/{hunt_id}/coverage")
+    assert page.status_code == 200
+    text = html.unescape(page.text)
+    assert "No data in scope was left unassessed" not in text and "No coverage gaps recorded" not in text
+    assert report_questions.QUESTION_COVERAGE_NOTE in text and f"/hunts/{hunt_id}/questions" in text
+    for label in ("unresolved", "not askable on a source", "broad (unresolved for negatives)"):
+        assert re.search(rf">{re.escape(label)}</a></td><td class=\"n\">1<", text), label
+    assert re.search(r"positive-only zeros \(not negatives\)</td><td class=\"n\">0<", text)
+    # a sweep hunt's Coverage tab is the rule coverage it always was
+    sweep = client.get("/hunts/h1/coverage").text
+    assert "Coverage by question" not in sweep and "What each rule searched" in sweep

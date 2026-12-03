@@ -11,7 +11,7 @@ from romulus.report.mentions import citations, coverage_lines, mention_item, men
 from romulus.web import agent_views, hunt_views
 from romulus.web.auth import csrf_ok
 from romulus.web.control_routes import CONTROL_MESSAGES, controls_view, stop_banner
-from romulus.web.lead_routes import register_lead_routes, top_leads
+from romulus.web.lead_routes import question_coverage_counts, register_lead_routes, top_leads
 
 TIMELINE_PAGE = 50
 MENTION_PAGE = 50
@@ -184,6 +184,9 @@ def register_hunt_routes(app, repo, s, need, hunt_page):
         are paged with exact counts, so every row stays reachable."""
         u = need(request)
         h = hunt(hunt_id)
+        if (question_counts := question_coverage_counts(repo, h)) is not None:
+            # a question hunt evaluates no rule over every record: its coverage is per question and source
+            return hunt_page(request, "hunt_coverage_questions.html", u, h, "coverage", qc=question_counts)
         cov = coverage_for_hunt(repo, hunt_id)
         zeek_visibility = cov.get("zeek_visibility")
         zeek_visibility_bundled = False
