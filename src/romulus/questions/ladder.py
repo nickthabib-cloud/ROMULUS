@@ -204,6 +204,7 @@ class Outcome:
     title: str | None = None            # the entry's claim when it is not the rule's title
     extra_entities: dict = field(default_factory=dict)
     answer_n: int | None = None         # members of the answer (documents), when not every match is a member
+    members_query: dict | None = None   # the query of the answer's members, when they are a selection of rows
     declared_no_u: bool = False         # the variant declares no required field: U is not counted
     not_reproduced: int = 0             # selected rows whose own query did not re-count to their count
 
@@ -488,9 +489,16 @@ class Ladder:
         within the fetch ceiling."""
         if not chosen:
             return []
+        o.members_query = None
         if whole is not None and len(chosen) == whole:
             hits = self._fetch_small(o, query)
         else:
+            if len(chosen) <= ROW_FETCH_CHUNK:
+                # the entry's query then reproduces its members, not the whole question
+                o.members_query = AND(query, OR(*[row_query(keys, v) for v, _, _ in chosen]))
+            else:
+                o.notes.append(f"the entry's query is the whole question; its members are the {len(chosen)} "
+                               f"selected rows, each with its own query")
             hits, seen = [], set()
             for i in range(0, len(chosen), ROW_FETCH_CHUNK):
                 part = chosen[i:i + ROW_FETCH_CHUNK]
@@ -632,6 +640,8 @@ class Ladder:
                 return          # the selection is empty: nothing to list
             o.hits = hits
             o.answer_n = len(hits)
+            if o.members_query is not None:
+                o.query = o.members_query
             o.rows, total = self.rows_from_hits(p, hits, keys, base)
             o.rows_total = total if total > len(o.rows) else None
             o.state, o.kind = state, "answer"

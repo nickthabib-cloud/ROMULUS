@@ -111,11 +111,14 @@ def test_stack_selected_by_the_row_measure():
     docs = [flow(i, T(i % 60), source__ip=f"10.0.0.{i % 6}", destination__port=i % 4) for i in range(60)]
     docs += [flow(100 + i, T(i), source__ip="10.9.9.9", destination__port=1000 + i) for i in range(20)]
     q = question(min_count=20, measure={"type": "distinct", "field": "destination.port"})
-    _o, sink, _es, _ = run(docs, q)
+    _o, sink, es, _ = run(docs, q)
     r = sink.runs[0]
     assert r.state == "stack_selected" and r.n == 80
     e = only_entry(sink)
     assert e.n == 20 and e.n_cited == 20 and [row.key for row in e.rows] == [{"source.ip": "10.9.9.9"}]
+    # the entry's own query re-counts to its members (the selected rows), not to the whole question's 80
+    recount = Reader(es, budget.HuntBudget()).count(None, IDX, e.query)
+    assert recount == e.n == 20 and e.complete
     assert any(s.get("step") == "threshold" and s["asked_at"] == 19 for s in r.steps)
 
 
