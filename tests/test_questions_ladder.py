@@ -432,3 +432,18 @@ def test_a_selection_past_one_chunk_of_rows_says_its_query_is_the_whole_question
     assert any("its members are the selected rows only" in note for note in e.notes)
     assert all(row.query is None for row in e.rows)
     assert Reader(es, budget.HuntBudget()).count(None, IDX, e.query) == 39       # the whole question, as the note says
+
+
+def test_a_long_members_query_is_kept_once_on_the_entry(monkeypatch):
+    monkeypatch.setattr(L, "ROW_QUERY_CHARS", 300)
+    docs = [flow(i, T(i % 60), source__ip=f"10.0.0.{i % 12}", image=f"known-{i % 8}") for i in range(40)]
+    docs += [flow(100 + i, T(i), source__ip="10.0.0.1", image="new") for i in range(3)]
+    docs += [flow(200 + i, T(i, hour=9), source__ip="10.0.0.1", image=f"known-{i}") for i in range(8)]
+    q = question(kind="ask", history_key=["image"])
+    _o, sink, es, _ = run(docs, q, history=(WINDOW[0].replace(hour=8), WINDOW[0]))
+    assert sink.runs[0].state == "refined:exclude_known"
+    e = only_entry(sink)
+    assert len(json.dumps(e.query, default=str)) > 300
+    assert Reader(es, budget.HuntBudget()).count(None, IDX, e.query) == e.n == e.n_cited == 3
+    assert e.rows and all(row.query is None for row in e.rows)
+    assert any("a row re-counts with the entry's query" in note for note in e.notes)

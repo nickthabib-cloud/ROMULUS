@@ -26,6 +26,7 @@ selected on one source are completed with their rows from every other source.
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -63,6 +64,7 @@ STRONG_NOTE = "a high or urgent finding needs the rule's judge, which this engin
 # that does not assure negatives), so no match is not a negative.
 POSITIVE_ONLY_REASON = "positive-only: a zero is not a negative"
 ROW_FETCH_CHUNK = 100                   # row queries one record fetch ORs together
+ROW_QUERY_CHARS = 2_000                 # a members query longer than this is kept once, on the entry, not per row
 ANSWER_STATES = ("small", "stack_selected", "refined:coarser_keys", "refined:min_count", "refined:exclude_known",
                  "refined:fleet_rarity", "rows_judged", "stream_complete", "stream_partial", "broad")
 LOCATOR_PAGE = 1_000
@@ -642,8 +644,12 @@ class Ladder:
             o.answer_n = len(hits)
             if o.members_query is not None:
                 # the entry's query and each row's query re-count to the members, not to the whole question
+                # a long members query (many selected rows, many known values) is kept once, on the entry
                 o.query = o.members_query
-                o.rows, total = self.rows_from_hits(p, hits, keys, o.query)
+                exact = len(json.dumps(o.query, default=str)) <= ROW_QUERY_CHARS
+                if not exact:
+                    o.notes.append("a row re-counts with the entry's query and the row's key values")
+                o.rows, total = self.rows_from_hits(p, hits, keys, o.query, exact=exact)
             else:
                 o.notes.append("the entry's query is the whole question; its members are the selected rows only, "
                                "so the rows carry no query of their own")
