@@ -3,8 +3,9 @@
 {% block tab %}
 {# Coverage of a question hunt by question and source. Reasons and not-askable records may carry source names:
    shown escaped (autoescape), never as markup. #}
-<p class="small"><a href="{{ head.hunt_url(h.id, '/leads') }}">← Lead board</a></p>
+<p class="small"><a href="{{ head.hunt_url(h.id, '/leads') }}">← Lead board</a> · <a href="{{ views_url }}">Network views ({{ view_total }})</a></p>
 <p class="help small">{{ meaning }}. {{ not_run_note }}.</p>
+<p class="small">By state: {% for s, n in state_counts %}{{ s }} <b>{{ n }}</b>{% if not loop.last %} · {% endif %}{% else %}none{% endfor %}</p>
 <div class="toolbar">
   <nav class="seg" aria-label="Filter by state">
     <a href="{{ head.hunt_url(h.id, '/questions') }}"{% if not state %} aria-current="true"{% endif %}>All <b>{{ totals.questions }}</b></a>
@@ -28,34 +29,22 @@
   <span class="links">{% if first_url %}<a class="btn ghost sm" href="{{ first_url }}">← First page</a>{% endif %}{% if next_url %}<a class="btn ghost sm" href="{{ next_url }}">Next runs →</a>{% endif %}</span>
 </div>
 {% if deferred_total %}
-<section class="panel">
+<section class="panel" id="deferred">
   <div class="panel-head"><h2>Not assessed in this engine yet ({{ deferred_total }})</h2></div>
   <div class="panel-body">
   <p class="help small">{{ deferred_label }}.</p>
   <div class="table-wrap"><table class="grid"><thead><tr><th>Question</th><th>Rules</th><th>Source</th><th>Reason</th></tr></thead><tbody>
   {% for d in deferred %}<tr><td class="mono small">{{ d.question_id }}</td><td class="mono small">{{ d.rule_ids | join(', ') }}</td><td class="mono small">{{ d.target }}</td><td class="small">{{ d.reason }}</td></tr>{% endfor %}
   </tbody></table></div>
+  <div class="pager"><span>Page limit: 200.</span><span class="links">{% if deferred_next %}<a class="btn ghost sm" href="{{ deferred_next }}">Next →</a>{% endif %}</span></div>
   </div>
 </section>
 {% endif %}
 {% if not_askable_total %}
 <section class="panel">
   <div class="panel-head"><h2>Not askable at orient ({{ not_askable_total }})</h2></div>
-  <div class="panel-body">{% for item in not_askable %}<pre class="raw">{{ item }}</pre>{% endfor %}</div>
+  <div class="panel-body">{% for item in not_askable %}<pre class="raw">{{ item }}</pre>{% endfor %}
+  {% if not_askable_more %}<p class="help small">{{ not_askable_more }} (<a href="{{ head.hunt_url(h.id, '/questions', state='not_askable') }}">filter</a>).</p>{% endif %}</div>
 </section>
 {% endif %}
-<section class="panel">
-  <div class="panel-head"><h2>Network views ({{ views | length }})</h2></div>
-  <div class="panel-body">
-  <p class="help small">Rows to look at, never a negative. A view cut at its row limit is partial.</p>
-  {% for v in views %}
-  <h3>{{ v.title }} <span class="mono small">{{ v.target }}</span>{% if v.partial %} <span class="chip">partial</span>{% endif %}</h3>
-  <div class="table-wrap"><table class="grid"><thead><tr><th>Key</th><th class="n">Count</th><th>Measure</th><th>Hosts</th></tr></thead><tbody>
-  {% for r in v.rows %}<tr><td class="mono small">{% for k, val in (r.key or {}).items() %}{{ k }}={{ val }}{% if not loop.last %}, {% endif %}{% endfor %}</td><td class="n">{{ r.count }}</td><td class="small">{% if r.measure %}{{ r.measure.type }} of {{ r.measure.field }}: {{ r.measure.value }}{% endif %}</td><td class="mono small">{{ (r.hosts or []) | join(', ') }}</td></tr>
-  {% else %}<tr><td colspan="4" class="empty">No rows.</td></tr>{% endfor %}
-  </tbody></table></div>
-  <p class="small">{{ v.rows | length }} row(s) shown{% if v.rows_total is not none %} of {{ v.rows_total }}{% endif %}.</p>
-  {% else %}<p class="empty">No network view was recorded.</p>{% endfor %}
-  </div>
-</section>
 {% endblock %}

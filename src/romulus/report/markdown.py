@@ -9,8 +9,10 @@ from romulus.detect.netdef import coverage_shown
 from romulus.evidence.mentions import MENTION_LABEL_SHORT
 from romulus.report import ai_refs
 from romulus.report.mentions import coverage_lines, snippet
+from romulus.report.questions import more_text as question_more
 from romulus.report.questions import outcome_text as question_outcome_text
 from romulus.report.questions import partial_text as question_partial_text
+from romulus.report.questions import state_counts as question_state_counts
 
 BANNER = "UNCLASSIFIED // FOR TRAINING USE"
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]<>#|~])")
@@ -898,7 +900,8 @@ def _question_coverage_section(m: dict) -> list[str]:
         return []
     out = ["## Question coverage", "", cell(coverage["meaning"]) + ".", "", cell(coverage["not_run_note"]) + ".", "",
            f"{coverage['total']} question run(s) by state: "
-           + (cell(", ".join(f"{state} {n}" for state, n in coverage["states"].items())) or "none") + "; by family: "
+           + (cell(", ".join(f"{state} {n}" for state, n in question_state_counts(coverage))) or "none")
+           + "; by family: "
            + (cell(", ".join(f"{family} {n}" for family, n in coverage["families"].items())) or "none") + ".", ""]
     runs = coverage.get("runs") or []
     if runs:
@@ -921,9 +924,15 @@ def _question_coverage_section(m: dict) -> list[str]:
         out += [f"| {code(item['question_id'])} | {cell(', '.join(item['rule_ids']))} | {cell(item['target'])} | "
                 f"{cell(item['reason'] or '')} |" for item in coverage.get("not_assessed_yet") or []]
         out.append("")
+        if more := question_more(coverage["not_assessed_yet_total"], len(coverage.get("not_assessed_yet") or []),
+                                 "on the web Question coverage page (Not assessed in this engine yet)"):
+            out += [f"_{cell(more)}._", ""]
     if coverage.get("not_askable_total"):
         out += [f"**Not askable at orient** ({coverage['not_askable_total']})", ""]
         out += [f"- {code(_json_text(item)[:300])}" for item in coverage.get("not_askable") or []] + [""]
+        if more := question_more(coverage["not_askable_total"], len(coverage.get("not_askable") or []),
+                                 "on the web Question coverage page (state not_askable)"):
+            out += [f"_{cell(more)}._", ""]
     views = m.get("network_views") or {}
     if views:
         out += ["## Network views", "", cell(views["label"]) + ".", "", f"{views['total']} view(s).", ""]
@@ -933,6 +942,9 @@ def _question_coverage_section(m: dict) -> list[str]:
                      f"{view['rows_total'] if view['rows_total'] is not None else 'an unrecorded number'}"
                      f"{'; partial (cut at its row limit)' if view['partial'] else ''}."), ""]
             out += _lead_rows_table(view.get("rows") or [])
+        if more := question_more(views["total"], len(views.get("views") or []),
+                                 "view(s) on the web Network views page"):
+            out += [f"_{cell(more)}._", ""]
     cost = m.get("question_cost") or {}
     if cost:
         out += ["## Question engine cost", "", "| Scope | Requests | Rows read | Records fetched | Stream records | ms |",

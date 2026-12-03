@@ -59,6 +59,7 @@
 {% if agent_message %}<div class="notice warn">{{ agent_message }}</div>{% endif %}
 {% if stop_banner %}<div class="notice warn" id="stop-banner"><span><b>{% if stop_banner.state == 'requested' %}Stop requested{% elif stop_banner.state == 'forced' %}Force-stopped{% else %}Stopped by analyst{% endif %}:</b> {{ stop_banner.text }}</span></div>{% endif %}
 {% if control_message %}<div class="notice">{{ control_message }}</div>{% endif %}
+{% if head.leads is number %}<div class="notice" id="question-hunt">This hunt was run by the question engine: its hits are <a href="{{ url(h.id, '/leads') }}">{{ head.leads }} lead entr{{ 'y' if head.leads == 1 else 'ies' }} on the Leads tab</a> (leads to investigate, not judged findings), and its coverage is by <a href="{{ url(h.id, '/questions') }}">question and source</a>. It produces no findings, timeline, AI assessment or triage, so those tabs are empty for it.</div>{% endif %}
 <section id="newfeed" class="panel feed" hidden><div class="panel-head"><h2>New since this page loaded</h2></div><div class="panel-body"><ul id="feed"></ul></div></section>
 
 {% block tab %}{% endblock %}

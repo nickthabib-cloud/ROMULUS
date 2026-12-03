@@ -54,6 +54,7 @@ from romulus.report.markdown import (
 )
 from romulus.report.mentions import coverage_lines, snippet
 from romulus.report.ooxml import LANE_COLORS, MUTED_COLOR, cell, paragraph, run
+from romulus.report.questions import state_counts as question_state_counts
 
 _WORD = ooxml.W_NS
 # the findings described in full under Key findings, in report order (confirmed or urgent first); every finding is
@@ -725,19 +726,20 @@ def _lead_board(body: _Body, m: dict, technical_name: str) -> None:
         body.heading("Question coverage", 2)
         body.p(f"{coverage['meaning']}.", style="Muted")
         body.table(["Question state", "Runs"], [6200, 3160],
-                   ([state, str(count)] for state, count in (coverage.get("states") or {}).items()))
+                   ([state, str(count)] for state, count in question_state_counts(coverage)))
         if coverage.get("not_assessed_yet_total"):
             body.p(f"{coverage['not_assessed_yet_total']} question(s) are not assessed in this engine yet (they need "
                    f"pivot questions or history, or are not written yet); {technical_name} lists them with their "
                    "reasons. Their behaviour was not searched; that is not a negative.")
         if coverage.get("not_askable_total"):
             body.p(f"{coverage['not_askable_total']} question(s) could not be asked on a source at orient; "
-                   f"{technical_name} lists them.")
+                   f"{technical_name} lists them and the web Question coverage page lists every one.")
         body.p(f"{coverage['not_run_note']}.", style="Muted")
     views = m.get("network_views") or {}
     if views:
-        partial = sum(view.get("partial") for view in views.get("views") or [])
-        body.p(f"Network views: {views['total']} ({partial} cut at their row limit). {views['label']}.")
+        partial = views.get("partial_total", sum(view.get("partial") for view in views.get("views") or []))
+        body.p(f"Network views: {views['total']} ({partial} cut at their row limit); {technical_name} shows the "
+               f"first {len(views.get('views') or [])} and the web Network views page every one. {views['label']}.")
     cost = (m.get("question_cost") or {}).get("totals") or {}
     if cost:
         body.p(f"Cost: {cost.get('requests', 0)} requests, {cost.get('rows_read', 0)} stack rows read, "

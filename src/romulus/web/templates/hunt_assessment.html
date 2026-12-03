@@ -4,7 +4,8 @@
 {% set url = head.hunt_url %}
 {% if not ai_panel %}
 <section class="panel"><div class="panel-body">
-  <p><b>No AI assessment.</b> This hunt ran without the AI agent. The deterministic findings, their lanes and the report order are complete on their own.</p>
+  {% if head.leads is number %}<p><b>No AI assessment.</b> The question engine runs without the AI agent. Its hits are lead entries on the Leads tab.</p>
+  {% else %}<p><b>No AI assessment.</b> This hunt ran without the AI agent. The deterministic findings, their lanes and the report order are complete on their own.</p>{% endif %}
 </div></section>
 {% else %}
 <div class="cols">

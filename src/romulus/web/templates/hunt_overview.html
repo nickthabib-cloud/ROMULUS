@@ -46,6 +46,26 @@
 
 <div class="cols">
   <div class="stack">
+    {% if top_leads is not none %}
+    {# a question hunt: its hits are lead entries, not findings; untrusted titles are autoescaped #}
+    <section class="panel">
+      <div class="panel-head"><h2>Top lead entries</h2>
+        <span class="help small">lead board order; leads to investigate, not judged findings</span>
+        <div class="end">{% if head.leads > top_leads | length %}{{ head.leads - top_leads | length }} more · {% endif %}<a href="{{ url(h.id, '/leads') }}">All lead entries →</a></div></div>
+      <div class="table-wrap"><table class="grid">
+        <thead><tr><th class="n">Rank</th><th>Kind</th><th>Entry</th><th>Source</th><th class="n">N</th></tr></thead>
+        <tbody>
+        {% for e in top_leads %}
+        <tr><td class="n">{% if e.rank %}<a href="{{ url(h.id, '/leads/' ~ e.rank) }}">{{ e.rank }}</a>{% else %}{{ e.position }}{% endif %}</td>
+          <td><span class="chip">{{ e.kind_label }}</span>{% if e.strong %} <span class="chip">strong</span>{% endif %}</td>
+          <td class="claim-cell">{{ e.title }}<div class="mono small help">{{ e.question_id }}</div></td>
+          <td class="mono small">{{ e.target }}</td><td class="n">{{ e.n }}</td></tr>
+        {% else %}
+        <tr><td colspan="5" class="empty">The question engine kept no lead entry. Questions not answered are listed under <a href="{{ url(h.id, '/questions') }}">question coverage</a>.</td></tr>
+        {% endfor %}
+        </tbody></table></div>
+    </section>
+    {% else %}
     <section class="panel">
       <div class="panel-head"><h2>{% if ov.ranked %}Top Reported findings{% else %}Top findings{% endif %}</h2>
         <span class="help small">{% if ov.ranked %}report order{% else %}rule estimate order; this hunt has no final ranking{% endif %}</span>
@@ -84,6 +104,7 @@
         {% else %}<p class="help">Nothing to place on the timeline yet.</p>{% endif %}
       </div>
     </section>
+    {% endif %}
   </div>
 
   <div class="stack">
@@ -101,6 +122,7 @@
         {% else %}<p class="help">The assessment has no overall statements; its other sections are on the AI assessment tab.</p>{% endif %}
         {% if ov.assessment.confidence %}<p class="small">Confidence: <b>{{ ov.assessment.confidence }}</b></p>{% endif %}
         {% elif head.has_agent %}<p class="help">No AI assessment has been stored for this hunt yet (AI agent: {{ head.ai_state }}).</p>
+        {% elif top_leads is not none %}<p class="help">No AI assessment: the question engine runs without the AI agent. Its lead entries are on the Leads tab.</p>
         {% else %}<p class="help">No AI assessment: this hunt ran without the AI agent. The deterministic findings and report order are complete on their own.</p>{% endif %}
       </div>
     </section>

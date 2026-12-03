@@ -11,7 +11,7 @@ from romulus.report.mentions import citations, coverage_lines, mention_item, men
 from romulus.web import agent_views, hunt_views
 from romulus.web.auth import csrf_ok
 from romulus.web.control_routes import CONTROL_MESSAGES, controls_view, stop_banner
-from romulus.web.lead_routes import register_lead_routes
+from romulus.web.lead_routes import register_lead_routes, top_leads
 
 TIMELINE_PAGE = 50
 MENTION_PAGE = 50
@@ -54,6 +54,7 @@ def register_hunt_routes(app, repo, s, need, hunt_page):
         h = hunt(hunt_id)
         head = hunt_views.header(repo, h, u, "overview", s.reports_dir)
         return hunt_page(request, "hunt_overview.html", u, h, "overview", head, ov=hunt_views.overview(repo, h),
+                         top_leads=top_leads(repo, h),
                          internal_networks=internal_networks_view(repo, hunt_id, h["manifest"]),
                          reports=hunt_views.reports(repo, hunt_id, s.reports_dir))
 

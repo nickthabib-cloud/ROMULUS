@@ -25,6 +25,9 @@ def is_question_manifest(hunt_manifest: dict | None) -> bool:
 # counted as undone work.
 UNDONE_REASON_PREFIXES = ("hunt cap reached", "stopped:")
 NOT_ASSESSED_YET = "not assessed in this engine yet"
+# The reason the engine gives a zero on a positive-only question (its rule cannot prove an absence: a text or list
+# match): such a zero is not a negative, and coverage counts it apart from the answered questions.
+POSITIVE_ONLY_PREFIX = "positive-only"
 
 
 def is_deferral(state: str | None, reason: str | None) -> bool:

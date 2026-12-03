@@ -1,0 +1,24 @@
+{% extends "hunt_base.html" %}
+{% block tab_title %}Network views · {% endblock %}
+{% block tab %}
+{# The network views of a question hunt. Row keys and hosts are telemetry: shown escaped (autoescape). #}
+<p class="small"><a href="{{ head.hunt_url(h.id, '/leads') }}">← Lead board</a> · <a href="{{ head.hunt_url(h.id, '/questions') }}">Question coverage</a></p>
+<p class="help small">{{ label }}.</p>
+<p class="small">{{ view_total }} view(s) in all.</p>
+{% for v in views %}
+<section class="panel">
+  <div class="panel-head"><h2>{{ v.title }} <span class="mono small">{{ v.target }}</span>{% if v.partial %} <span class="chip">partial</span>{% endif %}</h2></div>
+  <div class="panel-body">
+  <div class="table-wrap"><table class="grid"><thead><tr><th>Key</th><th class="n">Count</th><th>Measure</th><th>Hosts</th></tr></thead><tbody>
+  {% for r in v.rows %}<tr><td class="mono small">{% for k, val in (r.key or {}).items() %}{{ k }}={{ val }}{% if not loop.last %}, {% endif %}{% endfor %}</td><td class="n">{{ r.count }}</td><td class="small">{% if r.measure %}{{ r.measure.type }} of {{ r.measure.field }}: {{ r.measure.value }}{% endif %}</td><td class="mono small">{{ (r.hosts or []) | join(', ') }}</td></tr>
+  {% else %}<tr><td colspan="4" class="empty">No rows.</td></tr>{% endfor %}
+  </tbody></table></div>
+  <p class="small">{{ v.rows | length }} row(s) shown{% if v.rows_total is not none %} of {{ v.rows_total }}{% endif %}.</p>
+  </div>
+</section>
+{% else %}<p class="empty">No network view on this page.</p>{% endfor %}
+<div class="pager">
+  <span>Page limit: 20. {% if next_url %}More views follow.{% else %}No more views after this page.{% endif %}</span>
+  <span class="links">{% if first_url %}<a class="btn ghost sm" href="{{ first_url }}">← First page</a>{% endif %}{% if next_url %}<a class="btn ghost sm" href="{{ next_url }}">Next views →</a>{% endif %}</span>
+</div>
+{% endblock %}

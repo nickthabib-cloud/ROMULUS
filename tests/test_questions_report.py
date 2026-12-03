@@ -270,3 +270,104 @@ def test_a_lone_surrogate_in_telemetry_is_stored_replaced_and_every_page_still_r
     for url in ("/hunts/q-bad/leads", "/hunts/q-bad/leads/1", "/hunts/q-bad/questions"):
         assert client.get(url).status_code == 200, url
     render(_manifest(repo, "q-bad"))
+
+
+def test_every_page_of_a_board_with_long_keys_is_reachable(env):  # noqa: F811
+    """Keys carry the comma-joined source list (up to a couple of thousand characters): the board pages by rank, so
+    page 2 and beyond are reachable however long the keys are."""
+    client, repo, _settings, password = env
+    repo.create_hunt("q-long", MANIFEST, "d", "test")
+    board = LeadBoard(repo, "q-long")
+    target = ",".join(f"logs-suricata-2024.{m:02d}.{d:02d}" for m in range(1, 4) for d in range(1, 29))[:1990]
+    for i in range(120):
+        board.entry(LeadEntry(key=f"net.q{i:03d}/eve|{target}|answer", kind="answer", question_id=f"net.q{i:03d}/eve",
+                              rule_ids=(), target=target, title=f"title-{i:03d}", strong=False, n=1, n_cited=1,
+                              first_ts=T))
+    board.finish()
+    _login(client, "analyst1", password)
+    url, seen = "/hunts/q-long/leads", []
+    while url:
+        page = client.get(url)
+        assert page.status_code == 200, page.text[:300]
+        seen += re.findall(r"title-(\d{3})", page.text)
+        nxt = re.search(r'href="([^"]*/leads\?after=\d+)"', page.text)
+        url = html.unescape(nxt.group(1)) if nxt else ""
+    assert sorted(set(seen)) == [f"{i:03d}" for i in range(120)]
+    assert client.get("/hunts/q-long/leads?after=-1").status_code == 400
+    assert client.get("/hunts/q-long/leads?after=x").status_code == 422
+
+
+def test_every_tab_of_a_question_hunt_speaks_for_the_question_engine(env):  # noqa: F811
+    client, repo, _settings, password = env
+    hunt_id = _seed(repo, "q-tabs")
+    _login(client, "analyst1", password)
+    for suffix in ("", "/findings", "/mentions", "/assessment", "/triage", "/timeline", "/coverage", "/run",
+                   "/leads", "/questions", "/views"):
+        page = client.get(f"/hunts/{hunt_id}{suffix}")
+        assert page.status_code == 200, suffix
+        assert 'id="question-hunt"' in page.text and "lead entries on the Leads tab" in page.text, suffix
+        assert "complete on their own" not in page.text, suffix
+    overview = client.get(f"/hunts/{hunt_id}").text
+    assert "Top lead entries" in overview and "No reportable findings" not in overview
+    assert "Rare destinations" in overview and "/hunts/q-tabs/leads/4" in overview
+    # a sweep hunt's pages are as they were
+    sweep = client.get("/hunts/h1").text
+    assert 'id="question-hunt"' not in sweep and "Top lead entries" not in sweep
+
+
+def test_views_past_the_manifest_cut_are_paged_on_the_web_and_pointed_at(env, monkeypatch):  # noqa: F811
+    client, repo, _settings, password = env
+    repo.create_hunt("q-views", MANIFEST, "d", "test")
+    board = LeadBoard(repo, "q-views")
+    for i in range(45):
+        board.view(ViewResult(f"view-{i:02d}", "logs-a", f"View {i:02d}", rows=(_row(),), rows_total=1,
+                              partial=i % 2 == 0))
+    board.finish()
+    monkeypatch.setattr(report_questions, "MANIFEST_VIEWS", 10)
+    m = _manifest(repo, "q-views")
+    assert m["network_views"]["shown"] == 10 and m["network_views"]["partial_total"] == 23
+    assert "35 more view(s) on the web Network views page" in render(m)
+    _login(client, "analyst1", password)
+    url, seen = "/hunts/q-views/views", []
+    while url:
+        page = client.get(url)
+        assert page.status_code == 200
+        seen += re.findall(r"View (\d\d)", page.text)
+        nxt = re.search(r'href="([^"]*/views\?after=\d+)"', page.text)
+        url = html.unescape(nxt.group(1)) if nxt else ""
+    assert sorted(set(seen)) == [f"{i:02d}" for i in range(45)]
+
+
+def test_positive_only_zeros_are_named_and_counted_apart(seeded):
+    repo, hunt_id = seeded
+    repo.set_hunt_state(hunt_id, "running")
+    board = LeadBoard(repo, hunt_id)
+    board._runs = 100
+    for i in range(3):
+        board.question_run(QuestionRun(f"mention.x{i}/text", (), "logs-a", "mention", False, "small", n=0, u=0,
+                                       reason="positive-only: a zero is not a negative"))
+    m = _manifest(repo, hunt_id)
+    coverage = m["question_coverage"]
+    assert coverage["positive_only_zeros"] == 3 and "positive-only: a zero is not a negative" in coverage["meaning"]
+    assert ("small: positive-only zero (not a negative)", 3) in report_questions.state_counts(coverage)
+    assert ("small", 1) in report_questions.state_counts(coverage)
+    assert "small: positive-only zero (not a negative) 3" in render(m)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "executive.docx"
+        executive.write(m, path, "technical.md")
+        with zipfile.ZipFile(path) as archive:
+            assert "positive-only zero (not a negative)" in archive.read("word/document.xml").decode("utf-8")
+
+
+def test_lists_cut_in_the_manifest_say_how_many_more_and_where(seeded, monkeypatch):
+    repo, hunt_id = seeded
+    repo.set_hunt_state(hunt_id, "running")
+    board = LeadBoard(repo, hunt_id)
+    board._runs = 200
+    for i in range(5):
+        board.question_run(QuestionRun(f"bl.rule{i}", (f"bl.rule{i}",), "*", "network", False, "not_asked",
+                                       reason="needs history"))
+    monkeypatch.setattr(report_questions, "MANIFEST_NOT_ASKABLE", 2)
+    text = render(_manifest(repo, hunt_id))
+    assert "Not assessed in this engine yet** (5)" in text
+    assert "3 more on the web Question coverage page (Not assessed in this engine yet)" in text

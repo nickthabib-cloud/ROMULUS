@@ -1,7 +1,8 @@
 """The lead board on the web, for a hunt run by the question engine: the ranked entries a page at a time, one entry
-with its rows, exemplars, reproducing queries and cited-record locators (each paged), and coverage by question and
-source. Every read is a bounded page through an index led by the hunt. Telemetry values are shown as text (the
-templates autoescape them) and never as markup.
+with its rows, exemplars, reproducing queries and cited-record locators (each paged), coverage by question and
+source, and the network views. Every read is a bounded page through an index led by the hunt, and every list cursor
+but the locators' is an integer position (rank or recorded order), so no key text can make a cursor too long.
+Telemetry values are shown as text (the templates autoescape them) and never as markup.
 """
 from __future__ import annotations
 
@@ -18,13 +19,27 @@ LEAD_PAGE = 50
 ROW_PAGE = 50
 LOCATOR_PAGE = 100
 QUESTION_PAGE = 100
+DEFERRED_PAGE = 200
+VIEW_PAGE = 20
 ROWS_IN_LIST = 3                # rows each listed entry previews
 FIELD_CHARS = 2_000             # an exemplar field as stored (the store already bounds it)
+# a locator cursor is (source index, document id): an index name and a document id are each a few hundred bytes
 CURSOR_CHARS = 2_048
 
 
 def _json(value) -> str:
     return json.dumps(value, sort_keys=True, indent=2, ensure_ascii=False, default=str)
+
+
+TOP_LEADS = 10                  # board entries the overview of a question hunt shows
+
+
+def top_leads(repo, hunt: dict) -> list[dict] | None:
+    """The overview's first board entries of a question hunt (None for any other hunt)."""
+    if not is_question_hunt(hunt):
+        return None
+    rows, _ranked = LeadStore(repo.engine).entry_page(hunt["id"], limit=TOP_LEADS)
+    return [{**report_questions.entry_view(row, []), "position": row["position"]} for row in rows]
 
 
 def register_lead_routes(app, repo, need, hunt_page, hunt_url):
@@ -37,24 +52,25 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
         return h
 
     @app.get("/hunts/{hunt_id}/leads", response_class=HTMLResponse)
-    def hunt_leads(request: Request, hunt_id: str, after: str = ""):
-        """The lead board in rank order, a page at a time, each entry with its first rows."""
+    def hunt_leads(request: Request, hunt_id: str, after: int = 0):
+        """The lead board in rank order (in arrival order while a run is still writing it), a page at a time, each
+        entry with its first rows. `after` is the last position of the previous page."""
         u = need(request)
         h = question_hunt(hunt_id)
-        if len(after) > CURSOR_CHARS:
+        if after < 0:
             raise HTTPException(400, "Invalid page cursor")
-        rows = store.entries(hunt_id, after=after or None, limit=LEAD_PAGE + 1)
+        rows, ranked = store.entry_page(hunt_id, after=after, limit=LEAD_PAGE + 1)
         page = rows[:LEAD_PAGE]
         previews = store.rows_for(hunt_id, [entry["entry_key"] for entry in page], per_entry=ROWS_IN_LIST)
         entries = [{**report_questions.entry_view(entry, previews[entry["entry_key"]]),
-                    "query_text": _json(entry.get("query"))} for entry in page]
+                    "position": entry["position"], "query_text": _json(entry.get("query"))} for entry in page]
         totals = store.question_totals(hunt_id)
         return hunt_page(request, "hunt_leads.html", u, h, "leads", entries=entries,
                          by_kind=store.entry_counts(hunt_id), locators=store.locator_count(hunt_id),
                          states=totals["states"], questions=totals["questions"], cost=totals["cost"],
                          label=report_questions.LEAD_BOARD_LABEL, order=report_questions.LEAD_BOARD_ORDER,
-                         strong_note=report_questions.STRONG_NOTE,
-                         next_url=(hunt_url(hunt_id, "/leads", after=page[-1]["sort_key"])
+                         strong_note=report_questions.STRONG_NOTE, ranked=ranked,
+                         next_url=(hunt_url(hunt_id, "/leads", after=page[-1]["position"])
                                    if len(rows) > LEAD_PAGE else ""),
                          first_url=hunt_url(hunt_id, "/leads") if after else "")
 
@@ -94,12 +110,13 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
                          locators_first=hunt_url(hunt_id, base) if after else "")
 
     @app.get("/hunts/{hunt_id}/questions", response_class=HTMLResponse)
-    def hunt_questions(request: Request, hunt_id: str, after: int = -1, state: str = ""):
-        """Coverage by question and source: every question run in the order the engine asked, paged."""
+    def hunt_questions(request: Request, hunt_id: str, after: int = -1, state: str = "", deferred_after: int = -1):
+        """Coverage by question and source: every question run in the order the engine asked, paged; and the
+        questions not assessed in this engine yet, paged."""
         u = need(request)
         h = question_hunt(hunt_id)
-        if len(state) > 64:
-            raise HTTPException(400, "Invalid state filter")
+        if len(state) > 64 or after < -1 or deferred_after < -1:
+            raise HTTPException(400, "Invalid state filter or page")
         rows = store.question_runs(hunt_id, after_seq=after, limit=QUESTION_PAGE + 1,
                                    states=(state,) if state else ())
         page = rows[:QUESTION_PAGE]
@@ -107,14 +124,40 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
         orient = (repo.latest_audit(hunt_id, ORIENT_ACTION) or {}).get("detail") or {}
         not_askable, not_askable_total = report_questions.not_askable_at_orient(orient)
         _undone, deferred_total = store.not_asked_split(hunt_id, UNDONE_REASON_PREFIXES)
+        deferred_rows = store.deferred_runs(hunt_id, UNDONE_REASON_PREFIXES, after_seq=deferred_after,
+                                            limit=DEFERRED_PAGE + 1)
+        deferred = deferred_rows[:DEFERRED_PAGE]
         return hunt_page(request, "hunt_questions.html", u, h, "leads", runs=page, totals=totals, state=state,
                          meaning=report_questions.COVERAGE_MEANING, not_run_note=report_questions.NOT_RUN_NOTE,
+                         state_counts=report_questions.state_counts({
+                             "states": totals["states"], "positive_only_zeros": store.reason_count(
+                                 hunt_id, "small", report_questions.POSITIVE_ONLY_PREFIX)}),
                          not_askable=[_json(item) for item in not_askable],
                          not_askable_total=not_askable_total,
-                         deferred=[report_questions.deferred_view(run) for run in store.deferred_runs(
-                             hunt_id, UNDONE_REASON_PREFIXES, limit=report_questions.MANIFEST_NOT_ASKABLE)],
+                         not_askable_more=report_questions.more_text(
+                             not_askable_total, len(not_askable), "are listed in the table above with state "
+                             "not_askable"),
+                         deferred=[report_questions.deferred_view(run) for run in deferred],
                          deferred_total=deferred_total, deferred_label=report_questions.NOT_ASSESSED_YET_LABEL,
-                         views=store.views(hunt_id, limit=report_questions.MANIFEST_VIEWS),
+                         deferred_next=(hunt_url(hunt_id, "/questions", after=after if after >= 0 else "",
+                                                 state=state, deferred_after=deferred[-1]["seq"]) + "#deferred"
+                                        if len(deferred_rows) > DEFERRED_PAGE else ""),
+                         view_total=store.view_count(hunt_id), views_url=hunt_url(hunt_id, "/views"),
                          next_url=(hunt_url(hunt_id, "/questions", after=page[-1]["seq"], state=state)
                                    if len(rows) > QUESTION_PAGE else ""),
                          first_url=hunt_url(hunt_id, "/questions", state=state) if after >= 0 else "")
+
+    @app.get("/hunts/{hunt_id}/views", response_class=HTMLResponse)
+    def hunt_views_page(request: Request, hunt_id: str, after: int = -1):
+        """The network views, a page at a time in the order the engine recorded them."""
+        u = need(request)
+        h = question_hunt(hunt_id)
+        if after < -1:
+            raise HTTPException(400, "Invalid page cursor")
+        rows = store.views(hunt_id, after_seq=after, limit=VIEW_PAGE + 1)
+        page = rows[:VIEW_PAGE]
+        return hunt_page(request, "hunt_views.html", u, h, "leads", views=page, view_total=store.view_count(hunt_id),
+                         label=report_questions.VIEWS_LABEL,
+                         next_url=(hunt_url(hunt_id, "/views", after=page[-1]["seq"])
+                                   if len(rows) > VIEW_PAGE else ""),
+                         first_url=hunt_url(hunt_id, "/views") if after >= 0 else "")

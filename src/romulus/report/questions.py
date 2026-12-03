@@ -14,6 +14,7 @@ import json
 from romulus.questions.pin import (
     NOT_ASSESSED_YET,
     ORIENT_ACTION,
+    POSITIVE_ONLY_PREFIX,
     STAGES_NOT_RUN,
     SUMMARY_ACTION,
     UNDONE_REASON_PREFIXES,
@@ -44,7 +45,9 @@ STRONG_NOTE = "a high or urgent finding needs the rule's judge, which this engin
 MENTION_NOTE = "a mention: the tool is named in text a record contains; it is not evidence that the tool ran"
 COVERAGE_MEANING = ("N counts documents matching the question in the window (documents, not events: a duplicate "
                     "shipper can count one event twice); U counts documents the question cannot judge. A question "
-                    "that is broad, unresolved, not askable or not asked is not a negative")
+                    "that is broad, unresolved, not askable or not asked is not a negative, and neither is a zero on "
+                    "a positive-only question (reason 'positive-only: a zero is not a negative': its rule matches "
+                    "text or a list and cannot prove an absence)")
 NOT_ASSESSED_YET_LABEL = ("Not assessed in this engine yet: questions the engine does not ask yet (they need pivot "
                           "questions or history, or their question is not written yet). Their behaviour was not "
                           "searched by this hunt; that is not a negative")
@@ -197,6 +200,8 @@ def question_coverage(repo, hunt_id: str) -> dict:
         "not_assessed_yet_total": deferred, "not_assessed_yet_label": NOT_ASSESSED_YET_LABEL,
         "not_asked_undone": undone,
         "meaning": COVERAGE_MEANING, "total": totals["questions"], "states": totals["states"],
+        # zeros on positive-only questions, counted apart from the states they ended in: not negatives
+        "positive_only_zeros": store.reason_count(hunt_id, "small", POSITIVE_ONLY_PREFIX),
         "families": totals["families"], "shown": len(runs), "stages_not_run": list(STAGES_NOT_RUN),
         "not_run_note": NOT_RUN_NOTE,
         "runs": [{"question_id": run["question_id"], "target": run["target"], "family": run["family"],
@@ -212,6 +217,7 @@ def network_views(repo, hunt_id: str) -> dict:
     views = store.views(hunt_id, limit=MANIFEST_VIEWS)
     return {
         "label": VIEWS_LABEL, "total": store.view_count(hunt_id), "shown": len(views),
+        "partial_total": store.partial_view_count(hunt_id),
         "views": [{"view_id": view["view_id"], "target": view["target"], "title": view["title"],
                    "partial": bool(view["partial"]), "rows_total": view["rows_total"],
                    "rows_shown": min(len(view["rows"] or []), MANIFEST_VIEW_ROWS),
@@ -232,6 +238,26 @@ def sections(repo, hunt_id: str) -> dict:
     """The manifest sections of a question hunt (JSON-safe)."""
     return plain({"lead_board": lead_board(repo, hunt_id), "question_coverage": question_coverage(repo, hunt_id),
                   "network_views": network_views(repo, hunt_id), "question_cost": question_cost(repo, hunt_id)})
+
+
+POSITIVE_ONLY_STATE = "small: positive-only zero (not a negative)"
+
+
+def state_counts(coverage: dict) -> list[tuple[str, int]]:
+    """Question runs per state as every renderer lists them, with positive-only zeros counted apart from `small`."""
+    states = dict(coverage.get("states") or {})
+    zeros = int(coverage.get("positive_only_zeros") or 0)
+    if zeros:
+        states["small"] = max(0, int(states.get("small", 0)) - zeros)
+        if not states["small"]:
+            states.pop("small")
+    rows = sorted(states.items())
+    return rows + ([(POSITIVE_ONLY_STATE, zeros)] if zeros else [])
+
+
+def more_text(total: int, shown: int, where: str) -> str:
+    """'' when everything is shown, else how many more there are and where."""
+    return f"{total - shown} more {where}" if total > shown else ""
 
 
 def partial_text(head: str, reasons: list[str], coverage: dict) -> str:
