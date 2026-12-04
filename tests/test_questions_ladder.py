@@ -567,6 +567,59 @@ def test_raising_a_minimum_of_one_leaves_the_entry_the_whole_question_and_not_co
     assert any("rows seen fewer than 2 times are not listed" in note for note in e.notes)
 
 
+def test_a_minimum_of_one_is_raised_only_after_rarity_had_its_turn():
+    # one fingerprint on five hosts and three fingerprints seen once on one host each: the rare ones are the answer;
+    # raising the minimum first would list the common fingerprint's busiest rows and leave the rare ones out
+    docs = []
+    for h in range(5):
+        docs += [flow(f"c{h}-{i}", T(i), source__ip=f"10.0.0.{h}", ja3="common") for i in range(6)]
+    docs += [flow(f"rare{k}", T(k), source__ip=f"10.0.1.{k}", ja3=f"rare-{k}") for k in range(3)]
+    q = question(min_count=1, ask={"exists": {"field": "ja3"}}, required_fields=["ja3"],
+                 stack_key=["ja3", "source.ip"], rarity_key=["ja3"])
+    _o, sink, es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.state == "refined:fleet_rarity" and r.n == 33
+    assert not any(s.get("step") == "min_count" for s in r.steps)
+    e = only_entry(sink)
+    assert e.kind == "answer" and e.complete and e.n == e.n_cited == 3
+    assert {row.key["ja3"] for row in e.rows} == {"rare-0", "rare-1", "rare-2"}
+    assert_reproduces(es, e)
+
+
+def test_a_minimum_of_one_is_still_raised_when_nothing_is_rare():
+    # every fingerprint is on many hosts, so rarity picks nothing and the last step lists the busiest rows
+    docs = []
+    for s in range(3):
+        docs += [flow(f"{s}-{i}", T(i), source__ip=f"10.0.0.{s}", ja3="common") for i in range(6)]
+    docs += [flow(f"once-{s}", T(s), source__ip=f"10.0.1.{s}", ja3="common") for s in range(6)]
+    q = question(min_count=1, ask={"exists": {"field": "ja3"}}, required_fields=["ja3"],
+                 stack_key=["ja3", "source.ip"], rarity_key=["ja3"])
+    _o, sink, _es, _ = run(docs, q)
+    r = sink.runs[0]
+    assert r.state == "refined:min_count" and r.n == 24
+    names = [s.get("step") for s in r.steps]
+    assert names.index("fleet_rarity:cross") < names.index("min_count")
+    e = only_entry(sink)
+    assert not e.complete and e.n == 24 and e.n_cited == 18
+
+
+def test_rows_without_a_query_stay_explained_when_a_minimum_of_one_is_raised(monkeypatch):
+    monkeypatch.setattr(L, "ROW_QUERY_CHARS", 10)       # every members query is long: the answer's rows carry none
+    docs = []
+    for s in range(3):
+        docs += [flow(f"{s}-{i}", T(i), source__ip=f"10.0.0.{s}") for i in range(6)]
+    docs += [flow(f"once-{s}", T(s), source__ip=f"10.0.1.{s}") for s in range(6)]
+    _o, sink, es, _ = run(docs, question(min_count=1, judgment=True))
+    e = only_entry(sink)
+    reader = Reader(es, budget.HuntBudget())
+    assert not e.complete and e.n == 24 == reader.count(None, IDX, e.query)
+    assert e.rows and all(row.query is None for row in e.rows)
+    assert L.NOTE_ROW_RECOUNT in e.notes and L.NOTE_SELECTED_ONLY not in e.notes
+    for row in e.rows:      # what the note says holds: the entry's query and the row's key values give its count
+        again = {"bool": {"filter": [e.query, *[{"term": {k: v}} for k, v in row.key.items()]]}}
+        assert reader.count(None, IDX, again) == row.count == 6
+
+
 def test_a_broad_entry_shows_the_questions_own_rows_not_a_coarser_key_of_them():
     # eight hosts with three records each: too many rows and records for an answer at any step, so the entry is
     # broad; its rows are the hosts (the question's own key, read whole), not the one dataset they share

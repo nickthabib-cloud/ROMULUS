@@ -803,7 +803,10 @@ class Ladder:
 
         steps = [(f"coarser_keys[{i}]", "refined:coarser_keys", (lambda i=i, ck=ck: coarser(i, ck)))
                  for i, ck in enumerate(v.coarser_keys)]
-        if mc is not None:
+        # raising a minimum of one is no threshold of the rule: it lists the busiest rows, so it is the last resort,
+        # after the steps that pick what is new or rare
+        floor_of_one = (p.question.min_count or 0) <= 1
+        if mc is not None and not floor_of_one:
             steps.append(("min_count", "refined:min_count", doubling))
         if v.history_key:
             if p.history is not None:
@@ -812,6 +815,8 @@ class Ladder:
                 o.steps.append({"step": "exclude_known", "skipped": "no history before the window"})
         if v.rarity_key:
             steps.append(("fleet_rarity", "refined:fleet_rarity", rarity))
+        if mc is not None and floor_of_one:
+            steps.append(("min_count", "refined:min_count", doubling))
         stop = None
         for name, done_state, fn in steps:
             try:
@@ -824,14 +829,18 @@ class Ladder:
                 continue
             if st == "done":
                 finish(done_state, hits)
-                if name == "min_count" and (p.question.min_count or 0) <= 1 and o.kind == "answer":
+                if name == "min_count" and floor_of_one and o.kind == "answer":
                     # a minimum of one is no volume threshold, so the rows left out by raising it (a tool named once
                     # on one host) are matches like the rest: the entry is the whole question, with the records of
                     # the rows it lists cited, and is not complete
                     raised = next((x.get("min_count") for x in reversed(o.steps) if x.get("step") == "min_count"),
                                   None)
                     o.complete, o.answer_n, o.query = False, None, base
+                    # a row without a query of its own still re-counts with the whole question and its key values
+                    # when the page the minimum was raised on is keyed inside the question's own key
                     o.notes[:] = [n for n in o.notes if n not in (NOTE_ROW_RECOUNT, NOTE_SELECTED_ONLY)]
+                    if set(fit_pages[0][1]) <= set(keys) and any(r.query is None for r in o.rows):
+                        o.notes.append(NOTE_ROW_RECOUNT)
                     o.notes.append(f"rows seen fewer than {raised} times are not listed and their records are not "
                                    f"cited; the entry's query is the whole question")
                 return
