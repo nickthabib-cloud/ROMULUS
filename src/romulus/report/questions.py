@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 
+from romulus.questions.board import KIND_TIER, STRONG_TIER
 from romulus.questions.pin import (
     NOT_ASSESSED_YET,
     ORIENT_ACTION,
@@ -34,6 +35,12 @@ MANIFEST_QUESTION_RUNS = 5_000
 MANIFEST_NOT_ASKABLE = 1_000
 MANIFEST_VIEWS = 100
 MANIFEST_VIEW_ROWS = 20
+# The rank tiers a cut list always holds the first entries of, however many entries rank above them: the answers
+# of strong questions and the mentions of offensive or dual-use tools. The top tier (indicator and alert entries)
+# grows with the hunt, one entry per signature and source, so a plain cut at the top of the board can leave every
+# strong answer and every mention out of a report. Each of these tiers is kept one slot in FLOOR_SHARE of a list.
+FLOOR_TIERS = {STRONG_TIER: "strong", KIND_TIER["mention"]: "mention"}
+FLOOR_SHARE = 8
 
 LEAD_BOARD_LABEL = ("Lead board: every hit of the question engine as a list entry, ranked. An entry is a question's "
                     "answer with exact counts, rows, exemplars and the query that reproduces it; it is a lead to "
@@ -121,10 +128,75 @@ def row_view(row: dict, *, exemplars: int | None = None, fields: int | None = No
             "exemplars_total": len(all_exemplars)}
 
 
+def sort_tier(sort_key) -> int | None:
+    """The rank tier a stored entry's sort key leads with (None when it has none)."""
+    head = str(sort_key or "")[:2]
+    return int(head) if head.isdigit() else None
+
+
+def tier_floor(limit: int) -> int:
+    """The slots a list of `limit` entries keeps for each floored tier (none when the list is too short to share)."""
+    return max(0, limit) // FLOOR_SHARE
+
+
+def pick_entries(entries: list[dict], limit: int, *, tier=lambda entry: entry.get("tier")) -> list[dict]:
+    """At most `limit` of `entries` (given in board order), still in board order: the first `tier_floor(limit)`
+    entries of each floored tier, and in the other slots the entries from the top of the board. A floor slot no
+    entry fills goes back to the top of the board; entries without a tier are cut as the plain top. One pick for
+    the manifest, the Markdown details and the executive list, so none of them is all one tier while another tier
+    has entries."""
+    if limit <= 0:
+        return []
+    if len(entries) <= limit:
+        return list(entries)
+    floor, kept, taken = tier_floor(limit), set(), dict.fromkeys(FLOOR_TIERS, 0)
+    if floor:
+        for index, entry in enumerate(entries):
+            entry_tier = tier(entry)
+            if entry_tier in taken and taken[entry_tier] < floor:
+                taken[entry_tier] += 1
+                kept.add(index)
+    free = limit - len(kept)
+    for index in range(len(entries)):
+        if free <= 0:
+            break
+        if index not in kept:
+            kept.add(index)
+            free -= 1
+    return [entries[index] for index in sorted(kept)]
+
+
+def pick_text(board: dict, shown: list[dict]) -> str:
+    """'' when `shown` are the board's first entries. Otherwise what they are, so no reader takes the list for the
+    top of the board: how many lead the board, why the others are listed, and how many of each kind are listed of
+    how many the board holds."""
+    carried = board.get("entries") or []
+    leading = 0
+    for entry, other in zip(shown, carried, strict=False):
+        if entry.get("key") != other.get("key"):
+            break
+        leading += 1
+    # the carried entries are themselves the board's first only up to `leading` (a manifest without it was a plain cut)
+    leading = min(leading, int((board.get("floor") or {}).get("leading", len(carried))))
+    if leading == len(shown):
+        return ""
+    listed: dict = {}
+    for entry in shown:
+        listed[entry.get("kind")] = listed.get(entry.get("kind"), 0) + 1
+    kinds = ", ".join(f"{KIND_LABELS.get(kind, kind)} {listed.get(kind, 0)} of {total}"
+                      for kind, total in (board.get("by_kind") or {}).items())
+    strong = sum(1 for entry in shown if entry.get("tier") == STRONG_TIER)
+    strong_total = ((board.get("floor") or {}).get("totals") or {}).get("strong", strong)
+    return (f"the board's first {leading} in rank order, then the first entries of strong questions and the first "
+            f"mentions, which the entries ranked above them would otherwise leave out ({kinds}; entries of strong "
+            f"questions {strong} of {strong_total})")
+
+
 def entry_view(entry: dict, rows: list[dict], *, locators: int | None = None) -> dict:
     entities = {kind: list(values)[:MANIFEST_ENTITY_VALUES] for kind, values in (entry.get("entities") or {}).items()}
     return {
-        "rank": entry.get("rank"), "key": entry["entry_key"], "kind": entry["kind"], "kind_label": kind_label(entry),
+        "rank": entry.get("rank"), "tier": sort_tier(entry.get("sort_key")),
+        "key": entry["entry_key"], "kind": entry["kind"], "kind_label": kind_label(entry),
         "title": entry["title"], "question_id": entry["question_id"], "rule_ids": entry.get("rule_ids") or [],
         "target": entry["target"], "strong": bool(entry.get("strong")), "lane": entry.get("lane"),
         "severity": entry.get("severity"), "n": entry.get("n"), "n_cited": entry.get("n_cited"),
@@ -151,14 +223,31 @@ def rule_coverage_stand_in(hunt_manifest: dict) -> dict:
 
 
 def lead_board(repo, hunt_id: str) -> dict:
+    """The board as the manifest carries it: at most MANIFEST_ENTRIES entries in rank order (the top of the board,
+    and the first entries of each floored tier when the top alone would leave them out), with every total."""
     store = LeadStore(repo.engine)
-    entries = store.entries(hunt_id, limit=MANIFEST_ENTRIES)
+    top = store.entries(hunt_id, limit=MANIFEST_ENTRIES)
+    floor = tier_floor(MANIFEST_ENTRIES)
+    # candidates: the top of the board and the head of each floored tier (three bounded reads), in board order
+    found = {entry["entry_key"]: entry for entry in top}
+    for tier in FLOOR_TIERS if floor else ():
+        for entry in store.tier_entries(hunt_id, tier, limit=floor):
+            found.setdefault(entry["entry_key"], entry)
+    entries = pick_entries(sorted(found.values(), key=lambda entry: entry["sort_key"]), MANIFEST_ENTRIES,
+                           tier=lambda entry: sort_tier(entry.get("sort_key")))
+    leading = 0                                     # how many of the carried entries are the board's first ones
+    for entry, first in zip(entries, top, strict=False):
+        if entry["entry_key"] != first["entry_key"]:
+            break
+        leading += 1
     keys = [entry["entry_key"] for entry in entries]
     rows = store.rows_for(hunt_id, keys, per_entry=MANIFEST_ROWS)
     by_kind = store.entry_counts(hunt_id)
     return {
         "label": LEAD_BOARD_LABEL, "order": LEAD_BOARD_ORDER, "total": sum(by_kind.values()), "by_kind": by_kind,
         "locators": store.locator_count(hunt_id), "shown": len(entries),
+        "floor": {"per_tier": floor, "leading": leading,
+                  "totals": {name: store.tier_count(hunt_id, tier) for tier, name in FLOOR_TIERS.items()}},
         "limits": {"entries": MANIFEST_ENTRIES, "rows_per_entry": MANIFEST_ROWS,
                    "exemplars_per_row": MANIFEST_EXEMPLARS, "fields_per_exemplar": MANIFEST_EXEMPLAR_FIELDS,
                    "field_chars": MANIFEST_FIELD_CHARS},

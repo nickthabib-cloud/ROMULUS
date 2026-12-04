@@ -11,6 +11,7 @@ import json
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
+from romulus.questions.board import KIND_TIER, STRONG_TIER
 from romulus.questions.pin import ORIENT_ACTION, UNDONE_REASON_PREFIXES, is_question_hunt
 from romulus.report import questions as report_questions
 from romulus.store.leads import LeadStore
@@ -35,6 +36,8 @@ TOP_LEADS = 10                  # board entries the overview of a question hunt 
 # how a lead page's number is read: "" as a rank, BY_ARRIVAL as the order the entry arrived in (a number every
 # stored entry has, so an entry of a board that was never ranked can still be opened)
 BY_ARRIVAL = "arrival"
+# the rank tiers the Leads page links to the start of
+JUMP_TIERS = ((STRONG_TIER, "first entry of a strong question"), (KIND_TIER["mention"], "first mention"))
 
 
 def top_leads(repo, hunt: dict) -> list[dict] | None:
@@ -87,7 +90,14 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
                     "position": entry["position"], "by": "" if ranked else BY_ARRIVAL,
                     "query_text": _json(entry.get("query"))} for entry in page]
         totals = store.question_totals(hunt_id)
-        return hunt_page(request, "hunt_leads.html", u, h, "leads", entries=entries,
+        # a ranked board's top tier can run to many pages: one bounded read each finds where the entries of strong
+        # questions and the mentions start, so the page links straight to them
+        jumps = []
+        for tier, what in JUMP_TIERS if ranked else ():
+            first = store.tier_entries(hunt_id, tier, limit=1)
+            if first and first[0]["rank"]:
+                jumps.append((what, first[0]["rank"], hunt_url(hunt_id, "/leads", after=first[0]["rank"] - 1)))
+        return hunt_page(request, "hunt_leads.html", u, h, "leads", entries=entries, jumps=jumps,
                          by_kind=store.entry_counts(hunt_id), locators=store.locator_count(hunt_id),
                          states=totals["states"], questions=totals["questions"], cost=totals["cost"],
                          label=report_questions.LEAD_BOARD_LABEL, order=report_questions.LEAD_BOARD_ORDER,

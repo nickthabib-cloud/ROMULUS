@@ -9,6 +9,7 @@
   <span>{{ by_kind.values() | sum }} entr{{ 'y' if by_kind.values() | sum == 1 else 'ies' }}{% for kind, n in by_kind.items() %} · {{ kind }} <b>{{ n }}</b>{% endfor %} · {{ locators }} cited-record locator(s)</span>
   <span class="end"><a href="{{ head.hunt_url(h.id, '/questions') }}">Question coverage: {{ questions }} run(s){% for state, n in states.items() %} · {{ state }} {{ n }}{% endfor %}</a></span>
 </div>
+{% if jumps %}<p class="small">Jump to the {% for what, rank, href in jumps %}<a href="{{ href }}">{{ what }} (rank {{ rank }})</a>{% if not loop.last %} · {% endif %}{% endfor %}. Entries of strong questions and mentions rank after every indicator and alert entry.</p>{% endif %}
 <div class="table-wrap"><table class="grid">
 <thead><tr><th class="n">{{ 'Rank' if ranked or not entries else 'Arrival' }}</th><th>Entry</th><th>Question and source</th><th class="n">N</th><th class="n">Cited</th><th class="n">Hosts</th><th>First seen (UTC)</th><th>Top rows</th></tr></thead>
 <tbody>

@@ -215,6 +215,27 @@ class LeadStore:
             return [_row(row) for row in c.execute(select(e).where(e.c.hunt_id == hunt_id)
                                                    .order_by(e.c.sort_key).limit(limit)).mappings()]
 
+    @staticmethod
+    def _in_tier(tier: int):
+        # the sort key leads with the two-digit rank tier, so one tier is one range of the sort index
+        e = t.lead_entry
+        return e.c.sort_key >= f"{tier:02d}|", e.c.sort_key < f"{tier + 1:02d}|"
+
+    def tier_entries(self, hunt_id: str, tier: int, *, limit: int = 50) -> list[dict]:
+        """The first `limit` entries of one rank tier, in board order: a bounded range read through the sort
+        index, whatever number of entries rank above the tier."""
+        e = t.lead_entry
+        with self.engine.connect() as c:
+            return [_row(row) for row in c.execute(select(e).where(e.c.hunt_id == hunt_id, *self._in_tier(tier))
+                                                   .order_by(e.c.sort_key).limit(limit)).mappings()]
+
+    def tier_count(self, hunt_id: str, tier: int) -> int:
+        """Entries in one rank tier."""
+        e = t.lead_entry
+        with self.engine.connect() as c:
+            return int(c.execute(select(func.count()).select_from(e).where(
+                e.c.hunt_id == hunt_id, *self._in_tier(tier))).scalar_one())
+
     def ranked(self, hunt_id: str) -> bool:
         """Whether every entry of the board has its rank (the run finished ranking them). A board with any entry
         still unranked (a run writing, or ranking stopped part way) is paged in arrival order, so no entry hides."""

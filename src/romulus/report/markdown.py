@@ -13,6 +13,8 @@ from romulus.report.questions import more_text as question_more
 from romulus.report.questions import non_answer_text as question_non_answer_text
 from romulus.report.questions import outcome_text as question_outcome_text
 from romulus.report.questions import partial_text as question_partial_text
+from romulus.report.questions import pick_entries as question_pick_entries
+from romulus.report.questions import pick_text as question_pick_text
 from romulus.report.questions import state_counts as question_state_counts
 
 BANNER = "UNCLASSIFIED // FOR TRAINING USE"
@@ -847,14 +849,19 @@ def _lead_board_section(m: dict) -> list[str]:
     board = m.get("lead_board")
     if board is None:
         return []
+    entries = board.get("entries") or []
+    # the carried entries are the top of the board unless a floor kept strong answers or mentions ranked below it
+    carried = question_pick_text(board, entries)
     out = ["## Lead board", "", cell(board["label"]) + ".", "", f"Order: {cell(board['order'])}.", "",
            (f"{board['total']} entr{'y' if board['total'] == 1 else 'ies'} "
             f"({cell(', '.join(f'{kind} {n}' for kind, n in (board.get('by_kind') or {}).items()) or 'none')}), "
-            f"{board['locators']} cited-record locator(s). The JSON manifest carries the top {board['shown']} "
-            f"with at most {board['limits']['rows_per_entry']} rows each; the web Leads tab shows every entry, row, "
-            "exemplar and locator."), "",
+            f"{board['locators']} cited-record locator(s). The JSON manifest carries "
+            + (f"{board['shown']} of them with at most {board['limits']['rows_per_entry']} rows each: "
+               f"{cell(carried)}. The web Leads tab" if carried else
+               f"the top {board['shown']} with at most {board['limits']['rows_per_entry']} rows each; the web Leads "
+               "tab")
+            + " shows every entry, row, exemplar and locator."), "",
            f"Strong entries: {cell(board['strong_note'])}.", ""]
-    entries = board.get("entries") or []
     if not entries:
         return out + ["No lead entry was kept. Questions not answered are listed under Question coverage.", ""]
     out += ["| Rank | Kind | Entry | Question | Source | N | Cited | Complete | Hosts | First seen (UTC) |",
@@ -866,7 +873,10 @@ def _lead_board_section(m: dict) -> list[str]:
                    f"{'yes' if entry['complete'] else 'no'} | {entry['hosts'] if entry['hosts'] is not None else '-'} | "
                    f"{cell(display_time(entry['first_seen']) or 'not recorded')} |")
     out.append("")
-    for entry in entries[:MARKDOWN_LEAD_DETAILS]:
+    detailed = question_pick_entries(entries, MARKDOWN_LEAD_DETAILS)
+    if len(entries) > len(detailed) and (which := question_pick_text(board, detailed)):
+        out += [f"_The {len(detailed)} entries detailed below are {cell(which)}._", ""]
+    for entry in detailed:
         out += [f"### Lead {entry.get('rank') or '-'}: {esc(entry['title'])}", "",
                 (f"- Kind: {cell(entry['kind_label'])}; lane {cell(entry['lane'])}; severity "
                  f"{cell(entry['severity'])}{'; strong question' if entry['strong'] else ''}"),

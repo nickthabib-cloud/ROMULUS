@@ -56,6 +56,8 @@ from romulus.report.mentions import coverage_lines, snippet
 from romulus.report.ooxml import LANE_COLORS, MUTED_COLOR, cell, paragraph, run
 from romulus.report.questions import non_answer_text as question_non_answer_text
 from romulus.report.questions import non_answer_total as question_non_answer_total
+from romulus.report.questions import pick_entries as question_pick_entries
+from romulus.report.questions import pick_text as question_pick_text
 from romulus.report.questions import state_counts as question_state_counts
 
 _WORD = ooxml.W_NS
@@ -229,6 +231,16 @@ def _title_page(body: _Body, m: dict, technical_name: str) -> None:
            "citations and the full coverage tables.", style="Muted")
 
 
+def _board_mentions(board: dict | None) -> str:
+    """The bottom line's mentions value when the mention sweep kept none. A question hunt asks mention questions
+    instead, and their hits are entries on its lead board: the row says so and counts them."""
+    if board is None:
+        return "not part of this report"
+    count = int((board.get("by_kind") or {}).get("mention", 0))
+    return (f"{count} mention entr{'y' if count == 1 else 'ies'} on the lead board; the mention sweep did not run "
+            "for this hunt (Question coverage lists the mention questions asked)")
+
+
 def _bottom_line(body: _Body, m: dict, technical_name: str, sections, plan: dict) -> None:
     body.heading("Bottom line up front", page_break=True)
     body.p(outcome_sentence(m), style="Callout")
@@ -249,7 +261,7 @@ def _bottom_line(body: _Body, m: dict, technical_name: str, sections, plan: dict
               f"{counts['incidents']} ({multi_step} with more than one finding)"],
              ["Mentions kept (text records contain, not findings)",
               f"{mentions['total']} ({mentions.get('status_text') or mentions.get('status')})" if mentions
-              else "not part of this report"]]
+              else _board_mentions(m.get("lead_board"))]]
     if (questions := m.get("question_coverage")) is not None:
         # a question hunt records no rule cells, so partitions searched in part and rows no rule read are not
         # what it left unexamined: the question runs that are not negatives are
@@ -720,10 +732,14 @@ def _lead_board(body: _Body, m: dict, technical_name: str) -> None:
     body.heading("Lead board")
     body.p(f"{board['label']}.", style="Muted")
     entries = board.get("entries") or []
-    shown = entries[:EXECUTIVE_LEADS]
+    # the same pick as the manifest's: strong answers and mentions are listed even when alerts alone fill the list
+    shown = question_pick_entries(entries, EXECUTIVE_LEADS)
     kinds = ", ".join(f"{kind} {count}" for kind, count in (board.get("by_kind") or {}).items()) or "none"
+    which = question_pick_text(board, shown)
     body.p(f"{board['total']} lead entr{'y' if board['total'] == 1 else 'ies'} ({kinds}); {len(shown)} listed here "
-           f"in rank order ({board['order']}). {technical_name} details the top entries with their rows, exemplars "
+           f"in rank order ({board['order']})"
+           + (f"; these are not the board's first {len(shown)}: {which}" if which else "")
+           + f". {technical_name} details the top entries with their rows, exemplars "
            "and reproducing queries; the web Leads tab shows every entry.")
     body.p(f"Strong entries: {board['strong_note']}. A mention names a tool in text a record contains; it is not "
            "evidence that the tool ran. A broad entry is unresolved for negatives.", style="Muted")
