@@ -87,6 +87,9 @@ def test_a_board_left_unranked_by_a_failed_run_opens_every_entry_with_all_its_ro
     assert client.get("/hunts/q-failed/leads/1").status_code == 404
     assert client.get("/hunts/q-failed/leads/6?by=arrival").status_code == 404
     assert client.get("/hunts/q-failed/leads/0?by=arrival").status_code == 404
+    # a number no store column can hold names no entry: refused as not found, in either reading
+    assert client.get(f"/hunts/q-failed/leads/{10 ** 30}?by=arrival").status_code == 404
+    assert client.get(f"/hunts/q-failed/leads/{10 ** 30}").status_code == 404
     # the marker is one of a fixed set
     assert client.get("/hunts/q-failed/leads/1?by=rank").status_code == 400
     assert client.get("/hunts/q-failed/leads/1?by=" + "a" * 5000).status_code == 400

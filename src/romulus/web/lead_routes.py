@@ -35,6 +35,7 @@ TOP_LEADS = 10                  # board entries the overview of a question hunt 
 # how a lead page's number is read: "" as a rank, BY_ARRIVAL as the order the entry arrived in (a number every
 # stored entry has, so an entry of a board that was never ranked can still be opened)
 BY_ARRIVAL = "arrival"
+MAX_LEAD_NUMBER = 10 ** 12      # far past any board; a larger number names no entry and is not handed to the store
 # the rank tiers the Leads page links to the start of
 JUMP_TIERS = ((report_questions.STRONG_TIER, "first entry of a strong question"),
               (report_questions.MENTION_TIER, "first mention"))
@@ -119,6 +120,8 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
             raise HTTPException(400, "Invalid lead number kind")
         if rows_page < 1 or len(loc_index) > CURSOR_CHARS or len(loc_doc) > CURSOR_CHARS:
             raise HTTPException(400, "Invalid page")
+        if not 0 < rank <= MAX_LEAD_NUMBER:
+            raise HTTPException(404)
         entry = store.entry(hunt_id, seq=rank - 1) if by else store.entry(hunt_id, rank=rank)
         if entry is None:
             raise HTTPException(404)
