@@ -50,13 +50,13 @@
     {# a question hunt: its hits are lead entries, not findings; untrusted titles are autoescaped #}
     <section class="panel">
       <div class="panel-head"><h2>Top lead entries</h2>
-        <span class="help small">lead board order; leads to investigate, not judged findings</span>
+        <span class="help small">{% if top_leads and top_leads[0].by %}not ranked: the order they arrived in{% else %}lead board order{% endif %}; leads to investigate, not judged findings</span>
         <div class="end">{% if head.leads > top_leads | length %}{{ head.leads - top_leads | length }} more · {% endif %}<a href="{{ url(h.id, '/leads') }}">All lead entries →</a></div></div>
       <div class="table-wrap"><table class="grid">
-        <thead><tr><th class="n">Rank</th><th>Kind</th><th>Entry</th><th>Source</th><th class="n">N</th></tr></thead>
+        <thead><tr><th class="n">{% if top_leads and top_leads[0].by %}Arrival{% else %}Rank{% endif %}</th><th>Kind</th><th>Entry</th><th>Source</th><th class="n">N</th></tr></thead>
         <tbody>
         {% for e in top_leads %}
-        <tr><td class="n">{% if e.rank %}<a href="{{ url(h.id, '/leads/' ~ e.rank) }}">{{ e.rank }}</a>{% else %}{{ e.position }}{% endif %}</td>
+        <tr><td class="n"><a href="{{ url(h.id, '/leads/' ~ e.position, by=e.by) }}">{{ e.position }}</a></td>
           <td><span class="chip">{{ e.kind_label }}</span>{% if e.strong %} <span class="chip">strong</span>{% endif %}</td>
           <td class="claim-cell">{{ e.title }}<div class="mono small help">{{ e.question_id }}</div></td>
           <td class="mono small">{{ e.target }}</td><td class="n">{{ e.n }}</td></tr>

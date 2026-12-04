@@ -4,18 +4,18 @@
 {# The lead board of a question hunt. Titles, row keys, entities and queries carry telemetry: untrusted text, shown
    escaped (autoescape) and in pre blocks, never as markup. #}
 <p class="help small">{{ label }}. Order: {{ order }}. Strong entries: {{ strong_note }}. A mention names a tool in text a record contains; it is not evidence that the tool ran. A broad entry is unresolved for negatives.</p>
-{% if not ranked and entries %}<p class="notice warn">The run is still writing this board: entries are listed in the order they arrived and are ranked when the run finishes.</p>{% endif %}
+{% if not ranked and entries %}<p class="notice warn">{% if h.execution_state == 'running' %}The run is still writing this board: entries are listed in the order they arrived and are ranked when the run finishes.{% else %}This board is not ranked: the hunt is {{ h.execution_state }}, and its run stopped before it ranked the entries. They are listed in the order they arrived.{% if h.execution_state in ('partial', 'failed') %} A resume asks every question again and ranks them.{% endif %}{% endif %} Each entry opens by the number it arrived under.</p>{% endif %}
 <div class="toolbar">
   <span>{{ by_kind.values() | sum }} entr{{ 'y' if by_kind.values() | sum == 1 else 'ies' }}{% for kind, n in by_kind.items() %} · {{ kind }} <b>{{ n }}</b>{% endfor %} · {{ locators }} cited-record locator(s)</span>
   <span class="end"><a href="{{ head.hunt_url(h.id, '/questions') }}">Question coverage: {{ questions }} run(s){% for state, n in states.items() %} · {{ state }} {{ n }}{% endfor %}</a></span>
 </div>
 <div class="table-wrap"><table class="grid">
-<thead><tr><th class="n">Rank</th><th>Entry</th><th>Question and source</th><th class="n">N</th><th class="n">Cited</th><th class="n">Hosts</th><th>First seen (UTC)</th><th>Top rows</th></tr></thead>
+<thead><tr><th class="n">{{ 'Rank' if ranked or not entries else 'Arrival' }}</th><th>Entry</th><th>Question and source</th><th class="n">N</th><th class="n">Cited</th><th class="n">Hosts</th><th>First seen (UTC)</th><th>Top rows</th></tr></thead>
 <tbody>
 {% for e in entries %}
 <tr>
-<td class="n">{% if e.rank %}<a href="{{ head.hunt_url(h.id, '/leads/' ~ e.rank) }}">{{ e.rank }}</a>{% else %}<span title="not ranked yet: arrival order">{{ e.position }}</span>{% endif %}</td>
-<td><span class="chip">{{ e.kind_label }}</span>{% if e.strong %} <span class="chip">strong</span>{% endif %}<br>{% if e.rank %}<a href="{{ head.hunt_url(h.id, '/leads/' ~ e.rank) }}">{{ e.title }}</a>{% else %}{{ e.title }}{% endif %}
+<td class="n"><a href="{{ head.hunt_url(h.id, '/leads/' ~ e.position, by=e.by) }}"{% if e.by %} title="not ranked: the number it arrived under"{% endif %}>{{ e.position }}</a></td>
+<td><span class="chip">{{ e.kind_label }}</span>{% if e.strong %} <span class="chip">strong</span>{% endif %}<br><a href="{{ head.hunt_url(h.id, '/leads/' ~ e.position, by=e.by) }}">{{ e.title }}</a>
 {% for note in e.notes %}<br><span class="small">{{ note }}</span>{% endfor %}
 {% if not e.complete %}<br><span class="small">Not complete: members exist beyond the cited ones.</span>{% endif %}</td>
 <td><span class="mono small">{{ e.question_id }}</span><br><span class="mono small">{{ e.target }}</span></td>

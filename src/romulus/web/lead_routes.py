@@ -32,14 +32,18 @@ def _json(value) -> str:
 
 
 TOP_LEADS = 10                  # board entries the overview of a question hunt shows
+# how a lead page's number is read: "" as a rank, BY_ARRIVAL as the order the entry arrived in (a number every
+# stored entry has, so an entry of a board that was never ranked can still be opened)
+BY_ARRIVAL = "arrival"
 
 
 def top_leads(repo, hunt: dict) -> list[dict] | None:
     """The overview's first board entries of a question hunt (None for any other hunt)."""
     if not is_question_hunt(hunt):
         return None
-    rows, _ranked = LeadStore(repo.engine).entry_page(hunt["id"], limit=TOP_LEADS)
-    return [{**report_questions.entry_view(row, []), "position": row["position"]} for row in rows]
+    rows, ranked = LeadStore(repo.engine).entry_page(hunt["id"], limit=TOP_LEADS)
+    return [{**report_questions.entry_view(row, []), "position": row["position"],
+             "by": "" if ranked else BY_ARRIVAL} for row in rows]
 
 
 def question_coverage_counts(repo, hunt: dict) -> dict | None:
@@ -74,8 +78,9 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
 
     @app.get("/hunts/{hunt_id}/leads", response_class=HTMLResponse)
     def hunt_leads(request: Request, hunt_id: str, after: int = 0):
-        """The lead board in rank order (in arrival order while a run is still writing it), a page at a time, each
-        entry with its first rows. `after` is the last position of the previous page."""
+        """The lead board in rank order (in arrival order while it is not ranked: a run still writing it, or one
+        that stopped before ranking), a page at a time, each entry with its first rows and a link that opens it.
+        `after` is the last position of the previous page."""
         u = need(request)
         h = question_hunt(hunt_id)
         if after < 0:
@@ -84,7 +89,8 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
         page = rows[:LEAD_PAGE]
         previews = store.rows_for(hunt_id, [entry["entry_key"] for entry in page], per_entry=ROWS_IN_LIST)
         entries = [{**report_questions.entry_view(entry, previews[entry["entry_key"]]),
-                    "position": entry["position"], "query_text": _json(entry.get("query"))} for entry in page]
+                    "position": entry["position"], "by": "" if ranked else BY_ARRIVAL,
+                    "query_text": _json(entry.get("query"))} for entry in page]
         totals = store.question_totals(hunt_id)
         return hunt_page(request, "hunt_leads.html", u, h, "leads", entries=entries,
                          by_kind=store.entry_counts(hunt_id), locators=store.locator_count(hunt_id),
@@ -96,15 +102,19 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
                          first_url=hunt_url(hunt_id, "/leads") if after else "")
 
     @app.get("/hunts/{hunt_id}/leads/{rank}", response_class=HTMLResponse)
-    def hunt_lead(request: Request, hunt_id: str, rank: int, rows_page: int = 1, loc_index: str = "",
+    def hunt_lead(request: Request, hunt_id: str, rank: int, by: str = "", rows_page: int = 1, loc_index: str = "",
                   loc_doc: str = ""):
         """One entry: every row (paged) with every exemplar, the reproducing queries, entities, notes and the
-        cited-record locators (paged)."""
+        cited-record locators (paged). The number in the address is the entry's rank, or with `by=arrival` the
+        order it arrived in. The marker is explicit, so a link names the same entry before and after the board is
+        ranked, and an equal rank and arrival number are never confused."""
         u = need(request)
         h = question_hunt(hunt_id)
+        if by not in ("", BY_ARRIVAL):
+            raise HTTPException(400, "Invalid lead number kind")
         if rows_page < 1 or len(loc_index) > CURSOR_CHARS or len(loc_doc) > CURSOR_CHARS:
             raise HTTPException(400, "Invalid page")
-        entry = store.entry(hunt_id, rank=rank)
+        entry = store.entry(hunt_id, seq=rank - 1) if by else store.entry(hunt_id, rank=rank)
         if entry is None:
             raise HTTPException(404)
         key = entry["entry_key"]
@@ -120,15 +130,17 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
         base = f"/leads/{rank}"
         return hunt_page(request, "hunt_lead.html", u, h, "leads",
                          entry={**report_questions.entry_view(entry, []), "query_text": _json(entry.get("query"))},
-                         rows=rows, rows_total=len(all_rows),
-                         rows_prev=hunt_url(hunt_id, base, rows_page=rows_page - 1) if rows_page > 1 else "",
-                         rows_next=(hunt_url(hunt_id, base, rows_page=rows_page + 1)
+                         rows=rows, rows_total=len(all_rows), arrival=rank if by else None,
+                         rows_prev=(hunt_url(hunt_id, base, by=by, rows_page=rows_page - 1)
+                                    if rows_page > 1 else ""),
+                         rows_next=(hunt_url(hunt_id, base, by=by, rows_page=rows_page + 1)
                                     if start + ROW_PAGE < len(all_rows) else ""),
                          locators=locators, locator_total=store.locator_count(hunt_id, key),
-                         locators_next=(hunt_url(hunt_id, base, rows_page=rows_page if rows_page > 1 else "",
+                         locators_next=(hunt_url(hunt_id, base, by=by,
+                                                 rows_page=rows_page if rows_page > 1 else "",
                                                  loc_index=locators[-1]["doc_index"], loc_doc=locators[-1]["doc_id"])
                                         if len(located) > LOCATOR_PAGE else ""),
-                         locators_first=hunt_url(hunt_id, base) if after else "")
+                         locators_first=hunt_url(hunt_id, base, by=by) if after else "")
 
     @app.get("/hunts/{hunt_id}/questions", response_class=HTMLResponse)
     def hunt_questions(request: Request, hunt_id: str, after: int = -1, state: str = "", deferred_after: int = -1):

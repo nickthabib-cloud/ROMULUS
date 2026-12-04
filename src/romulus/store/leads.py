@@ -239,9 +239,17 @@ class LeadStore:
             row["position"] = row["rank"] if ranked else row["seq"] + 1
         return rows, ranked
 
-    def entry(self, hunt_id: str, *, rank: int | None = None, entry_key: str | None = None) -> dict | None:
+    def entry(self, hunt_id: str, *, rank: int | None = None, seq: int | None = None,
+              entry_key: str | None = None) -> dict | None:
+        """One entry of the hunt: by rank, by the order it arrived in (`seq`, from 0; set when the entry is stored,
+        so it finds an entry of a board that was never ranked), or by key. One indexed read."""
         e = t.lead_entry
-        condition = e.c.rank == rank if rank is not None else e.c.entry_key == entry_key
+        if rank is not None:
+            condition = e.c.rank == rank
+        elif seq is not None:
+            condition = e.c.seq == seq
+        else:
+            condition = e.c.entry_key == entry_key
         with self.engine.connect() as c:
             row = c.execute(select(e).where(e.c.hunt_id == hunt_id, condition)).mappings().first()
         return _row(row) if row is not None else None

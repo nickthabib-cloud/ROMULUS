@@ -1,11 +1,11 @@
 {% extends "hunt_base.html" %}
-{% block tab_title %}Lead {{ entry.rank }} · {% endblock %}
+{% block tab_title %}{% if entry.rank %}Lead {{ entry.rank }}{% else %}Lead entry, not ranked (arrival {{ arrival }}){% endif %} · {% endblock %}
 {% block tab %}
 {# One lead entry. Every key, exemplar field, entity and query is untrusted telemetry: shown escaped (autoescape),
    in pre blocks for values and queries, never as markup. #}
 <p class="small"><a href="{{ head.hunt_url(h.id, '/leads') }}">← Lead board</a></p>
 <section class="panel">
-  <div class="panel-head"><h2>Lead {{ entry.rank }}: {{ entry.title }}</h2></div>
+  <div class="panel-head"><h2>{% if entry.rank %}Lead {{ entry.rank }}{% else %}Lead entry, not ranked (arrival {{ arrival }}){% endif %}: {{ entry.title }}</h2></div>
   <div class="panel-body">
   <p><span class="chip">{{ entry.kind_label }}</span>{% if entry.strong %} <span class="chip">strong</span>{% endif %} lane {{ entry.lane }} · severity {{ entry.severity }}</p>
   <ul>
