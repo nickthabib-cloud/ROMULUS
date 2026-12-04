@@ -48,6 +48,7 @@ NOT_ASKABLE_SHOWN = 500
 # how a canary's result starts when it could not run (a timeout, a failed request, a refused read): the form is
 # neither proven nor failed
 UNREAD = "unread: "
+NO_KNOWN_VALUE = "the field's known value could not be read"
 _WORD = re.compile(r"[A-Za-z0-9]{3,}")
 
 
@@ -335,7 +336,7 @@ class Orienter:
         """No token was found in a text field. When the field's known value could not be read, that is no failed
         form: the canary could not run."""
         if unknown:
-            raise Unresolved(f"the field's known value could not be read ({unknown})")
+            raise Unresolved(f"{NO_KNOWN_VALUE} ({unknown})")
 
     def _wildcard_canary(self, s: SourceInfo, W: dict, f: str) -> str:
         if s.types(f) & TEXT_TYPES:
@@ -415,10 +416,12 @@ class Orienter:
                     bad.append(f"{kind} canary on {f}: {res}")
                 elif res.startswith(UNREAD):
                     unread.append(f"{kind} canary on {f} could not run: {res[len(UNREAD):]}")
-        if form_phrase_pass(s) and bad:
+        if form_phrase_pass(s) and (bad or unread):
             # a phrase canary is per source: when another text field of the source passes, a field whose own known
-            # token could not be derived is unverified, not failed
+            # token could not be derived (none was found, or its known value could not be read) is unverified, not
+            # failed. A phrase canary whose own count could not run is never dropped.
             bad = [b for b in bad if not (b.startswith("match_phrase") and b.endswith("no known token found"))]
+            unread = [u for u in unread if not (u.startswith("match_phrase") and NO_KNOWN_VALUE in u)]
         if v.required_fields:
             res = self.ignored_canary(s)
             if res.startswith("fail"):

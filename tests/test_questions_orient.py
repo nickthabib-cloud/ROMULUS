@@ -203,19 +203,32 @@ def test_a_source_without_records_in_the_window_is_not_unresolved():
 
 
 def test_a_text_field_whose_known_value_could_not_be_read_is_unread_only_when_no_token_is_found():
-    def source(message, fail=None):
-        docs = [{"_id": f"m{i}", "@timestamp": T(i), "message": message, "message.keyword": message}
+    from types import SimpleNamespace
+
+    def source(message, fail=None, **more):
+        docs = [{"_id": f"m{i}", "@timestamp": T(i), "message": message, "message.keyword": message, **more}
                 for i in range(3)]
-        es = FakeES({"h": docs}, text_fields=("message",), fail=fail)
+        es = FakeES({"h": docs}, text_fields=("message", "note"), fail=fail)
         o = Orienter(Reader(es, budget.HuntBudget()), es, *WINDOW)
         o.sources(["h"], {"h": contract("h", role="host", os_family="linux")})
         return o, o.o.sources["h"]
     twin_down = fault("message.keyword", TIMED_OUT, part="aggs")
+    phrase = SimpleNamespace(cls=None, ask={"match_phrase": {"message": "alpha"}}, required_fields=())
     o, s = source("alpha beta")
     assert o.canary(s, "match_phrase", "message") == "pass"           # found by the words of its keyword twin
     o, s = source("alpha beta", twin_down)
     assert o.canary(s, "match_phrase", "message") == "unread: the field's known value could not be read (timed out)"
     assert o.canary(s, "wildcard", "message").startswith("unread: ")
+    assert o.form_problems(s, phrase) == ([], [
+        "match_phrase canary on message could not run: the field's known value could not be read (timed out)"])
     o, s = source("session alpha", twin_down)                         # a common word is found without the twin
     assert o.canary(s, "match_phrase", "message") == "pass"
     assert o.canary(s, "wildcard", "message").startswith("pass")
+    # another text field of the source proves the phrase form: the field is unverified, as when no token is found
+    o, s = source("alpha beta", twin_down, note="session opened")
+    assert o.canary(s, "match_phrase", "note") == "pass"
+    assert o.form_problems(s, phrase) == ([], [])
+    # the phrase count itself could not run: never dropped
+    o, s = source("alpha beta", fault('"match_phrase": {"message"', TIMED_OUT), note="session opened")
+    assert o.canary(s, "match_phrase", "note") == "pass"
+    assert o.form_problems(s, phrase) == ([], ["match_phrase canary on message could not run: timed out"])
