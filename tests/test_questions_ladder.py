@@ -473,3 +473,51 @@ def test_rows_added_to_an_answer_make_it_the_whole_question_again():
     assert all(reader.count(None, "net-b", row.query) == row.count for row in e.rows)
     # 17 records are cited (the answer's 12 and the added row's 5) of the 29 the question matches on this sensor
     assert e.n_cited == 17 and e.n == 29 == reader.count(None, "net-b", e.query) and not e.complete
+
+
+def two_sensor_sweep(es):
+    q = question(**{**SWEEP, "strong": False, "min_count": 20})
+    hb = budget.HuntBudget()
+    lad = Ladder(Reader(es, hb), hb, *WINDOW)
+    outs = lad.run_question([Part(question=q, variant=q.variants[0], target=t, contract=contract(t),
+                                  host_field="source.ip", parts=2,
+                                  fields=("@timestamp", "source.ip", "destination.port")) for t in ("net-a", "net-b")])
+    sink = Sink()
+    for o in outs:
+        emit(o, sink, WINDOW)
+    return outs, sink
+
+
+def test_a_key_the_answer_already_holds_in_full_adds_nothing():
+    # sensor a judges one key by rows; sensor b's first selection is too large, and at the doubled threshold its
+    # answer is that same key with every record of it: nothing is added, and the answer stays complete
+    a = sweep_docs("10.0.0.5", 30)
+    b = [dict(d, _id=d["_id"] + "b") for d in sweep_docs("10.0.0.5", 20)]
+    for s in range(4):
+        b += sweep_docs(f"10.0.2.{s}", 10, port=22)
+    es = FakeES({"net-a": a, "net-b": b})
+    outs, sink = two_sensor_sweep(es)
+    assert [(o.state, o.kind) for o in outs] == [("rows_judged", "rows"), ("refined:min_count", "answer")]
+    e = next(x for x in sink.entries.values() if x.target == "net-b")
+    assert [(row.key["source.ip"], row.count) for row in e.rows] == [("10.0.0.5", 20)]
+    assert e.complete and e.n == e.n_cited == 20 == Reader(es, budget.HuntBudget()).count(None, "net-b", e.query)
+    assert not any("rows added" in note for note in e.notes)
+
+
+def test_an_answer_made_the_whole_question_again_drops_what_it_said_about_its_rows(monkeypatch):
+    monkeypatch.setattr(L, "ROW_QUERY_CHARS", 10)       # every members query is long: the answer's rows carry none
+    a = sweep_docs("10.0.0.5", 30)
+    b = [dict(d, _id=d["_id"] + "b") for d in sweep_docs("10.0.0.5", 5)] + sweep_docs("10.0.0.6", 12, port=22)
+    for s in range(3):
+        b += [dict(d, _id=f"f{s}-{i}", **{"destination.ip": "10.9.9.9"})
+              for i, d in enumerate(sweep_docs(f"10.0.3.{s}", 4, port=80))]
+    es = FakeES({"net-a": a, "net-b": b})
+    outs, sink = two_sensor_sweep(es)
+    assert [(o.state, o.kind) for o in outs] == [("rows_judged", "rows"), ("stack_selected", "answer")]
+    e = next(x for x in sink.entries.values() if x.target == "net-b")
+    reader = Reader(es, budget.HuntBudget())
+    assert e.n == 29 == reader.count(None, "net-b", e.query) and not e.complete
+    by_ip = {row.key["source.ip"]: row for row in e.rows}
+    assert by_ip["10.0.0.6"].query is None and reader.count(None, "net-b", by_ip["10.0.0.5"].query) == 5
+    assert L.NOTE_ROW_RECOUNT not in e.notes and L.NOTE_SELECTED_ONLY not in e.notes
+    assert L.NOTE_WHOLE_AGAIN in e.notes

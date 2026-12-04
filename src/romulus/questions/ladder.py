@@ -65,6 +65,13 @@ STRONG_NOTE = "a high or urgent finding needs the rule's judge, which this engin
 POSITIVE_ONLY_REASON = "positive-only: a zero is not a negative"
 ROW_FETCH_CHUNK = 100                   # row queries one record fetch ORs together
 ROW_QUERY_CHARS = 2_000                 # a members query longer than this is kept once, on the entry, not per row
+# what an answer says about the rows that carry no query of their own; both stop being true when rows from another
+# source make the entry the whole question again
+NOTE_ROW_RECOUNT = "a row re-counts with the entry's query and the row's key values"
+NOTE_SELECTED_ONLY = ("the entry's query is the whole question; its members are the selected rows only, "
+                      "so the rows carry no query of their own")
+NOTE_WHOLE_AGAIN = ("the entry's query is the whole question on this source; a row without a query of its own was "
+                    "counted inside the selection the answer made")
 ANSWER_STATES = ("small", "stack_selected", "refined:coarser_keys", "refined:min_count", "refined:exclude_known",
                  "refined:fleet_rarity", "rows_judged", "stream_complete", "stream_partial", "broad")
 LOCATOR_PAGE = 1_000
@@ -648,11 +655,10 @@ class Ladder:
                 o.query = o.members_query
                 exact = len(json.dumps(o.query, default=str)) <= ROW_QUERY_CHARS
                 if not exact:
-                    o.notes.append("a row re-counts with the entry's query and the row's key values")
+                    o.notes.append(NOTE_ROW_RECOUNT)
                 o.rows, total = self.rows_from_hits(p, hits, keys, o.query, exact=exact)
             else:
-                o.notes.append("the entry's query is the whole question; its members are the selected rows only, "
-                               "so the rows carry no query of their own")
+                o.notes.append(NOTE_SELECTED_ONLY)
                 o.rows, total = self.rows_from_hits(p, hits, keys, base, exact=False)
             o.rows_total = total if total > len(o.rows) else None
             o.state, o.kind = state, "answer"
@@ -895,6 +901,10 @@ class Ladder:
                 continue
             base = self._base(p)
             added = 0
+            # an answer's own rows, by stack key: a key whose row already holds every record of that key on this
+            # source needs nothing added (a refined answer records no selected keys of its own)
+            held = ({tuple(r.key.get(f) for f in keys): r.count for r in o.rows if all(f in r.key for f in keys)}
+                    if o.kind == "answer" else {})
             try:
                 per = budget.exemplars_per_row(len(missing))
                 for k in missing:
@@ -902,6 +912,9 @@ class Ladder:
                     r = self.reader.search(o.acct, p.target, rq, self._row_aggs(p))
                     n = r["hits"]["total"]["value"]
                     if n == 0:
+                        continue
+                    if held.get(tuple(k)) == n:
+                        o.selected_keys.append(tuple(k))
                         continue
                     row = self._row(p, r, keys, k, n, rq)
                     room = min(self.budget.fetch_room(), budget.FETCH_CEILING - o.acct.records_fetched)
@@ -931,6 +944,10 @@ class Ladder:
                     # the added rows lie outside the answer's members and are cited by exemplars only: the entry is
                     # the whole question on this source again, with its selected rows cited
                     o.complete, o.answer_n, o.query = False, None, base
+                    kept = [n for n in o.notes if n not in (NOTE_ROW_RECOUNT, NOTE_SELECTED_ONLY)]
+                    if len(kept) != len(o.notes) or any(r.query is None for r in o.rows):
+                        kept.append(NOTE_WHOLE_AGAIN)
+                    o.notes[:] = kept
 
 
 # ---- what the sink receives ----------------------------------------------------------------------------------------
