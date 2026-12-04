@@ -4,6 +4,7 @@
 {# Mentions: text records contain, matched by curated patterns. Each line is untrusted telemetry, shown escaped in a
    pre block, never as markup. A pattern's ATT&CK tags are the pattern's metadata, never an observed technique. #}
 <p class="warn">{{ mv.label }}. {{ mv.lane_note }}.</p>
+{% if head.leads is number %}<p class="notice" id="question-mentions">The question engine asks the mention patterns as questions. What they found is on the <a href="{{ head.hunt_url(h.id, '/leads') }}">Leads tab</a> as mention entries (the tab links to the first one). The coverage and list below belong to the mention sweep, which this hunt did not run: they say nothing about those entries.</p>{% endif %}
 <section class="panel">
   <div class="panel-head"><h2>Mention coverage <span class="chip">{{ mv.status }}</span></h2></div>
   <div class="panel-body"><ul>{% for line in coverage %}<li>{{ line }}</li>{% endfor %}</ul></div>

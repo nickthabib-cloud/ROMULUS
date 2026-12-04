@@ -321,6 +321,10 @@ def test_every_tab_of_a_question_hunt_speaks_for_the_question_engine(env):  # no
         assert page.status_code == 200, suffix
         assert 'id="question-hunt"' in page.text and "lead entries on the Leads tab" in page.text, suffix
         assert "complete on their own" not in page.text, suffix
+    # the Mentions tab is the mention sweep's: for a question hunt it points at the board's mention entries
+    mentions = client.get(f"/hunts/{hunt_id}/mentions").text
+    assert 'id="question-mentions"' in mentions and f'href="/hunts/{hunt_id}/leads"' in mentions
+    assert 'id="question-mentions"' not in client.get("/hunts/h1/mentions").text
     overview = client.get(f"/hunts/{hunt_id}").text
     assert "Top lead entries" in overview and "No reportable findings" not in overview
     assert "Rare destinations" in overview and "/hunts/q-tabs/leads/4" in overview
