@@ -77,6 +77,19 @@ def test_a_zero_indicator_lookup_is_positive_only():
     assert not sink.entries
 
 
+def test_an_indicator_kind_no_source_maps_is_unresolved_when_a_source_was_not_read():
+    # md5 indicators have no field on a network source: not askable when every source was read, unresolved when one
+    # was not (it may map such a field)
+    kb, _o, sink, _es = setup({"net-a": net_docs()})
+    kb.indicators(K.load_known_bad(), IndicatorSet([ind("ind.h", "md5", "0" * 32)]), list)
+    r = sink.run("ioc.indicator_match/md5", "*")
+    assert r.state == "not_askable" and "no source of this hunt maps" in r.reason
+    kb, _o, sink, _es = setup({"net-a": net_docs(), "host-x": []}, contracts={"net-a": contract("net-a")})
+    kb.indicators(K.load_known_bad(), IndicatorSet([ind("ind.h", "md5", "0" * 32)]), list)
+    r = sink.run("ioc.indicator_match/md5", "*")
+    assert r.state == "unresolved" and "1 source(s) could not be read at orient" in r.reason
+
+
 def test_program_names_match_by_basename_on_host_sources():
     docs = [{"_id": f"p{i}", "@timestamp": T(i), "host.name": "h1", "process.executable": path}
             for i, path in enumerate(["/tmp/LinPEAS.sh", "/usr/bin/linpeas.sh.bak", "C:\\t\\linpeas.sh", "/bin/ls"])]

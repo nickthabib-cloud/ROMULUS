@@ -223,11 +223,15 @@ class KnownBad:
                     continue
                 self._indicator_kind(kind, by_kind[kind], usable, s, run_id, strong, meaning, content)
             if not asked:
+                # a source that was not read may map such a field: without it the kind is unresolved, not unaskable
+                unread = sum(1 for s in self.o.sources.values() if s.error)
                 self.emit_run(QuestionRun(
                     question_id=f"{content.indicator_rule}/{kind}", rule_ids=(content.indicator_rule,), target="*",
                     family="indicator", strong=any(ind.lane == "high" for _v, ind in by_kind[kind]),
-                    state="not_askable",
-                    reason=f"no source of this hunt maps a field {kind} indicators are looked up in"))
+                    state="unresolved" if unread else "not_askable",
+                    reason=(f"no readable source maps a field {kind} indicators are looked up in, and {unread} "
+                            f"source(s) could not be read at orient") if unread else
+                           f"no source of this hunt maps a field {kind} indicators are looked up in"))
 
     def _indicator_kind(self, kind, values, usable, s, run_id, strong, meaning, content) -> None:
         acct = Acct()

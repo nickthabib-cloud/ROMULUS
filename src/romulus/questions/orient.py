@@ -470,7 +470,11 @@ class Orienter:
                 for group in self._groups(sources):
                     parts.append(self._part(q, v, group, no_values))
             for p in parts:
-                p.parts = len(parts) + unasked + len(unread)
+                # a source that failed at orient may hold the rule's records, so it takes a share of the threshold;
+                # a source refused as protected is outside what the hunt reads and takes none (one share per
+                # protected index would lower every threshold until each question ends broad)
+                p.parts = len(parts) + unasked + sum(
+                    1 for t in unread if not (self.o.sources[t].error or "").startswith("refused"))
             self.o.parts[q.id] = parts
             if not parts and not recorded:
                 if unread:

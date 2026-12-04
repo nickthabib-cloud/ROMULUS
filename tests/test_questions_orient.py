@@ -134,8 +134,9 @@ def test_a_protected_source_without_a_contract_is_refused_and_counts_as_unread(m
     assert o.o.sources["net-b"].error == "no source contract"
     assert not any("vault" in (t or "") for _k, t, _b in es.log)
     o.plan(load_catalog().ordered())
-    # the sweep is one of three sources' worth: the two unread sources may hold its records too
-    assert [p.parts for p in o.o.parts["net.horizontal_sweep/strong-tcp"]] == [3]
+    # the sweep is one of two sources' worth: the source that failed may hold its records too; the protected
+    # source is outside what the hunt reads and takes no share of the threshold
+    assert [p.parts for p in o.o.parts["net.horizontal_sweep/strong-tcp"]] == [2]
     star = [r for r in o.o.not_askable if r.target == "*" and r.question_id == "net.arkime_ssh_reverse_shell_tag/ask"]
     assert len(star) == 1 and star[0].state == "unresolved" and "2 source(s) could not be read" in star[0].reason
 
