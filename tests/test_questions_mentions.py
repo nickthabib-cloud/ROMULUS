@@ -143,6 +143,33 @@ def test_a_zero_mention_is_positive_only(tmp_path, monkeypatch):
     assert r.state == "small" and r.n == 0 and r.u is None and any(s.get("step") == "positive_only" for s in r.steps)
 
 
+def test_sources_asked_the_same_way_share_one_mention_question(tmp_path, monkeypatch):
+    (tmp_path / "p.yaml").write_text(PATTERNS, encoding="utf-8")
+    monkeypatch.setenv("ROMULUS_MENTION_DIR", str(tmp_path))
+
+    def day(n, host, text):
+        return [{"_id": f"d{n}-{i}", "@timestamp": T(i), "host.name": host, "event.dataset": "nginx.access",
+                 "message": f"{text} {i}"} for i in range(3)]
+    # three daily indices of one shape, and one source of another shape (no dataset field, so other row keys)
+    es = FakeES({"web-01": day(1, "web-1", "GET /index.html HTTP/1.1"),
+                 "web-02": day(2, "web-2", "GET /tools/linpeas.sh HTTP/1.1"),
+                 "web-03": day(3, "web-3", "GET /index.html HTTP/1.1"),
+                 "other": [{"_id": "x1", "@timestamp": T(1), "host.name": "db-1",
+                            "message": "GET /linpeas.sh HTTP/1.1"}]},
+                text_fields=("message",))
+    sink = Sink()
+    names = ["web-01", "web-02", "web-03", "other"]
+    summary = run_questions(es, {}, names, {t: contract(t, role="host", os_family="linux") for t in names},
+                            Window(start=WINDOW[0], end=WINDOW[1]), sink)
+    asked = sorted(r.target for r in sink.runs if r.question_id == "mention.tool_linpeas/text")
+    assert asked == ["other", "web-01,web-02,web-03"]            # one question for the three days, not three
+    assert summary["mentions"]["asked"] == 2
+    e = sink.entries["mention.tool_linpeas/text|web-01,web-02,web-03|mention"]
+    assert e.n == e.n_cited == 3 and e.entities["host"] == ("web-2",)
+    assert {loc.index for loc in sink.locs[e.key]} == {"web-02"}  # each cited record keeps its own index
+    assert sink.entries["mention.tool_linpeas/text|other|mention"].n == 1
+
+
 # ---- which pattern directory the engine reads, and a set that changed since the hunt pinned it ---------------------
 def linpeas_host(settings=None, fail=None, message="GET /tools/linpeas.sh HTTP/1.1", **more):
     """A Linux host source with four records naming linpeas; `settings`: what its client carries, when given."""

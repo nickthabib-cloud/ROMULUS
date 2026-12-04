@@ -19,7 +19,13 @@ from romulus.questions.entries import Counters, QuestionRun
 from romulus.questions.guard import GuardError, is_protected
 from romulus.questions.known_bad import KnownBad, load_known_bad
 from romulus.questions.ladder import Ladder, Part, emit, not_asked_run
-from romulus.questions.mentions import TELEMETRY, families_of, mention_question, source_fields
+from romulus.questions.mentions import (
+    DATASET_FIELDS,
+    TELEMETRY,
+    families_of,
+    mention_question,
+    source_fields,
+)
 from romulus.questions.orient import UNREAD, Orienter
 from romulus.questions.reader import AND, NotAskable, Reader, Unresolved, window_clause
 from romulus.questions.views import Views, load_views
@@ -270,6 +276,9 @@ class _Run:
                        "asked as they are now: " + _listed(differs)))
         o = orienter.o
         asked = not_askable = fields_unread = 0
+        # sources that would be asked the same question (same fields, same row keys, same kind of host) are asked
+        # together: a month of daily indices is one question per pattern, not one per pattern and day
+        alike: dict[tuple, list] = {}
         for target, s in sorted(o.sources.items()):
             if s.error or not s.records:
                 continue
@@ -295,64 +304,73 @@ class _Run:
                         reason="the source maps no searchable free-text field the mention patterns are asked on"
                                + (f" (canary failed on {', '.join(dropped[:5])})" if dropped else "")))
                 continue
-            too_long = self._unindexed(s, fields)
-            fams = set(families_of(s))
-            for index, pattern in enumerate(patterns.patterns):
-                if not fams & {f for t in pattern.telemetry for f in TELEMETRY[t]}:
-                    continue
-                slug = pattern.id.split(".", 1)[1]
-                if self.safe_point():
-                    self.record(QuestionRun(question_id=f"mention.{slug}/text", rule_ids=(pattern.id,),
-                                            target=target, family="mention", strong=False, state="not_asked",
-                                            reason=f"stopped: {self.stopped}"))
-                    continue
-                reached = self.caps()
-                if reached:
-                    self.record(QuestionRun(question_id=f"mention.{slug}/text", rule_ids=(pattern.id,),
-                                            target=target, family="mention", strong=False, state="not_asked",
-                                            reason="hunt cap reached: " + ", ".join(reached)))
-                    continue
-                q, why = mention_question(pattern, index, s, fields, s.host_field)
-                if q is None:
-                    not_askable += 1
-                    self.record(QuestionRun(question_id=f"mention.{slug}/text", rule_ids=(pattern.id,),
-                                            target=target, family="mention", strong=False, state="not_askable",
-                                            reason=why))
-                    continue
-                v = q.variants[0]
-                wanted = [s.contract.time_field] + list(v.stack_key) + [f for f, _k, _t in fields]
-                part = Part(question=q, variant=v, target=target, contract=s.contract, host_field=s.host_field,
-                            positive_only=True, count_u=False, fields=tuple(dict.fromkeys(wanted))[:40])
-                self.budget.questions += 1
-                outcome = ladder.ask(part)
-                outcome.entry_kind = "mention"
-                outcome.title = _mention_title(pattern, patterns, index, outcome)
-                outcome.extra_entities = {"pattern": (pattern.id,)}
-                if dropped:
-                    outcome.notes.append("fields not asked (their canary failed): " + ", ".join(dropped[:10]))
-                if unread:
-                    outcome.notes.append("fields not asked (their canary could not run): " + ", ".join(unread[:10]))
-                if too_long and outcome.state not in ("not_askable", "unresolved"):
-                    outcome.u = sum(too_long.values())
-                    outcome.notes.append("keyword values too long to index were not searched: " + ", ".join(
-                        f"{n} records in {f}" for f, n in sorted(too_long.items())[:10]))
-                emit(outcome, counted, self.window)
-                asked += 1
+            dataset = next((d for d in DATASET_FIELDS if s.aggregatable(d)), None)
+            same = (tuple(fields), tuple(dropped), tuple(unread), families_of(s), s.host_field, dataset)
+            alike.setdefault(same, []).append(s)
+        for same, members in sorted(alike.items(), key=lambda kv: kv[1][0].target):
+            fields, dropped, unread = list(same[0]), list(same[1]), list(same[2])
+            fams = set(same[3])
+            for group in orienter._groups(members):
+                s = group[0]
+                target = ",".join(x.target for x in group)
+                too_long = self._unindexed(target, s.contract, fields)
+                for index, pattern in enumerate(patterns.patterns):
+                    if not fams & {f for t in pattern.telemetry for f in TELEMETRY[t]}:
+                        continue
+                    slug = pattern.id.split(".", 1)[1]
+                    if self.safe_point():
+                        self.record(QuestionRun(question_id=f"mention.{slug}/text", rule_ids=(pattern.id,),
+                                                target=target, family="mention", strong=False, state="not_asked",
+                                                reason=f"stopped: {self.stopped}"))
+                        continue
+                    reached = self.caps()
+                    if reached:
+                        self.record(QuestionRun(question_id=f"mention.{slug}/text", rule_ids=(pattern.id,),
+                                                target=target, family="mention", strong=False, state="not_asked",
+                                                reason="hunt cap reached: " + ", ".join(reached)))
+                        continue
+                    q, why = mention_question(pattern, index, s, fields, s.host_field)
+                    if q is None:
+                        not_askable += 1
+                        self.record(QuestionRun(question_id=f"mention.{slug}/text", rule_ids=(pattern.id,),
+                                                target=target, family="mention", strong=False, state="not_askable",
+                                                reason=why))
+                        continue
+                    v = q.variants[0]
+                    wanted = [s.contract.time_field] + list(v.stack_key) + [f for f, _k, _t in fields]
+                    part = Part(question=q, variant=v, target=target, contract=s.contract, host_field=s.host_field,
+                                positive_only=True, count_u=False, fields=tuple(dict.fromkeys(wanted))[:40])
+                    self.budget.questions += 1
+                    outcome = ladder.ask(part)
+                    outcome.entry_kind = "mention"
+                    outcome.title = _mention_title(pattern, patterns, index, outcome)
+                    outcome.extra_entities = {"pattern": (pattern.id,)}
+                    if dropped:
+                        outcome.notes.append("fields not asked (their canary failed): " + ", ".join(dropped[:10]))
+                    if unread:
+                        outcome.notes.append("fields not asked (their canary could not run): "
+                                             + ", ".join(unread[:10]))
+                    if too_long and outcome.state not in ("not_askable", "unresolved"):
+                        outcome.u = sum(too_long.values())
+                        outcome.notes.append("keyword values too long to index were not searched: " + ", ".join(
+                            f"{n} records in {f}" for f, n in sorted(too_long.items())[:10]))
+                    emit(outcome, counted, self.window)
+                    asked += 1
         return {"asked": asked, "not_askable": not_askable, "fields_unread": fields_unread,
                 "patterns": len(patterns.patterns), "digest": patterns.digest, "files_differing_from_pin": differs}
 
-    def _unindexed(self, s, fields) -> dict:
+    def _unindexed(self, target: str, contract, fields) -> dict:
         """Per keyword field a mention is asked on: the records in the window whose value was too long to index
-        (listed in `_ignored`), which no keyword pattern can match. Counted once per field and source."""
+        (listed in `_ignored`), which no keyword pattern can match. Counted once per field and group of sources."""
         out: dict[str, int] = {}
-        W = window_clause(s.contract, self.window.start, self.window.end)
+        W = window_clause(contract, self.window.start, self.window.end)
         for f, kind, _twin in fields:
             if kind not in ("kw", "kw_multi") or f in out:
                 continue
             try:
-                n = self.reader.count(None, s.target, AND(W, {"terms": {"_ignored": [f]}}))
+                n = self.reader.count(None, target, AND(W, {"terms": {"_ignored": [f]}}))
             except (NotAskable, Unresolved, GuardError):
-                self.notes.append(f"the unindexed-value count of {f} on {s.target} could not be read")
+                self.notes.append(f"the unindexed-value count of {f} on {target[:200]} could not be read")
                 continue
             if n:
                 out[f] = n
