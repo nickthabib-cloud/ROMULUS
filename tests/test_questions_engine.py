@@ -137,9 +137,63 @@ def test_protected_targets_are_never_read(monkeypatch):
     es = FakeES(docs)
     sink = Sink()
     summary = run_questions(es, {}, list(docs), contracts, W, sink)
-    assert summary["orient"]["sources"] == 3
+    assert summary["orient"]["sources"] == 4
     assert not any("vault" in (t or "") for _k, t, _b in es.log)
-    assert sink.run("orient", "vault-net-1").state == "not_asked"
+    refused = sink.run("orient", "vault-net-1")
+    # a source the hunt named and did not read: unresolved (the hunt is partial), never a question for later
+    assert refused.state == "unresolved"
+    assert refused.reason == "the source was not read: the target matches a protected index pattern the engine "                              "never reads"
+    assert sink.orients[0]["refused_targets"] == ["vault-net-1"]
+
+
+def test_a_protected_source_is_an_unread_source_not_an_absent_one(monkeypatch):
+    plain, plain_sink, _es = run()
+    monkeypatch.setenv("ROMULUS_PROTECTED_INDEX_PATTERNS", "vault-*")
+    docs, contracts = hunt_docs()
+    docs["vault-net-1"] = docs["net-eve"][:5]
+    es = FakeES(docs)
+    sink = Sink()
+    # the hunt holds no contract for a source it did not profile
+    summary = run_questions(es, {"indicator_lists": {"applied": [{"id": "x"}]}}, list(docs), contracts, W, sink)
+    assert not any("vault" in (t or "") for _k, t, _b in es.log)
+    assert "protected index pattern" in sink.run("orient", "vault-net-1").reason
+    assert [s["error"] for s in sink.orients[0]["sources"] if s["target"] == "vault-net-1"] == [
+        "refused: the target matches a protected index pattern the engine never reads"]
+    # a question none of whose shapes is in a source that was read: the unread source may hold them
+    assert not any("no source of this hunt holds records" in (r.reason or "") for r in sink.runs)
+    absent = sink.run("net.external_rdp/ask", "*")
+    assert absent.state == "unresolved" and "1 source(s) could not be read" in absent.reason
+    assert plain_sink.run("net.external_rdp/ask", "*").state == "not_askable"
+    # the sources that were read are asked the same questions, and answer them the same way
+    asked = lambda s: {(r.question_id, r.target, r.state) for r in s.runs if r.target not in ("*", "vault-net-1")}
+    assert asked(sink) == asked(plain_sink)
+    # catalog deferrals stay questions for later
+    later = lambda s: {(r.question_id, r.reason) for r in s.runs if r.state == "not_asked"}
+    assert later(sink) == later(plain_sink) and later(sink)
+    assert summary["states"]["unresolved"] > plain["states"].get("unresolved", 0)
+
+
+def test_a_hunt_whose_every_source_is_protected_sends_no_request(monkeypatch):
+    monkeypatch.setenv("ROMULUS_PROTECTED_INDEX_PATTERNS", "vault-*")
+    docs = {"vault-a": hunt_docs()[0]["net-eve"][:5], "vault-b": hunt_docs()[0]["net-eve"][5:9]}
+    es = FakeES(docs)
+    sink = Sink()
+    run_questions(es, {}, list(docs), {}, W, sink)
+    assert es.log == [] and not sink.entries
+    assert [sink.run("orient", t).state for t in docs] == ["unresolved", "unresolved"]
+    assert not any(r.state == "not_askable" and r.question_id.startswith("net.") for r in sink.runs)
+
+
+def test_a_source_left_out_when_the_hunt_was_created_stays_unread_when_its_pattern_is_gone():
+    docs, contracts = hunt_docs()
+    docs["vault-net-1"] = docs["net-eve"][:5]
+    es = FakeES(docs)
+    sink = Sink()
+    run_questions(es, {"engine": {"name": "questions", "protected_targets": ["vault-net-1"]}}, list(docs),
+                  contracts, W, sink)
+    assert not any("vault" in (t or "") for _k, t, _b in es.log)
+    left_out = sink.run("orient", "vault-net-1")
+    assert left_out.state == "unresolved" and "when the hunt was created" in left_out.reason
 
 
 def test_a_record_from_a_protected_index_is_refused(monkeypatch):

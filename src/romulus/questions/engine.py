@@ -26,6 +26,17 @@ from romulus.questions.views import Views, load_views
 
 ENGINE_VERSION = "1"
 HEARTBEAT_SECONDS = 15.0
+REFUSED = "refused: "
+# a source the hunt left out when it was created (it matched a protected index pattern then) and holds no profile of
+LEFT_OUT = (REFUSED + "the source matched a protected index pattern when the hunt was created, so the hunt holds no "
+            "profile of it; a new hunt reads it")
+
+
+def _unread_reason(error: str) -> str:
+    """Why a source of the hunt was not read, for its question record."""
+    if error.startswith(REFUSED):
+        return f"the source was not read: {error[len(REFUSED):]}"[:300]
+    return f"the source could not be read at orient: {error}"[:300]
 
 
 class _Totals:
@@ -112,15 +123,21 @@ class _Run:
     def run(self, targets, contracts) -> dict:
         t0 = time.perf_counter()
         start, end = self.window.start, self.window.end
+        targets = list(dict.fromkeys(targets))
         refused = [t for t in targets if is_protected(t, self.reader.protected)]
-        usable = [t for t in targets if t not in refused]
         catalog = load_catalog().bound(start)
         kb = load_known_bad()
         shapes = load_views()
         orienter = Orienter(self.reader, self.client, start, end)
-        orienter.sources(usable, contracts)
-        orienter.plan(catalog.ordered())
+        # every source the hunt names is oriented: a protected one is refused there before any request names it and
+        # stays in the plan as a source that was not read, so no question is said to have no records because of it
+        orienter.sources(targets, contracts)
         o = orienter.o
+        left_out = set((self.manifest.get("engine") or {}).get("protected_targets") or ())
+        for t in targets:
+            if t in left_out and t not in refused and o.sources[t].contract is None:
+                o.sources[t].error = LEFT_OUT
+        orienter.plan(catalog.ordered())
         summary = o.summary()
         summary["refused_targets"] = refused
         self.sink.orient(summary)
@@ -133,11 +150,7 @@ class _Run:
         for t, src in sorted(o.sources.items()):
             if src.error:
                 self.record(QuestionRun(question_id="orient", rule_ids=(), target=t, family="network",
-                                        strong=False, state="unresolved",
-                                        reason=f"the source could not be read at orient: {src.error}"[:300]))
-        for t in refused:
-            self.record(QuestionRun(question_id="orient", rule_ids=(), target=t, family="network", strong=False,
-                                    state="not_asked", reason="a protected index family the engine never reads"))
+                                        strong=False, state="unresolved", reason=_unread_reason(src.error)))
 
         # known bad
         known = KnownBad(self.reader, self.budget, o, start, end, self.sink, self.record)

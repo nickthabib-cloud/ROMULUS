@@ -121,3 +121,18 @@ def test_a_source_that_cannot_be_read_is_recorded(monkeypatch):
     assert o.o.sources["vault-h"].error.startswith("refused")
     # an allowed name that resolves to a protected index is refused too
     assert "resolves to a protected index" in o.o.sources["alias-x"].error
+
+
+def test_a_protected_source_without_a_contract_is_refused_and_counts_as_unread(monkeypatch):
+    monkeypatch.setenv("ROMULUS_PROTECTED_INDEX_PATTERNS", "vault-*")
+    es = FakeES({"net-a": flows(5), "vault-h": flows(3)})
+    o = Orienter(Reader(es, budget.HuntBudget()), es, *WINDOW)
+    o.sources(["net-a", "vault-h", "net-b"], {"net-a": contract("net-a")})
+    assert o.o.sources["vault-h"].error.startswith("refused: the target matches a protected index pattern")
+    assert o.o.sources["net-b"].error == "no source contract"
+    assert not any("vault" in (t or "") for _k, t, _b in es.log)
+    o.plan(load_catalog().ordered())
+    # the sweep is one of three sources' worth: the two unread sources may hold its records too
+    assert [p.parts for p in o.o.parts["net.horizontal_sweep/strong-tcp"]] == [3]
+    star = [r for r in o.o.not_askable if r.target == "*" and r.question_id == "net.arkime_ssh_reverse_shell_tag/ask"]
+    assert len(star) == 1 and star[0].state == "unresolved" and "2 source(s) could not be read" in star[0].reason

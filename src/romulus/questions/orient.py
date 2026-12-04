@@ -149,11 +149,13 @@ class Orienter:
             c = contracts.get(t)
             s = SourceInfo(t, c)
             self.o.sources[t] = s
-            if c is None:
-                s.error = "no source contract"
-                continue
             try:
+                # a protected name is refused before anything else: the hunt holds no contract for it, and no
+                # request names it
                 check_target(t, self.reader.protected)
+                if c is None:
+                    s.error = "no source contract"
+                    continue
                 self._check_resolved(t)
                 s.caps = field_caps(self.client, t)
             except GuardError as e:
