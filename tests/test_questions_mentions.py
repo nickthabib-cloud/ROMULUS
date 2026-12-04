@@ -143,6 +143,78 @@ def test_a_zero_mention_is_positive_only(tmp_path, monkeypatch):
     assert r.state == "small" and r.n == 0 and r.u is None and any(s.get("step") == "positive_only" for s in r.steps)
 
 
+# ---- which pattern directory the engine reads, and a set that changed since the hunt pinned it ---------------------
+def linpeas_host(settings=None):
+    """A Linux host source with four records naming linpeas; `settings`: what its client carries, when given."""
+    docs = [{"_id": f"m{i}", "@timestamp": T(i), "host.name": "web-1",
+             "message": f"GET /tools/linpeas.sh HTTP/1.1 {i}"} for i in range(4)]
+    es = FakeES({"host-a": docs}, text_fields=("message",))
+    if settings is not None:
+        es.settings = settings
+    return es
+
+
+def ask_mentions(es, manifest=None):
+    sink = Sink()
+    summary = run_questions(es, manifest or {}, ["host-a"], {"host-a": contract("host-a", role="host",
+                                                                                 os_family="linux")},
+                            Window(start=WINDOW[0], end=WINDOW[1]), sink)
+    return summary, sink
+
+
+def test_the_pattern_directory_of_the_env_file_is_the_one_asked(tmp_path, monkeypatch):
+    from romulus.config import load_settings
+    from romulus.content.mention_patterns import pattern_pin
+    site = tmp_path / "site-mentions"
+    site.mkdir()
+    (site / "p.yaml").write_text(PATTERNS, encoding="utf-8")
+    # the deployment names its directory in the env file only: the process environment does not hold it
+    monkeypatch.delenv("ROMULUS_MENTION_DIR", raising=False)
+    env = tmp_path / ".env"
+    env.write_text(f"ROMULUS_HOME={tmp_path.as_posix()}\nROMULUS_MENTION_DIR={site.as_posix()}\n")
+    settings = load_settings(env)
+    pin = pattern_pin(load_mention_patterns(settings=settings))        # what creating the hunt pins
+    summary, sink = ask_mentions(linpeas_host(settings), {"mention_patterns": pin})
+    assert sink.entries["mention.tool_linpeas/text|host-a|mention"].n == 4
+    assert summary["mentions"]["digest"] == pin["digest"] and summary["mentions"]["files_differing_from_pin"] == []
+    assert not [r for r in sink.runs if r.question_id == "mention/all"]
+
+
+def test_a_client_whose_settings_name_no_directory_reads_the_environments(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    (tmp_path / "p.yaml").write_text(PATTERNS, encoding="utf-8")
+    monkeypatch.setenv("ROMULUS_MENTION_DIR", str(tmp_path))
+    _summary, sink = ask_mentions(linpeas_host(SimpleNamespace(mention_dir=None)))
+    assert sink.entries["mention.tool_linpeas/text|host-a|mention"].n == 4
+    # a directory that does not exist is one unresolved record, never an empty set
+    _summary, sink = ask_mentions(linpeas_host(SimpleNamespace(mention_dir=tmp_path / "gone")))
+    missing = sink.run("mention/all", "*")
+    assert missing.state == "unresolved" and missing.reason.startswith("mention patterns not loaded")
+    assert not sink.entries
+
+
+def test_pattern_files_changed_since_the_hunt_pinned_them_are_asked_and_leave_one_unresolved_record(tmp_path,
+                                                                                                    monkeypatch):
+    from romulus.content.mention_patterns import pattern_pin
+    (tmp_path / "p.yaml").write_text(PATTERNS, encoding="utf-8")
+    monkeypatch.setenv("ROMULUS_MENTION_DIR", str(tmp_path))
+    pin = pattern_pin(load_mention_patterns(tmp_path))
+    summary, sink = ask_mentions(linpeas_host(), {"mention_patterns": pin})
+    assert summary["mentions"]["files_differing_from_pin"] == []
+    assert not [r for r in sink.runs if r.question_id == "mention/all"]
+    (tmp_path / "p.yaml").write_text(PATTERNS.replace("title: LinPEAS", "title: LinPEAS script"), encoding="utf-8")
+    (tmp_path / "added.yaml").write_text(PATTERNS.replace("tool_", "more_"), encoding="utf-8")
+    summary, sink = ask_mentions(linpeas_host(), {"mention_patterns": pin})
+    assert summary["mentions"]["files_differing_from_pin"] == ["added.yaml", "p.yaml"]
+    changed = sink.run("mention/all", "*")
+    assert changed.state == "unresolved" and changed.family == "mention"
+    assert changed.reason == ("the mention pattern files differ from those pinned when the hunt was created, and "
+                              "were asked as they are now: added.yaml, p.yaml")
+    # the set is asked as it is now
+    assert sink.entries["mention.tool_linpeas/text|host-a|mention"].title == "LinPEAS script named in message text"
+    assert sink.entries["mention.more_linpeas/text|host-a|mention"].n == 4
+
+
 @pytest.mark.parametrize("role,os_family,expected", [("network", "unknown", ("network",)),
                                                       ("host", "linux", ("linux",)),
                                                       ("host", "windows", ("windows",))])

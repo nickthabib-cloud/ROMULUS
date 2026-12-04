@@ -26,10 +26,18 @@ from romulus.questions.views import Views, load_views
 
 ENGINE_VERSION = "1"
 HEARTBEAT_SECONDS = 15.0
+NAMES_SHOWN = 10                        # file or field names listed in one question record's reason
 REFUSED = "refused: "
 # a source the hunt left out when it was created (it matched a protected index pattern then) and holds no profile of
 LEFT_OUT = (REFUSED + "the source matched a protected index pattern when the hunt was created, so the hunt holds no "
             "profile of it; a new hunt reads it")
+
+
+def _listed(names) -> str:
+    """The first names of a list, with the count of the rest."""
+    names = list(names)
+    more = len(names) - NAMES_SHOWN
+    return ", ".join(str(n)[:80] for n in names[:NAMES_SHOWN]) + (f" (and {more} more)" if more > 0 else "")
 
 
 def _unread_reason(error: str) -> str:
@@ -225,8 +233,12 @@ class _Run:
                        "lists only"))
 
     def _patterns(self):
+        """The mention patterns asked, and the names of their files that differ from the hunt's pin. The directory is
+        the one the client's settings name (the deployment's env file is read into the settings only), else the
+        process environment's, else the shipped corpus: the directory a hunt's creation pinned its set from."""
         from romulus.content.mention_patterns import SHIPPED_DIR, load_mention_patterns
-        chosen = os.environ.get("ROMULUS_MENTION_DIR")
+        settings = getattr(self.client, "settings", None)
+        chosen = getattr(settings, "mention_dir", None) or os.environ.get("ROMULUS_MENTION_DIR")
         patterns = load_mention_patterns(Path(chosen) if chosen else SHIPPED_DIR)
         pin = self.manifest.get("mention_patterns") or {}
         differs = []
@@ -249,6 +261,13 @@ class _Run:
             self.record(QuestionRun(question_id="mention/all", rule_ids=(), target="*", family="mention",
                                     strong=False, state="unresolved", reason=reason))
             return {"asked": 0, "error": type(e).__name__}
+        if differs:
+            # the set is asked as it is now; the hunt is partial, since it is not the set the hunt pinned
+            self.record(QuestionRun(
+                question_id="mention/all", rule_ids=(), target="*", family="mention", strong=False,
+                state="unresolved",
+                reason="the mention pattern files differ from those pinned when the hunt was created, and were "
+                       "asked as they are now: " + _listed(differs)))
         o = orienter.o
         asked = not_askable = 0
         for target, s in sorted(o.sources.items()):

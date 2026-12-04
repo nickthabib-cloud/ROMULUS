@@ -529,3 +529,68 @@ def test_a_pattern_protected_after_the_hunt_was_created_is_honoured_at_run_and_r
         unread = [r for r in _runs(env, hid) if r["target"] == "vault-net-1"]
         assert [(r["question_id"], r["state"]) for r in unread] == [("orient", "unresolved")]
         assert "protected index pattern" in unread[0]["reason"]
+
+
+# ---------------------------------------------------------------------------- a small hunt through the real engine
+MENTION_PATTERN = """\
+- id: mention.tool_linpeas
+  title: LinPEAS
+  match: {literal: [linpeas]}
+  case_sensitive: false
+  strength: strong
+  attack: [T1082]
+  telemetry: [any]
+  source: {name: test, url: "https://example.invalid", license: MIT}
+  rationale: test
+  examples: {positive: ["./linpeas.sh"]}
+"""
+
+
+def _small_hunt(env, monkeypatch, tmp_path, *, fail=None):
+    """A question hunt over one Linux host source whose records name a tool, with the mention patterns in a
+    directory only the settings name. Returns (the pattern file, create, run): `run(hunt_id=None)` creates a hunt
+    when given none and runs it on a new in-memory cluster carrying the settings."""
+    from tests.questions_fake import WINDOW, FakeES, T
+    from tests.questions_fake import contract as source_contract
+    patterns = tmp_path / "site-mentions"
+    patterns.mkdir()
+    (patterns / "p.yaml").write_text(MENTION_PATTERN, encoding="utf-8")
+    monkeypatch.delenv("ROMULUS_MENTION_DIR", raising=False)
+    settings = env.settings.model_copy(update={"mention_dir": patterns})
+    docs = {"host-a": [{"_id": f"m{i}", "@timestamp": T(i), "host.name": "web-1", "process.name": "sh",
+                        "message": f"GET /tools/linpeas.sh HTTP/1.1 {i}"} for i in range(4)]}
+    live: dict = {}
+    _profiler(monkeypatch, live)
+
+    def create():
+        live.clear()
+        _resolving(monkeypatch, docs)
+        return qhunt.create_question_hunt(settings, *WINDOW, created_by="t")
+
+    def run(hunt_id=None):
+        hunt_id = hunt_id or create()
+        live["host-a"] = source_contract("host-a", role="host", os_family="linux")
+        fake = FakeES(docs, text_fields=("message",), fail=fail)
+        fake.settings = settings
+        monkeypatch.setattr(es_module, "ElasticClient", lambda _s: fake)
+        return hunt_id, qhunt.run_question_hunt(settings, hunt_id), fake
+    return patterns / "p.yaml", create, run
+
+
+def test_the_mention_patterns_of_the_settings_are_asked_and_a_changed_set_leaves_the_hunt_partial(env, monkeypatch,
+                                                                                                tmp_path):
+    pattern_file, create, run = _small_hunt(env, monkeypatch, tmp_path)
+    hid, result, _fake = run()
+    store = LeadStore(env.repo.engine)
+    assert store.entry(hid, entry_key="mention.tool_linpeas/text|host-a|mention")["n"] == 4
+    assert result["execution_state"] == "completed_within_scope", result["partial_reasons"]
+    assert not [r for r in _runs(env, hid) if r["question_id"] == "mention/all"]
+    # the pattern file changes between the hunt's creation and its run
+    hid = create()
+    pattern_file.write_text(MENTION_PATTERN.replace("title: LinPEAS", "title: LinPEAS script"), encoding="utf-8")
+    hid, result, _fake = run(hid)
+    assert result["execution_state"] == "partial" and result["partial_reasons"] == ["1 question(s) unresolved"]
+    changed = [r for r in _runs(env, hid) if r["question_id"] == "mention/all"]
+    assert [(r["target"], r["state"]) for r in changed] == [("*", "unresolved")]
+    assert changed[0]["reason"].endswith("asked as they are now: p.yaml")
+    assert store.entry(hid, entry_key="mention.tool_linpeas/text|host-a|mention")["n"] == 4
