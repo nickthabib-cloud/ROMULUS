@@ -6,6 +6,11 @@ heartbeats through the engine, honours an analyst's stop at the engine's safe po
 lead board to the store, ranks the board and ends the hunt honestly: `partial` when a cap was reached, a question
 ended unresolved or was not asked, or the run was stopped. The AI agent, expansion, baselines, packets and AI triage do
 not run on a question hunt. A resume asks every question again from the start.
+
+A source whose name matches a protected index pattern (`guard.protected_patterns`) is never requested: not profiled
+when the hunt is created (its name is kept in `manifest["engine"]["protected_targets"]`), not profiled before a run or
+a resume (the patterns are read again then, so one added since the hunt was created holds too), and handed to the
+engine by name only, which records it as a source that was not read.
 """
 from __future__ import annotations
 
@@ -60,6 +65,7 @@ def create_question_hunt(s: Settings, start: datetime, end: datetime, created_by
     from romulus.hunt.expansion import PER_ANCHOR_SOURCE_QUERIES
     from romulus.hunt.manifest import build_manifest, new_hunt_id
     from romulus.hunt.run import ai_agent_entry, arkime_profile_fields, network_coverage_entry, open_repo
+    from romulus.questions.guard import is_protected, protected_patterns
     from romulus.site import load_site_facts
     from romulus.sources.es import ElasticClient
     from romulus.sources.models import Window
@@ -75,18 +81,30 @@ def create_question_hunt(s: Settings, start: datetime, end: datetime, created_by
     site_facts = load_site_facts(s.home)
     if not s.es_index_patterns:
         raise ValueError("no ES_INDEX_PATTERNS configured: nothing to hunt")
+    # sources this engine never reads: none is resolved, profiled or given a contract, so nothing below requests one
+    protected = protected_patterns(s)
+    left_out: set[str] = set()
     for pat in s.es_index_patterns:
+        if is_protected(pat, protected):
+            left_out.add(pat)
+            continue
         resolved = client.resolve(pat)
         if not resolved:
             raise ValueError(f"source pattern {pat!r} resolves to no index or data stream; fix the "
                              f"configuration or remove the pattern before hunting")
         for target in resolved:
+            if is_protected(target, protected):
+                left_out.add(target)
+                continue
             options = ({"site_facts": site_facts}
                        if target in (site_facts.content.get("zeek") or {}).get("plain_sources", {}) else {})
             prof, contract = build_profile(client, target, **options)
             profiles[target] = prof.model_dump(mode="json")
             contracts[target] = contract
             targets.append(target)
+    if not targets:
+        raise ValueError("every configured source matches a protected index pattern "
+                         "(ROMULUS_PROTECTED_INDEX_PATTERNS): nothing to hunt")
     manifest = build_manifest(s, window, original_input or {"start": start.isoformat(), "end": end.isoformat()},
                               style, targets, profiles, hypothesis, ai_agent=ai_agent_entry(s, False),
                               site_facts=site_facts)
@@ -105,6 +123,8 @@ def create_question_hunt(s: Settings, start: datetime, end: datetime, created_by
     manifest["sigma_rules"] = SigmaRules(repo).pin()
     manifest["mention_patterns"] = pattern_pin(load_mention_patterns(settings=s))
     manifest["engine"] = {"name": ENGINE_NAME, "version": ENGINE_VERSION}
+    if left_out:
+        manifest["engine"]["protected_targets"] = sorted(left_out)
     hid = new_hunt_id()
     repo.create_hunt(hid, manifest, digest(manifest), created_by)
     arkime = arkime_profile_fields(s, [target for target in targets
@@ -148,6 +168,7 @@ def run_question_hunt(s: Settings, hunt_id: str, *, claimed_owner: str | None = 
     from romulus.hunt.controls import HuntStopped, StopWatch
     from romulus.hunt.run import _contracts, _lease_seconds, open_repo
     from romulus.hunt.site_networks import install_for_hunt
+    from romulus.questions.guard import is_protected, protected_patterns
     from romulus.site import ensure_site_unchanged
     from romulus.sources.es import ElasticClient
     from romulus.sources.models import Window
@@ -173,8 +194,17 @@ def run_question_hunt(s: Settings, hunt_id: str, *, claimed_owner: str | None = 
                     end=datetime.fromisoformat(manifest["window"]["end"]))
     client = ElasticClient(s)
     hunt = repo.get_hunt(hunt_id)
+    # the protected patterns as they are now: a source they match is not profiled before the run (a hunt created
+    # before a pattern was set still lists it among its targets). The engine gets every source the hunt named, the
+    # ones left out when it was created too, and records each protected one as not read.
+    protected = protected_patterns(s)
+    readable = [target for target in manifest["targets"] if not is_protected(target, protected)]
+    named = list(dict.fromkeys([*manifest["targets"],
+                                *((manifest.get("engine") or {}).get("protected_targets") or [])]))
+    profiled = {**hunt, "manifest": {**manifest, "targets": readable}}
     try:
-        contracts = _contracts(s, repo, {**hunt, "_resume_scope_check": True} if resume else hunt, client, owner)
+        contracts = _contracts(s, repo, {**profiled, "_resume_scope_check": True} if resume else profiled, client,
+                               owner)
     except Exception as exc:
         repo.audit("system", SUMMARY_ACTION, hunt_id, {"run": {"finished": False,
                                                                 "error": f"source preflight error: {exc}"[:500]}},
@@ -209,7 +239,7 @@ def run_question_hunt(s: Settings, hunt_id: str, *, claimed_owner: str | None = 
     stopped = None
     try:
         from romulus.questions.engine import run_questions
-        summary = run_questions(client, manifest, list(manifest["targets"]), contracts, window, board,
+        summary = run_questions(client, manifest, named, contracts, window, board,
                                 stop_check=watch, heartbeat=heartbeat) or {}
         if summary.get("stopped"):
             stopped = summary["stopped"] if isinstance(summary["stopped"], str) else (watch() or "stop requested")

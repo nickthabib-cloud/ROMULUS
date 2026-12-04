@@ -374,3 +374,158 @@ def test_clearing_and_ranking_heartbeat_between_batches(env, monkeypatch):
     monkeypatch.setattr(env.repo, "heartbeat_hunt", lambda *a, **k: (beats.append(1), real(*a, **k))[1])
     qhunt.run_question_hunt(env.settings, hid)
     assert len(beats) >= 5 + 1 + 4          # one per table cleared, the engine's, one per ranking batch
+
+
+# ------------------------------------------------------------------------------------- protected index patterns
+def _profiler(monkeypatch, contracts: dict):
+    """Replace the source profiler with one that records each target it is asked to profile. `contracts` (filled by
+    the test once the hunt exists) holds the contracts a run needs."""
+    seen: list[str] = []
+
+    def build(_client, target, **_options):
+        seen.append(target)
+        profile = SourceProfile(id=f"profile-{target}", target=target, kind="suricata", role="network",
+                                os_family="unknown", backend="elasticsearch", backend_version="8", captured_at=START,
+                                field_types={"@timestamp": "date"}, doc_count=1)
+        return profile, contracts.get(target) or SimpleNamespace(os_family="unknown", time_field="@timestamp")
+    monkeypatch.setattr(hunt_run, "build_profile", build)
+    monkeypatch.setattr("romulus.sources.profile.build_profile", build)
+    return seen
+
+
+def _resolving(monkeypatch, names, asked: list | None = None):
+    """A cluster whose every source pattern resolves to `names`; `asked` collects the patterns it was sent."""
+    class Resolving(_Client):
+        def resolve(self, pattern):
+            if asked is not None:
+                asked.append(pattern)
+            return sorted(names)
+    monkeypatch.setattr(hunt_run, "ElasticClient", Resolving)
+    monkeypatch.setattr(es_module, "ElasticClient", Resolving)
+
+
+def _cluster(monkeypatch, docs):
+    """The run's cluster: an in-memory one that logs every request it is sent."""
+    from tests.questions_fake import FakeES
+    fake = FakeES(docs)
+    monkeypatch.setattr(es_module, "ElasticClient", lambda _s: fake)
+    return fake
+
+
+def _protecting(env, monkeypatch, pattern: str = "vault-*", **update) -> Settings:
+    # the in-memory cluster's own guard reads the process environment; the hunt reads its settings
+    monkeypatch.setenv("ROMULUS_PROTECTED_INDEX_PATTERNS", pattern)
+    return env.settings.model_copy(update={"protected_index_patterns": pattern, **update})
+
+
+def _runs(env, hid) -> list[dict]:
+    return LeadStore(env.repo.engine).question_runs(hid, limit=100_000)
+
+
+def _named(fake, text: str = "vault") -> list:
+    return [(kind, target) for kind, target, _body in fake.log if text in (target or "")]
+
+
+def test_a_hunt_whose_every_source_is_protected_is_not_created(env, monkeypatch):
+    seen = _profiler(monkeypatch, {})
+    _resolving(monkeypatch, ["vault-a", "vault-b"])
+    with pytest.raises(ValueError, match="every configured source matches a protected index pattern"):
+        qhunt.create_question_hunt(_protecting(env, monkeypatch), START, END, created_by="t")
+    assert seen == [] and env.repo.list_hunts() == []
+
+
+def test_a_source_pattern_that_is_protected_itself_is_not_resolved(env, monkeypatch):
+    seen, asked = _profiler(monkeypatch, {}), []
+    _resolving(monkeypatch, ["idx"], asked)
+    settings = _protecting(env, monkeypatch, es_index_patterns=["vault-*", "idx"])
+    hid = qhunt.create_question_hunt(settings, START, END, created_by="t")
+    manifest = env.repo.get_hunt(hid)["manifest"]
+    assert asked == ["idx"] and seen == ["idx"] and manifest["targets"] == ["idx"]
+    assert manifest["engine"]["protected_targets"] == ["vault-*"]
+
+
+def test_the_engine_is_handed_a_protected_source_by_name_only(env, monkeypatch):
+    calls = []
+    _engine(monkeypatch, _answering(calls=calls))
+    seen = _profiler(monkeypatch, {})
+    _resolving(monkeypatch, ["idx", "vault-1"])
+    settings = _protecting(env, monkeypatch)
+    hid = qhunt.create_question_hunt(settings, START, END, created_by="t")
+    qhunt.run_question_hunt(settings, hid)
+    assert calls[0]["targets"] == ["idx", "vault-1"] and calls[0]["contracts"] == ["idx"]
+    assert seen == ["idx", "idx"]                    # profiled when created and again before the run, never the other
+
+
+def test_a_protected_source_is_left_out_when_the_hunt_is_created_and_never_requested(env, monkeypatch):
+    """One protected source beside the hunt's others, through the real engine: only the others are profiled, no
+    request names the protected one at creation, run or resume, the hunt ends partial with the source's one
+    unresolved record, and the other sources' questions are asked and answered as without it."""
+    from tests.questions_fake import WINDOW
+    from tests.test_questions_engine import hunt_docs
+    docs, contracts = hunt_docs()
+    with_vault = {**docs, "vault-net-1": docs["net-eve"][:5]}
+    live: dict = {}
+    seen = _profiler(monkeypatch, live)
+    _resolving(monkeypatch, docs)
+    plain_id = qhunt.create_question_hunt(env.settings, *WINDOW, created_by="t")
+    settings = _protecting(env, monkeypatch)
+    seen.clear()
+    _resolving(monkeypatch, with_vault)
+    hid = qhunt.create_question_hunt(settings, *WINDOW, created_by="t")
+    assert seen == sorted(docs)
+    manifest = env.repo.get_hunt(hid)["manifest"]
+    assert manifest["targets"] == sorted(docs) and sorted(manifest["source_profiles"]) == sorted(docs)
+    assert manifest["engine"] == {"name": "questions", "version": "1", "protected_targets": ["vault-net-1"]}
+    # a hunt none of whose sources is protected records nothing more than before
+    assert env.repo.get_hunt(plain_id)["manifest"]["engine"] == {"name": "questions", "version": "1"}
+
+    live.update(contracts)
+    _cluster(monkeypatch, docs)
+    plain = qhunt.run_question_hunt(env.settings, plain_id)
+    seen.clear()
+    fake = _cluster(monkeypatch, with_vault)
+    result = qhunt.run_question_hunt(settings, hid)
+    assert seen == sorted(docs) and fake.log and not _named(fake)
+    assert result["execution_state"] == "partial"
+    assert any("unresolved" in reason for reason in result["partial_reasons"])
+    rows = _runs(env, hid)
+    unread = [r for r in rows if r["target"] == "vault-net-1"]
+    assert [(r["question_id"], r["state"]) for r in unread] == [("orient", "unresolved")]
+    assert unread[0]["reason"] == ("the source was not read: the target matches a protected index pattern the "
+                                   "engine never reads")
+    asked = lambda found: {(r["question_id"], r["target"], r["state"]) for r in found
+                           if r["target"] not in ("*", "vault-net-1")}
+    assert asked(rows) == asked(_runs(env, plain_id)) and asked(rows)
+    assert result["board"]["entries"] == plain["board"]["entries"] > 0
+
+    seen.clear()
+    fake = _cluster(monkeypatch, with_vault)
+    resumed = qhunt.resume_question_hunt(settings, hid)
+    assert seen == sorted(docs) and fake.log and not _named(fake)
+    assert resumed["execution_state"] == "partial"
+    assert [(r["question_id"], r["state"]) for r in _runs(env, hid) if r["target"] == "vault-net-1"] == [
+        ("orient", "unresolved")]
+
+
+def test_a_pattern_protected_after_the_hunt_was_created_is_honoured_at_run_and_resume(env, monkeypatch):
+    from tests.questions_fake import WINDOW
+    from tests.test_questions_engine import hunt_docs
+    docs, contracts = hunt_docs()
+    with_vault = {**docs, "vault-net-1": docs["net-eve"][:5]}
+    live: dict = {}
+    seen = _profiler(monkeypatch, live)
+    _resolving(monkeypatch, with_vault)
+    hid = qhunt.create_question_hunt(env.settings, *WINDOW, created_by="t")
+    manifest = env.repo.get_hunt(hid)["manifest"]
+    assert "vault-net-1" in manifest["targets"] and "protected_targets" not in manifest["engine"]
+    live.update(contracts)
+    settings = _protecting(env, monkeypatch)
+    for again in (False, True):
+        seen.clear()
+        fake = _cluster(monkeypatch, with_vault)
+        result = (qhunt.resume_question_hunt(settings, hid) if again else qhunt.run_question_hunt(settings, hid))
+        assert seen == sorted(docs) and fake.log and not _named(fake)
+        assert result["execution_state"] == "partial"
+        unread = [r for r in _runs(env, hid) if r["target"] == "vault-net-1"]
+        assert [(r["question_id"], r["state"]) for r in unread] == [("orient", "unresolved")]
+        assert "protected index pattern" in unread[0]["reason"]
