@@ -70,6 +70,8 @@ EXECUTIVE_MENTION_CHARS = 160
 # the top of a question hunt's lead board the executive report lists, and the characters of a row key shown
 EXECUTIVE_LEADS = 25
 EXECUTIVE_LEAD_KEY_CHARS = 160
+# sources named per sentence about what orient found on them (the rest are counted)
+EXECUTIVE_SOURCES_NAMED = 10
 # recommended checks gathered from the findings when no recommendation set is in the manifest
 EXECUTIVE_CHECKS = 25
 # findings named per recommendation (the rest are counted; the technical report lists more)
@@ -723,6 +725,33 @@ def _key_text(key) -> str:
     return ", ".join(f"{name}={value}" for name, value in sorted((key or {}).items())) or "(no key)"
 
 
+def _source_sentences(sources: dict, technical_name: str) -> list[str]:
+    """What orient found on the hunt's sources that a reader of the scope must know, as facts: the sources with no
+    records in the hunt window (no question was asked on them), the sources that could not be read, and how many
+    have intervals without records. Nothing for a manifest that carries no such facts."""
+    if not sources.get("recorded") or not sources.get("total"):
+        return []
+    total, rows = sources["total"], sources.get("sources") or []
+    of = f"of {total} source{'' if total == 1 else 's'}"
+
+    def named(state: str) -> str:
+        names = [_short(row.get("target")) for row in rows if row.get("state") == state][:EXECUTIVE_SOURCES_NAMED]
+        rest = int(sources.get(state) or 0) - len(names)
+        return ", ".join(names) + (f", and {rest} more" if rest > 0 else "")
+
+    out = []
+    if count := sources.get("no_records"):
+        out.append(f"{count} {of} held no records in the hunt window, so no question was asked on "
+                   f"{'it' if count == 1 else 'them'}: {named('no_records')}.")
+    if count := sources.get("not_read"):
+        out.append(f"{count} {of} could not be read at orient and {'is' if count == 1 else 'are'} not counted as "
+                   f"searched: {named('not_read')}.")
+    if count := sources.get("with_gaps"):
+        out.append(f"{count} {of} {'has' if count == 1 else 'have'} intervals without records in the hunt window; "
+                   f"{technical_name} lists them under Question coverage, Sources at orient.")
+    return out
+
+
 def _lead_board(body: _Body, m: dict, technical_name: str) -> None:
     """A question hunt's ranked lead board, its question coverage, views and cost, summarised; the technical report
     and the web Leads tab hold every entry in full."""
@@ -770,6 +799,8 @@ def _lead_board(body: _Body, m: dict, technical_name: str) -> None:
         if coverage.get("not_askable_total"):
             body.p(f"{coverage['not_askable_total']} question(s) could not be asked on a source at orient; "
                    f"{technical_name} lists them and the web Question coverage page lists every one.")
+        for sentence in _source_sentences(coverage.get("sources") or {}, technical_name):
+            body.p(sentence)
         body.p(f"{coverage['not_run_note']}.", style="Muted")
     views = m.get("network_views") or {}
     if views:

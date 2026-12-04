@@ -6,6 +6,23 @@
 <p class="small"><a href="{{ head.hunt_url(h.id, '/leads') }}">← Lead board</a> · <a href="{{ views_url }}">Network views ({{ view_total }})</a></p>
 <p class="help small">{{ meaning }}. {{ not_run_note }}.</p>
 <p class="small">By state: {% for s, n in state_counts %}{{ s }} <b>{{ n }}</b>{% if not loop.last %} · {% endif %}{% else %}none{% endfor %}</p>
+{% if sources.recorded and sources.total %}
+{# What orient measured on each source. Source names and errors are untrusted text: autoescaped, never markup. #}
+{% if source_rows %}
+<section class="panel" id="sources">
+  <div class="panel-head"><h2>Sources at orient ({{ sources.total }})</h2></div>
+  <div class="panel-body">
+  <p class="help small">What orient measured on each source before any question was asked: {{ sources_summary }}. A source with 0 records in the hunt window was asked no question, so it has no question run below; a source that could not be read is not counted as searched. An interval without records is stated as measured: why it holds none is not known.</p>
+  <div class="table-wrap"><table class="grid"><thead><tr><th>Source</th><th>Role</th><th>What orient found</th><th>First record (UTC)</th><th>Last record (UTC)</th><th>Intervals without records</th><th>Canaries</th></tr></thead><tbody>
+  {% for s in source_rows %}<tr><td class="mono small">{{ s.target }}</td><td>{{ s.role or 'not recorded' }}</td><td class="small">{{ s.fact }}</td><td class="mono small">{{ s.first or '-' }}</td><td class="mono small">{{ s.last or '-' }}</td><td class="small">{{ s.gap_text }}</td><td class="small">{{ s.canary }}</td></tr>{% endfor %}
+  </tbody></table></div>
+  {% if sources.total > sources.shown %}<p class="help small">{{ sources.total - sources.shown }} more source(s) are not listed here: this page lists the first {{ sources.shown }}, and the counts above are of every source.</p>{% endif %}
+  </div>
+</section>
+{% else %}
+<p class="small">Sources at orient ({{ sources.total }}): {{ sources_summary }}. <a href="{{ sources_url }}">The table is on the first page</a>.</p>
+{% endif %}
+{% endif %}
 <div class="toolbar">
   <nav class="seg" aria-label="Filter by state">
     <a href="{{ head.hunt_url(h.id, '/questions') }}"{% if not state %} aria-current="true"{% endif %}>All <b>{{ totals.questions }}</b></a>

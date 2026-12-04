@@ -34,6 +34,11 @@ MANIFEST_QUESTION_RUNS = 5_000
 MANIFEST_NOT_ASKABLE = 1_000
 MANIFEST_VIEWS = 100
 MANIFEST_VIEW_ROWS = 20
+MANIFEST_SOURCES = 200                  # sources whose orient facts the manifest lists (its counts are of all)
+MANIFEST_SOURCE_GAPS = 20               # intervals without records listed per source
+WEB_SOURCES = 1_000                     # sources the web Question coverage page lists
+SOURCE_NAME_CHARS = 2_048               # a source name (it can be a comma-joined list of indices)
+SOURCE_ERROR_CHARS = 300
 # The rank tiers a cut list always holds the first entries of, however many entries rank above them: the answers
 # of strong questions and the mentions of offensive or dual-use tools. The top tier (indicator and alert entries)
 # grows with the hunt, one entry per signature and source, so a plain cut at the top of the board can leave every
@@ -271,6 +276,127 @@ def not_askable_at_orient(orient: dict) -> tuple[list, int]:
     return items[:MANIFEST_NOT_ASKABLE], max(total, len(items))
 
 
+def _count(value) -> int | None:
+    """A count as recorded, or None when the record holds none (a key an earlier run did not write, or no number)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _tally(value) -> int | None:
+    """A tally recorded as a count or as the list of what was counted."""
+    return len(value) if isinstance(value, list) else _count(value)
+
+
+def _text_or_none(value, chars: int) -> str | None:
+    return None if value is None or value == "" else clip(value, chars)[0]
+
+
+# how a source stands after orient, in the order a reader needs them: a source that was not read, one with no
+# records in the window (no question was asked on it), one whose count was not recorded, then the sources read
+_SOURCE_ORDER = {"not_read": 0, "no_records": 1, "not_recorded": 2, "records": 3}
+
+
+def orient_sources(orient, *, limit: int | None = None) -> dict:
+    """What orient measured on each source, read from its stored record: whether the source could be read, its
+    records in the hunt window, the first and last record, the intervals without records and the canary tally.
+
+    The record is read defensively: a key an earlier run did not write is None here (shown as not recorded), and a
+    source orient could not read has no record count at all, so it never reads as zero. At most `limit` rows are
+    returned (the sources a reader must see first, then those with gaps); the counts are of every source. Host
+    names the record also carries are telemetry and are left out."""
+    limit = MANIFEST_SOURCES if limit is None else limit
+    items = orient.get("sources") if isinstance(orient, dict) else None
+    out = {"recorded": isinstance(items, list), "total": 0, "shown": 0, "not_read": 0, "no_records": 0,
+           "not_recorded": 0, "with_gaps": 0, "sources": []}
+    if not isinstance(items, list):
+        return out
+    tallies = orient.get("canaries") if isinstance(orient.get("canaries"), dict) else {}
+    rows = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        target = str(item.get("target") if item.get("target") is not None else "")
+        error = _text_or_none(item.get("error"), SOURCE_ERROR_CHARS)
+        records = None if error else _count(item.get("records_in_window"))
+        state = "not_read" if error else "not_recorded" if records is None else "records" if records else "no_records"
+        spans = [[str(pair[0]), str(pair[1])] for pair in item.get("gaps") or []
+                 if isinstance(pair, (list, tuple)) and len(pair) == 2] if isinstance(item.get("gaps"), list) else []
+        gaps_total = _count(item.get("gaps_total"))
+        if state != "records":
+            gaps_total, spans = None, []            # intervals are measured only on a source that holds records
+        elif spans:
+            gaps_total = max(gaps_total or 0, len(spans))
+        tally = tallies.get(target) if isinstance(tallies.get(target), dict) else {}
+        failed = _count(tally.get("fail_total"))
+        unread = _count(tally.get("unread_total"))
+        rows.append({
+            "target": clip(target, SOURCE_NAME_CHARS)[0], "role": _text_or_none(item.get("role"), 64),
+            "state": state, "error": error, "records": records,
+            "first": _text_or_none(item.get("first"), 64), "last": _text_or_none(item.get("last"), 64),
+            "interval_s": _count(item.get("coverage_interval_s")), "gaps_total": gaps_total,
+            "gaps": spans[:MANIFEST_SOURCE_GAPS],
+            "canaries": {"passed": _count(tally.get("pass")),
+                         "failed": failed if failed is not None else _tally(tally.get("fail")),
+                         "unread": unread if unread is not None else _tally(tally.get("unread"))}})
+        if state != "records":
+            out[state] += 1
+        if gaps_total:
+            out["with_gaps"] += 1
+    rows.sort(key=lambda row: (_SOURCE_ORDER[row["state"]], not row["gaps_total"]))     # stable: recorded order within
+    out["total"] = len(rows)
+    out["sources"] = rows[:max(0, limit)]
+    out["shown"] = len(out["sources"])
+    return out
+
+
+def source_fact(source: dict) -> str:
+    """What orient found on one source, as a fact: never a cause (an empty interval is not called an outage)."""
+    state = source.get("state")
+    if state == "not_read":
+        return f"not read at orient: {source.get('error')}"
+    if state == "no_records":
+        return "0 records in the hunt window; no question was asked on this source"
+    if state == "not_recorded":
+        return "records in the hunt window: not recorded"
+    text = f"{source.get('records'):,} records in the hunt window"
+    if source.get("gaps_total"):
+        interval = source.get("interval_s")
+        text += (f"; no records in {source['gaps_total']} interval(s)"
+                 + (f" of {interval} s" if interval else ""))
+    return text
+
+
+def canary_text(source: dict) -> str:
+    """A source's canary tally (the checks that a query form finds a record known to be there)."""
+    tally = source.get("canaries") or {}
+    parts = [f"{tally[name]} {name}" for name in ("passed", "failed", "unread") if tally.get(name) is not None]
+    return ", ".join(parts) or "not recorded"
+
+
+def gap_text(source: dict, show=str) -> str:
+    """A source's intervals without records, for a table cell: how many and the spans the record lists. '-' for a
+    source with no records to measure; 'not recorded' when the record holds no count. `show` words a time."""
+    if source.get("state") != "records":
+        return "-"
+    total = source.get("gaps_total")
+    if total is None:
+        return "not recorded"
+    spans = source.get("gaps") or []
+    if not total or not spans:
+        return str(total)
+    rest = total - len(spans)
+    return (f"{total}: " + "; ".join(f"{show(start)} to {show(end)}" for start, end in spans)
+            + (f" ({rest} more)" if rest > 0 else ""))
+
+
+def sources_summary(sources: dict) -> str:
+    """The sources counted by how they stood at orient."""
+    parts = [f"{sources.get(key, 0)} {text}" for key, text in (
+        ("not_read", "could not be read"), ("no_records", "held no records in the hunt window"),
+        ("not_recorded", "with no recorded count"), ("with_gaps", "with intervals without records"))
+        if sources.get(key)]
+    return ", ".join(parts) or "every source was read and held records in the hunt window"
+
+
 def deferred_view(run: dict) -> dict:
     return {"question_id": run["question_id"], "rule_ids": run["rule_ids"] or [], "target": run["target"],
             "family": run["family"], "reason": run["reason"], "status": NOT_ASSESSED_YET}
@@ -284,6 +410,9 @@ def question_coverage(repo, hunt_id: str) -> dict:
     not_askable, not_askable_total = not_askable_at_orient((orient_audit or {}).get("detail") or {})
     undone, deferred = store.not_asked_split(hunt_id, UNDONE_REASON_PREFIXES)
     return {
+        # what orient measured on each source: a source with no records in the window is asked no question and
+        # so has no question run; it is stated here or nowhere
+        "sources": orient_sources((orient_audit or {}).get("detail") or {}),
         # questions this engine does not ask yet (catalog deferrals): not assessed, never a negative, and not a
         # reason the hunt is partial
         "not_assessed_yet": [deferred_view(run) for run in store.deferred_runs(

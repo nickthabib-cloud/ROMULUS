@@ -9,12 +9,17 @@ from romulus.detect.netdef import coverage_shown
 from romulus.evidence.mentions import MENTION_LABEL_SHORT
 from romulus.report import ai_refs
 from romulus.report.mentions import coverage_lines, snippet
+from romulus.report.questions import WEB_SOURCES as QUESTION_WEB_SOURCES
+from romulus.report.questions import canary_text as question_canary_text
+from romulus.report.questions import gap_text as question_gap_text
 from romulus.report.questions import more_text as question_more
 from romulus.report.questions import non_answer_text as question_non_answer_text
 from romulus.report.questions import outcome_text as question_outcome_text
 from romulus.report.questions import partial_text as question_partial_text
 from romulus.report.questions import pick_entries as question_pick_entries
 from romulus.report.questions import pick_text as question_pick_text
+from romulus.report.questions import source_fact as question_source_fact
+from romulus.report.questions import sources_summary as question_sources_summary
 from romulus.report.questions import state_counts as question_state_counts
 
 BANNER = "UNCLASSIFIED // FOR TRAINING USE"
@@ -905,6 +910,33 @@ def _lead_board_section(m: dict) -> list[str]:
     return out
 
 
+def _orient_sources_lines(sources: dict) -> list[str]:
+    """What orient measured on each source, as facts in one table. A source with no records in the hunt window is
+    asked no question and so has no question run: this table is where the report says so. Source names and errors
+    are untrusted text, shown as inert cells. A manifest that carries no such facts adds nothing."""
+    if not sources.get("recorded") or not sources.get("total"):
+        return []
+    out = [f"**Sources at orient** ({sources['total']})", "",
+           (f"What orient measured on each source before any question was asked: "
+            f"{cell(question_sources_summary(sources))}. A source with 0 records in the hunt window was asked no "
+            "question, so it has no row among the question runs below; a source that could not be read is not "
+            "counted as searched. An interval without records is stated as measured: why it holds none is not "
+            "known."), "",
+           ("| Source | Role | What orient found | First record (UTC) | Last record (UTC) | Intervals without "
+            "records | Canaries |"), "|---|---|---|---|---|---|---|"]
+    for source in sources.get("sources") or []:
+        out.append(f"| {cell(source.get('target'))} | {cell(source.get('role') or 'not recorded')} | "
+                   f"{cell(question_source_fact(source))} | {cell(display_time(source.get('first')) or '-')} | "
+                   f"{cell(display_time(source.get('last')) or '-')} | "
+                   f"{cell(question_gap_text(source, display_time))} | {cell(question_canary_text(source))} |")
+    out.append("")
+    if sources["total"] > len(sources.get("sources") or []):
+        out += [(f"_{sources['total'] - len(sources.get('sources') or [])} more source(s) are not listed here; the "
+                 f"counts above are of every source, and the web Question coverage page lists up to "
+                 f"{QUESTION_WEB_SOURCES} in the same order._"), ""]
+    return out
+
+
 def _question_coverage_section(m: dict) -> list[str]:
     coverage = m.get("question_coverage")
     if coverage is None:
@@ -914,6 +946,7 @@ def _question_coverage_section(m: dict) -> list[str]:
            + (cell(", ".join(f"{state} {n}" for state, n in question_state_counts(coverage))) or "none")
            + "; by family: "
            + (cell(", ".join(f"{family} {n}" for family, n in coverage["families"].items())) or "none") + ".", ""]
+    out += _orient_sources_lines(coverage.get("sources") or {})
     runs = coverage.get("runs") or []
     if runs:
         out += [("| Question | Source | Family | Strong | State | N | U | Reason | Requests | Rows read | Fetched | "

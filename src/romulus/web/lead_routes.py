@@ -165,7 +165,14 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
         deferred_rows = store.deferred_runs(hunt_id, UNDONE_REASON_PREFIXES, after_seq=deferred_after,
                                             limit=DEFERRED_PAGE + 1)
         deferred = deferred_rows[:DEFERRED_PAGE]
+        # what orient measured on each source, from the record already loaded: bounded rows, counts of every source
+        sources = report_questions.orient_sources(orient, limit=report_questions.WEB_SOURCES)
+        source_rows = [{**row, "fact": report_questions.source_fact(row), "gap_text": report_questions.gap_text(row),
+                        "canary": report_questions.canary_text(row)} for row in sources["sources"]]
         return hunt_page(request, "hunt_questions.html", u, h, "leads", runs=page, totals=totals, state=state,
+                         sources=sources, source_rows=source_rows if after < 0 else [],
+                         sources_summary=report_questions.sources_summary(sources),
+                         sources_url=hunt_url(hunt_id, "/questions", state=state) + "#sources",
                          meaning=report_questions.COVERAGE_MEANING, not_run_note=report_questions.NOT_RUN_NOTE,
                          state_counts=report_questions.state_counts({
                              "states": totals["states"], "positive_only_zeros": store.reason_count(
