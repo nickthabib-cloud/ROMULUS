@@ -565,3 +565,21 @@ def test_raising_a_minimum_of_one_leaves_the_entry_the_whole_question_and_not_co
     assert {row.key["source.ip"] for row in e.rows} == {"10.0.0.0", "10.0.0.1", "10.0.0.2"}
     assert all(row.query is None or reader.count(None, IDX, row.query) == row.count for row in e.rows)
     assert any("rows seen fewer than 2 times are not listed" in note for note in e.notes)
+
+
+def test_a_broad_entry_shows_the_questions_own_rows_not_a_coarser_key_of_them():
+    # eight hosts with three records each: too many rows and records for an answer at any step, so the entry is
+    # broad; its rows are the hosts (the question's own key, read whole), not the one dataset they share
+    docs = []
+    for s in range(8):
+        docs += [flow(f"{s}-{i}", T(i), source__ip=f"10.0.0.{s}") for i in range(3)]
+    q = question(min_count=1, judgment=True, stack_key=["source.ip", "event.dataset"],
+                 coarser_keys=[["event.dataset"]])
+    _o, sink, es, _ = run(docs, q)
+    assert sink.runs[0].state == "broad"
+    e = only_entry(sink)
+    assert e.kind == "broad" and e.n == 24 and e.n_cited == 0 and not e.complete and e.rows_total == 8
+    assert len(e.rows) == min(budget.BROAD_TOP, budget.ROW_ANSWER)
+    assert all(set(row.key) == {"source.ip", "event.dataset"} for row in e.rows)
+    reader = Reader(es, budget.HuntBudget())
+    assert all(reader.count(None, IDX, row.query) == row.count == 3 for row in e.rows)

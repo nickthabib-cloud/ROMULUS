@@ -101,6 +101,55 @@ def test_program_names_match_by_basename_on_host_sources():
     assert e.lane == "lead" and e.strong and any("high lane" in n for n in e.notes)
 
 
+def timed_out_body():
+    return {"timed_out": True, "_shards": {"failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}}}
+
+
+def test_a_failed_indicator_lookup_on_one_field_keeps_what_the_other_fields_matched():
+    docs = [{"_id": f"p{i}", "@timestamp": T(i), "host.name": "h1", "process.name": "linpeas.sh",
+             "process.executable": "/tmp/linpeas.sh"} for i in range(3)]
+    lists = IndicatorSet([ind("ind.tool.linpeas", "program_name", "linpeas.sh", lane="high")])
+    kb, _o, sink, es = setup({"host-a": docs}, {"host-a": contract("host-a", role="host", os_family="linux")})
+    kb.indicators(K.load_known_bad(), lists, list)
+    whole = sink.run("ioc.indicator_match/program_name", "host-a")
+    assert whole.state == "rows_judged" and whole.n == 6
+    # the lookup on one of the two fields times out: the other field's matches are still an entry
+    kb, _o, sink, es = setup({"host-a": docs}, {"host-a": contract("host-a", role="host", os_family="linux")})
+    es.fail = lambda kind, target, body: timed_out_body() if "process.executable" in str(body) else None
+    kb.indicators(K.load_known_bad(), lists, list)
+    r = sink.run("ioc.indicator_match/program_name", "host-a")
+    assert r.state == "unresolved" and r.n == 3 and r.reason.startswith("3 records matched, and a lookup failed")
+    e = sink.entries["ioc.indicator_match/program_name|host-a|indicator|ind.tool.linpeas"]
+    assert [row.key for row in e.rows] == [{"process.name": "linpeas.sh"}] and e.rows[0].count == 3
+
+
+def test_alerts_are_listed_when_the_count_of_alerts_without_a_signature_cannot_be_read():
+    docs = [alert(i, 100, 3) for i in range(4)] + [alert(10 + i, 200, 1) for i in range(2)]
+    kb, o, sink, es = setup({"net-a": docs})
+    es.fail = lambda kind, target, body: (timed_out_body() if "must_not" in str(body) and "aggs" not in body
+                                          else None)
+    kb.alerts(K.load_known_bad(), o, list)
+    run = sink.run("net.suricata_alert_stack/alerts/eve-typed", "net-a")
+    assert run.state == "rows_judged" and run.n == 6 and run.u is None
+    assert any(s.get("step") == "unjudgeable" for s in run.steps)
+    assert alert_entry(sink, "100").n == 4 and alert_entry(sink, "200").n == 2
+
+
+def test_an_alert_stack_refused_after_alerts_were_counted_is_unresolved_with_its_count():
+    from romulus.errors import SourceError
+    docs = [alert(i, 100, 3) for i in range(4)] + [alert(10 + i, 200, 1) for i in range(2)]
+    kb, o, sink, es = setup({"net-a": docs})
+
+    def fail(kind, target, body):
+        if "composite" in str(body):
+            raise SourceError("HTTP 400 secret-value", status=400)
+    es.fail = fail
+    kb.alerts(K.load_known_bad(), o, list)
+    run = sink.run("net.suricata_alert_stack/alerts/eve-typed", "net-a")
+    assert run.state == "unresolved" and run.n == 6 and run.reason.startswith("6 records matched")
+    assert "secret-value" not in run.reason
+
+
 def alert_entry(sink, sig):
     """The one alert entry of a signature id (its key also digests the signature text and severity)."""
     found = [e for k, e in sink.entries.items() if e.kind == "alert" and k.split("|")[3] == sig]

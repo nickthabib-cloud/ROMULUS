@@ -650,6 +650,7 @@ class Ladder:
     def _refine(self, p, o, base, keys, N, measure, judgment, strong, mc, rs) -> None:
         v = p.variant
         last: dict = {"rows": None, "query": base, "keys": keys, "fits": None, "total": 0}
+        own: dict = {}          # the whole question stacked by its own key, when that stack fit one page
         fit_pages: list = []
 
         def finish(state: str, hits: list[dict]):
@@ -686,6 +687,8 @@ class Ladder:
             last.update(rows=pr.rows, query=query, keys=ks, fits=pr.fits, total=pr.total_rows)
             if not pr.fits:
                 return "over", None
+            if first:
+                own.update(last)
             chosen, S = self.select(pr.rows, ks, rs, mc)
             rec["S"], rec["rows_selected"] = S, len(chosen)
             if first or step.startswith("coarser_keys"):
@@ -840,15 +843,21 @@ class Ladder:
         if strong:
             self._stream(o, base, N, [], "time (no refinement reached the fetch ceiling)")
             return
-        self._broad(o, last)
+        # a coarser key of the same question says less than the question's own rows: when those were read whole,
+        # the broad entry shows them (a mention then names its hosts, not only its datasets)
+        self._broad(o, own if own and last["query"] is base and list(last["keys"]) != keys else last)
 
     def _broad(self, o: Outcome, last: dict) -> None:
         rows = last["rows"] or []
         top = sorted(rows, key=lambda r: (-r[1], tuple(str(x) for x in r[0])))[:budget.BROAD_TOP]
         ks = last["keys"]
+        # a long query is kept once, on the entry: its rows then re-count with it and their key values
+        exact = last["query"] is not o.query or len(json.dumps(o.query, default=str)) <= ROW_QUERY_CHARS
+        if not exact:
+            o.notes.append(NOTE_ROW_RECOUNT)
         o.rows = [LeadRow(key=dict(zip(ks, vals)), count=dc,
                           measure=({"type": "row", "value": m} if m is not None else None),
-                          query=AND(last["query"], row_query(ks, vals))) for vals, dc, m in top]
+                          query=AND(last["query"], row_query(ks, vals)) if exact else None) for vals, dc, m in top]
         o.rows_total = last["total"] or (len(rows) if rows else None)
         o.state, o.kind, o.complete = "broad", "broad", False
         o.notes.append("too broad after refinement: unresolved for negatives; its largest rows are shown as counts "

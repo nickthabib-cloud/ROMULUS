@@ -256,18 +256,22 @@ class KnownBad:
                 if after is None:
                     return out, True
 
-        def look(f, form, chunk) -> int:
+        pending = [0]           # matches counted by the lookup in hand, before its values are stacked
+
+        def look(f, form, chunk, top=True) -> int:
             """Count a chunk; stack its matches; a chunk whose stack overflows is split, down to one value."""
             cq = AND(W, _chunk_query(f, form, chunk))
             n = self.reader.count(acct, s.target, cq)
             steps.append({"step": "lookup", "field": f, "values": len(chunk), "N": n})
+            if top:
+                pending[0] = n
             if not n:
                 return 0
             vals_read, complete = stack(cq, f)
             if not complete and len(chunk) > 1:
                 steps[-1]["split"] = True
                 mid = len(chunk) // 2
-                return look(f, form, chunk[:mid]) + look(f, form, chunk[mid:])
+                return look(f, form, chunk[:mid], top=False) + look(f, form, chunk[mid:], top=False)
             for val, dc in vals_read.items():
                 matched[(f, val)] = matched.get((f, val), 0) + dc
             if not complete:
@@ -275,12 +279,25 @@ class KnownBad:
                 steps[-1]["rows_read_in_part"] = True
             return n
 
-        try:
-            for f, form in usable:
-                size = CHUNK[form]
-                vals = sorted({v for v, _ind in values})
+        failure, lost = None, 0
+        for f, form in usable:
+            size = CHUNK[form]
+            vals = sorted({v for v, _ind in values})
+            try:
                 for i in range(0, len(vals), size):
+                    pending[0] = 0
                     total += look(f, form, vals[i:i + size])
+                    pending[0] = 0
+            except (NotAskable, Unresolved, GuardError) as e:
+                # a lookup on this field failed: the other fields are still looked up, what matched is still
+                # listed, and the kind is left unresolved
+                failure = failure or e
+                lost += pending[0]
+                pending[0] = 0
+        known = total + lost
+        try:
+            if failure is not None and not known:
+                raise failure
             # map record values back to indicators
             per_ind: dict[str, list] = {}
             forms = dict(usable)
@@ -303,7 +320,12 @@ class KnownBad:
                                       overflow=over_ind.get(ind.id))
             steps.append({"step": "positive_only", "note": POSITIVE_ONLY})
             reason = None
-            if overflow:
+            if failure is not None:
+                state = "unresolved"
+                reason = (f"{known} records matched, and a lookup failed ("
+                          + ("the cluster refused a query form" if isinstance(failure, NotAskable) else str(failure))
+                          + "): the entries list what the other lookups read")[:300]
+            elif overflow:
                 state = "broad"
                 reason = (f"{len(overflow)} indicator value(s) matched more distinct values than the stack read "
                           f"allows: their entries show the count and the rows read, and the rest was not listed")
@@ -312,13 +334,17 @@ class KnownBad:
             else:
                 state, reason = "small", POSITIVE_ONLY_REASON
             self.emit_run(QuestionRun(question_id=run_id, rule_ids=(content.indicator_rule,), target=s.target,
-                                      family="indicator", strong=strong, state=state, n=total, u=None,
+                                      family="indicator", strong=strong, state=state,
+                                      n=known if failure is not None else total, u=None,
                                       reason=reason, steps=tuple(steps), counters=acct.counters()))
         except (NotAskable, Unresolved, GuardError) as e:
-            state = "not_askable" if isinstance(e, NotAskable) else "unresolved"
+            # with matches counted, a refused request leaves them unlisted: unresolved, never not askable
+            state = "not_askable" if isinstance(e, NotAskable) and not known else "unresolved"
+            reason = (f"{known} records matched, but a later request could not be asked on this source: {e}"[:300]
+                      if known and isinstance(e, NotAskable) else str(e))
             self.emit_run(QuestionRun(question_id=run_id, rule_ids=(content.indicator_rule,), target=s.target,
-                                      family="indicator", strong=strong, state=state, n=None, reason=str(e),
-                                      steps=tuple(steps), counters=acct.counters()))
+                                      family="indicator", strong=strong, state=state, n=known or None,
+                                      reason=reason, steps=tuple(steps), counters=acct.counters()))
 
     def _row(self, s, acct, query, keys, vals, per) -> tuple[LeadRow, list[dict]]:
         aggs = {"first": {"min": {"field": s.contract.time_field, **date_format(s.contract)}},
@@ -420,10 +446,18 @@ class KnownBad:
         meaning = meaning_of(shape.rule)
         W = window_clause(s.contract, self.start, self.end)
         base = AND(W, shape.cls)
+        N = None
         try:
             N = self.reader.count(acct, s.target, base)
-            U = self.reader.count(acct, s.target, AND(base, {"bool": {"must_not": [{"exists": {"field":
-                                                                                                shape.signature}}]}}))
+            try:
+                U = self.reader.count(acct, s.target, AND(base, {"bool": {"must_not": [{"exists": {"field":
+                                                                                                    shape.signature}}]}}))
+            except (Unresolved, GuardError) as e:
+                if not N:
+                    raise           # a zero needs U: without it the stack has no answer
+                U = None
+                steps.append({"step": "unjudgeable", "note": f"alert records without a signature were not counted "
+                                                             f"({e}); the alerts are listed"})
             keys = [shape.signature]
             if shape.label and s.aggregatable(shape.label):
                 keys.append(shape.label)
@@ -479,9 +513,12 @@ class KnownBad:
                                       strong=True, state=state, n=N, u=U, reason=reason,
                                       steps=tuple(steps), counters=acct.counters()))
         except (NotAskable, Unresolved, GuardError) as e:
-            state = "not_askable" if isinstance(e, NotAskable) else "unresolved"
+            # with alerts counted, a refused request leaves them unlisted: unresolved, never not askable
+            state = "not_askable" if isinstance(e, NotAskable) and not N else "unresolved"
+            reason = (f"{N} records matched, but a later request could not be asked on this source: {e}"[:300]
+                      if N and isinstance(e, NotAskable) else str(e))
             self.emit_run(QuestionRun(question_id=run_id, rule_ids=(shape.rule,), target=s.target, family="alert",
-                                      strong=True, state=state, reason=str(e), steps=tuple(steps),
+                                      strong=True, state=state, n=N or None, reason=reason, steps=tuple(steps),
                                       counters=acct.counters()))
 
     def _alert_entry(self, shape, s, acct, base, keys, vals, dc, sev, per, run_id, meaning) -> None:
