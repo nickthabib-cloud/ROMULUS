@@ -147,7 +147,9 @@ def test_markdown_and_the_executive_report_state_the_source_facts():
     assert ("2 of 6 sources held no records in the hunt window, so no question was asked on them: logs-empty, "
             "logs-<script>") in document
     assert "1 of 6 sources could not be read at orient and is not counted as searched: logs-broken" in document
-    assert "1 of 6 sources has intervals without records" in document
+    # intervals without records are ordinary on a quiet source: they stay in the technical report's table
+    assert "intervals without records" not in document
+    assert "technical.md lists every source's records under Question coverage, Sources at orient." in document
 
 
 def test_a_source_list_longer_than_the_report_holds_is_cut_with_its_count(monkeypatch):

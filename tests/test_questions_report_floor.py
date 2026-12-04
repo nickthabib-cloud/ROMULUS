@@ -146,6 +146,8 @@ def test_a_board_with_more_top_tier_entries_than_the_report_holds_still_reports_
     assert (f"; these are not the board's first {listed}: the board's first {listed - 2 * floor} in rank order, then "
             "the first entries of strong questions") in document
     assert f"IDS alert stack {listed - 2 * floor} of {limit + 5}" in document
+    assert "technical.md details more of the board's entries, picked the same way, with their rows" in document
+    assert "details the top entries" not in document
     assert f"entries of strong questions {floor} of 3" in document and f"mention {floor} of 4" in document
     for name in ("title-strong-000", "title-mention-000", "title-alert-000"):
         assert name in document, name
@@ -165,6 +167,7 @@ def test_a_board_that_fits_is_reported_whole_in_rank_order_with_the_wording_it_h
     assert "would otherwise leave out" not in text
     document = _docx_text(m)
     assert "8 listed here in rank order (" in document and "would otherwise leave out" not in document
+    assert "technical.md details the top entries with their rows, exemplars and reproducing queries" in document
 
 
 def test_a_manifest_cut_at_the_top_of_one_tier_says_top(monkeypatch):

@@ -727,8 +727,9 @@ def _key_text(key) -> str:
 
 def _source_sentences(sources: dict, technical_name: str) -> list[str]:
     """What orient found on the hunt's sources that a reader of the scope must know, as facts: the sources with no
-    records in the hunt window (no question was asked on them), the sources that could not be read, and how many
-    have intervals without records. Nothing for a manifest that carries no such facts."""
+    records in the hunt window (no question was asked on them) and the sources that could not be read. Intervals
+    without records are ordinary on a quiet source and stay in the technical report's table. Nothing for a
+    manifest that carries no such facts."""
     if not sources.get("recorded") or not sources.get("total"):
         return []
     total, rows = sources["total"], sources.get("sources") or []
@@ -746,9 +747,8 @@ def _source_sentences(sources: dict, technical_name: str) -> list[str]:
     if count := sources.get("not_read"):
         out.append(f"{count} {of} could not be read at orient and {'is' if count == 1 else 'are'} not counted as "
                    f"searched: {named('not_read')}.")
-    if count := sources.get("with_gaps"):
-        out.append(f"{count} {of} {'has' if count == 1 else 'have'} intervals without records in the hunt window; "
-                   f"{technical_name} lists them under Question coverage, Sources at orient.")
+    if out:
+        out.append(f"{technical_name} lists every source's records under Question coverage, Sources at orient.")
     return out
 
 
@@ -767,9 +767,9 @@ def _lead_board(body: _Body, m: dict, technical_name: str) -> None:
     which = question_pick_text(board, shown)
     body.p(f"{board['total']} lead entr{'y' if board['total'] == 1 else 'ies'} ({kinds}); {len(shown)} listed here "
            f"in rank order ({board['order']})"
-           + (f"; these are not the board's first {len(shown)}: {which}" if which else "")
-           + f". {technical_name} details the top entries with their rows, exemplars "
-           "and reproducing queries; the web Leads tab shows every entry.")
+           + (f"; these are not the board's first {len(shown)}: {which}. {technical_name} details more of the "
+              "board's entries, picked the same way," if which else f". {technical_name} details the top entries")
+           + " with their rows, exemplars and reproducing queries; the web Leads tab shows every entry.")
     body.p(f"Strong entries: {board['strong_note']}. A mention names a tool in text a record contains; it is not "
            "evidence that the tool ran. A broad entry is unresolved for negatives.", style="Muted")
     if shown:
