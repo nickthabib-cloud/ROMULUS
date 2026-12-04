@@ -20,7 +20,7 @@ from romulus.questions.guard import GuardError, is_protected
 from romulus.questions.known_bad import KnownBad, load_known_bad
 from romulus.questions.ladder import Ladder, Part, emit, not_asked_run
 from romulus.questions.mentions import TELEMETRY, families_of, mention_question, source_fields
-from romulus.questions.orient import Orienter
+from romulus.questions.orient import UNREAD, Orienter
 from romulus.questions.reader import AND, NotAskable, Reader, Unresolved, window_clause
 from romulus.questions.views import Views, load_views
 
@@ -269,18 +269,31 @@ class _Run:
                 reason="the mention pattern files differ from those pinned when the hunt was created, and were "
                        "asked as they are now: " + _listed(differs)))
         o = orienter.o
-        asked = not_askable = 0
+        asked = not_askable = fields_unread = 0
         for target, s in sorted(o.sources.items()):
             if s.error or not s.records:
                 continue
-            fields, dropped = self._mention_fields(orienter, s)
+            fields, dropped, unread = self._mention_fields(orienter, s)
+            if unread:
+                # a canary that could not run says nothing about its field: the patterns are not asked there, which
+                # is left unresolved (the hunt is partial), and are still asked on the source's other fields
+                fields_unread += len(unread)
+                self.record(QuestionRun(
+                    question_id="mention/all", rule_ids=(), target=target, family="mention", strong=False,
+                    state="unresolved",
+                    reason=(("the mention patterns were not asked on fields of this source whose canary could not "
+                             "run: " if fields else
+                             "no mention pattern was asked on this source: the canary could not run on ")
+                            + _listed(unread)
+                            + (f" (and failed on {', '.join(dropped[:5])})" if dropped and not fields else ""))))
             if not fields:
-                not_askable += 1
-                self.record(QuestionRun(question_id="mention/all", rule_ids=(), target=target, family="mention",
-                                        strong=False, state="not_askable",
-                                        reason="the source maps no searchable free-text field the mention patterns "
-                                               "are asked on" + (f" (canary failed on {', '.join(dropped[:5])})"
-                                                                 if dropped else "")))
+                if not unread:
+                    not_askable += 1
+                    self.record(QuestionRun(
+                        question_id="mention/all", rule_ids=(), target=target, family="mention", strong=False,
+                        state="not_askable",
+                        reason="the source maps no searchable free-text field the mention patterns are asked on"
+                               + (f" (canary failed on {', '.join(dropped[:5])})" if dropped else "")))
                 continue
             too_long = self._unindexed(s, fields)
             fams = set(families_of(s))
@@ -317,14 +330,16 @@ class _Run:
                 outcome.extra_entities = {"pattern": (pattern.id,)}
                 if dropped:
                     outcome.notes.append("fields not asked (their canary failed): " + ", ".join(dropped[:10]))
+                if unread:
+                    outcome.notes.append("fields not asked (their canary could not run): " + ", ".join(unread[:10]))
                 if too_long and outcome.state not in ("not_askable", "unresolved"):
                     outcome.u = sum(too_long.values())
                     outcome.notes.append("keyword values too long to index were not searched: " + ", ".join(
                         f"{n} records in {f}" for f, n in sorted(too_long.items())[:10]))
                 emit(outcome, counted, self.window)
                 asked += 1
-        return {"asked": asked, "not_askable": not_askable, "patterns": len(patterns.patterns),
-                "digest": patterns.digest, "files_differing_from_pin": differs}
+        return {"asked": asked, "not_askable": not_askable, "fields_unread": fields_unread,
+                "patterns": len(patterns.patterns), "digest": patterns.digest, "files_differing_from_pin": differs}
 
     def _unindexed(self, s, fields) -> dict:
         """Per keyword field a mention is asked on: the records in the window whose value was too long to index
@@ -344,18 +359,23 @@ class _Run:
         return out
 
     @staticmethod
-    def _mention_fields(orienter: Orienter, s) -> tuple[list, list]:
-        """The source's mention fields whose query forms pass their canaries."""
-        out, dropped = [], []
+    def _mention_fields(orienter: Orienter, s) -> tuple[list, list, list]:
+        """(the source's mention fields whose query forms pass their canaries, the fields a canary failed on, the
+        fields a canary could not run on)."""
+        out, dropped, unread = [], [], []
         for f, kind, twin in source_fields(s):
             forms = ["match_phrase", "wildcard"] if kind in ("text", "json") else ["wildcard"]
-            bad = [form for form in forms if orienter.canary(s, form, f).startswith("fail")]
-            if bad:
+            results = [orienter.canary(s, form, f) for form in forms]
+            if any(r.startswith(UNREAD) for r in results):
+                if f not in unread:
+                    unread.append(f)
+                continue
+            if any(r.startswith("fail") for r in results):
                 if f not in dropped:
                     dropped.append(f)
                 continue
             out.append((f, kind, twin))
-        return out, dropped
+        return out, dropped, unread
 
 
 def _matches(compiled, text: str) -> bool:

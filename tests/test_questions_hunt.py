@@ -546,10 +546,11 @@ MENTION_PATTERN = """\
 """
 
 
-def _small_hunt(env, monkeypatch, tmp_path, *, fail=None):
-    """A question hunt over one Linux host source whose records name a tool, with the mention patterns in a
-    directory only the settings name. Returns (the pattern file, create, run): `run(hunt_id=None)` creates a hunt
-    when given none and runs it on a new in-memory cluster carrying the settings."""
+def _small_hunt(env, monkeypatch, tmp_path, *, network: list | None = None):
+    """A question hunt over one source, with the mention patterns in a directory only the settings name: a Linux host
+    source whose records name a tool, or a network source holding the `network` records. Returns (the pattern file,
+    create, run): `run(hunt_id=None, fail=None, resume=False)` creates a hunt when given none and runs (or resumes)
+    it on a new in-memory cluster carrying the settings, whose reads `fail` may break."""
     from tests.questions_fake import WINDOW, FakeES, T
     from tests.questions_fake import contract as source_contract
     patterns = tmp_path / "site-mentions"
@@ -557,8 +558,12 @@ def _small_hunt(env, monkeypatch, tmp_path, *, fail=None):
     (patterns / "p.yaml").write_text(MENTION_PATTERN, encoding="utf-8")
     monkeypatch.delenv("ROMULUS_MENTION_DIR", raising=False)
     settings = env.settings.model_copy(update={"mention_dir": patterns})
-    docs = {"host-a": [{"_id": f"m{i}", "@timestamp": T(i), "host.name": "web-1", "process.name": "sh",
-                        "message": f"GET /tools/linpeas.sh HTTP/1.1 {i}"} for i in range(4)]}
+    if network is None:
+        docs = {"host-a": [{"_id": f"m{i}", "@timestamp": T(i), "host.name": "web-1", "process.name": "sh",
+                            "message": f"GET /tools/linpeas.sh HTTP/1.1 {i}"} for i in range(4)]}
+        contracts = {"host-a": source_contract("host-a", role="host", os_family="linux")}
+    else:
+        docs, contracts = {"net-a": network}, {"net-a": source_contract("net-a")}
     live: dict = {}
     _profiler(monkeypatch, live)
 
@@ -567,13 +572,14 @@ def _small_hunt(env, monkeypatch, tmp_path, *, fail=None):
         _resolving(monkeypatch, docs)
         return qhunt.create_question_hunt(settings, *WINDOW, created_by="t")
 
-    def run(hunt_id=None):
+    def run(hunt_id=None, fail=None, resume=False):
         hunt_id = hunt_id or create()
-        live["host-a"] = source_contract("host-a", role="host", os_family="linux")
+        live.update(contracts)
         fake = FakeES(docs, text_fields=("message",), fail=fail)
         fake.settings = settings
         monkeypatch.setattr(es_module, "ElasticClient", lambda _s: fake)
-        return hunt_id, qhunt.run_question_hunt(settings, hunt_id), fake
+        result = (qhunt.resume_question_hunt if resume else qhunt.run_question_hunt)(settings, hunt_id)
+        return hunt_id, result, fake
     return patterns / "p.yaml", create, run
 
 
@@ -594,3 +600,35 @@ def test_the_mention_patterns_of_the_settings_are_asked_and_a_changed_set_leaves
     assert [(r["target"], r["state"]) for r in changed] == [("*", "unresolved")]
     assert changed[0]["reason"].endswith("asked as they are now: p.yaml")
     assert store.entry(hid, entry_key="mention.tool_linpeas/text|host-a|mention")["n"] == 4
+
+
+@pytest.mark.parametrize("canary, question", [
+    ("field", "net.dns_nxdomain_burst/view/eve-typed"),
+    ("unindexed values", "net.horizontal_sweep/strong-tcp/eve-typed"),
+])
+def test_a_canary_that_timed_out_leaves_the_hunt_partial_and_one_the_cluster_refused_does_not(env, monkeypatch,
+                                                                                             tmp_path, canary,
+                                                                                             question):
+    from tests.questions_fake import TIMED_OUT, fault
+    from tests.test_questions_orient import IGNORED_CANARY, WILDCARD_CANARY, dns_answers, flows
+    text, records = (WILDCARD_CANARY, dns_answers()) if canary == "field" else (IGNORED_CANARY, flows(5))
+    _file, _create, run = _small_hunt(env, monkeypatch, tmp_path, network=records)
+    row = lambda hunt_id: [(r["state"], r["reason"]) for r in _runs(env, hunt_id) if r["question_id"] == question]
+    # the cluster answers every read: the question is asked and the hunt is complete
+    hid, result, _fake = run()
+    assert result["execution_state"] == "completed_within_scope", result["partial_reasons"]
+    assert [state for state, _reason in row(hid)] == ["small"]
+    # the cluster refuses the canary's form: a failed form, not askable, and nothing is left to ask again
+    hid, result, _fake = run(fail=fault(text, 400))
+    assert result["execution_state"] == "completed_within_scope", result["partial_reasons"]
+    assert [state for state, _reason in row(hid)] == ["not_askable"]
+    # the canary timed out: nothing is known about the form, so the question is unresolved and the hunt partial
+    hid, result, _fake = run(fail=fault(text, TIMED_OUT))
+    assert result["execution_state"] == "partial"
+    assert any(reason.endswith("question(s) unresolved") for reason in result["partial_reasons"])
+    (state, reason), = row(hid)
+    assert state == "unresolved" and "canary" in reason and reason.endswith("could not run: timed out")
+    # so the hunt can be resumed, and asks the question once the cluster answers
+    hid, result, _fake = run(hid, resume=True)
+    assert result["execution_state"] == "completed_within_scope", result["partial_reasons"]
+    assert [state for state, _reason in row(hid)] == ["small"]

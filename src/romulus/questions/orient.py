@@ -7,7 +7,8 @@ holds records of its class in the window and every field the variant needs exist
 the query forms the variants use before their answers are trusted: a wildcard or prefix pattern finds a value known to
 be in the field, a phrase finds a token known to be in the text, and the record field listing unindexed values can be
 searched. A variant whose form fails its canary on a source is not askable there, with the reason; its zero is never
-reported as a negative.
+reported as a negative. A canary that could not run (a timeout, a failed request) proves nothing about the form: the
+variant is unresolved there, not a failed form.
 
 Kept variants are grouped into parts: the sources of one variant that share a time field are asked together as one
 comma-joined target (an index pattern resolved to daily indices is one part), up to the request line's length.
@@ -44,6 +45,9 @@ GENERIC_TOKENS = ("syscall", "session", "error", "user", "process", "windows", "
 HOST_FIELDS = {"network": ("source.ip", "id.orig_h", "src_addr", "client.ip"),
                "host": ("host.name", "Hostname.keyword", "Hostname", "agent.name", "observer.name", "computer_name")}
 NOT_ASKABLE_SHOWN = 500
+# how a canary's result starts when it could not run (a timeout, a failed request, a refused read): the form is
+# neither proven nor failed
+UNREAD = "unread: "
 _WORD = re.compile(r"[A-Za-z0-9]{3,}")
 
 
@@ -102,7 +106,9 @@ class Orientation:
             passed = sum(1 for v in s.canaries.values() if v == "pass" or v.startswith("pass"))
             failed = [{"form": form, "field": f, "result": v} for (form, f), v in sorted(s.canaries.items())
                       if v.startswith("fail")]
-            out["canaries"][t] = {"pass": passed, "fail": failed[:50], "fail_total": len(failed),
+            # canaries that could not run, the `_ignored` one among them
+            unread = sum(1 for v in [*s.canaries.values(), s.ignored or ""] if v.startswith(UNREAD))
+            out["canaries"][t] = {"pass": passed, "fail": failed[:50], "fail_total": len(failed), "unread": unread,
                                   "ignored_field": s.ignored}
         out["not_askable_runs"] = [{"question": r.question_id, "target": r.target, "reason": r.reason}
                                    for r in self.not_askable[:NOT_ASKABLE_SHOWN]]
@@ -295,9 +301,10 @@ class Orienter:
         return have
 
     def canary(self, s: SourceInfo, form: str, f: str) -> str:
-        """A canary for a query form on one field of one source (cached). A canary fails only when the field has
-        values in the window and a value known to be there is not found, or the cluster refuses the form; a field
-        without values is `no_values`."""
+        """A canary for a query form on one field of one source (cached, so one that could not run is not sent
+        again for every variant). A canary fails only when the field has values in the window and a value known to be
+        there is not found, or the cluster refuses the form; a field without values is `no_values`. One that could not
+        run (a timeout, a failed request) is `unread: ...`: neither a pass nor a failed form."""
         key = (form, f)
         if key in s.canaries:
             return s.canaries[key]
@@ -309,14 +316,26 @@ class Orienter:
                 res = self._wildcard_canary(s, W, f)
             else:
                 res = "fail: no known token found"
-                for tok in self._tokens_for(s, W, f):
+                toks, unknown = self._tokens_for(s, W, f)
+                for tok in toks:
                     if self.reader.count(None, s.target, AND(W, {"match_phrase": {f: tok}})) >= 1:
                         res = "pass"
                         break
-        except (NotAskable, Unresolved, GuardError) as e:
+                else:
+                    self._known_token_read(unknown)
+        except NotAskable as e:
             res = f"fail: {e}"
+        except (Unresolved, GuardError) as e:
+            res = f"{UNREAD}{e}"
         s.canaries[key] = res
         return res
+
+    @staticmethod
+    def _known_token_read(unknown: str | None) -> None:
+        """No token was found in a text field. When the field's known value could not be read, that is no failed
+        form: the canary could not run."""
+        if unknown:
+            raise Unresolved(f"the field's known value could not be read ({unknown})")
 
     def _wildcard_canary(self, s: SourceInfo, W: dict, f: str) -> str:
         if s.types(f) & TEXT_TYPES:
@@ -324,13 +343,15 @@ class Orienter:
             # searchable values, which is not a failed form.
             if self.reader.count(None, s.target, AND(W, {"wildcard": {f: {"value": "*"}}})) == 0:
                 return "no_values (no tokens)"
-            for tok in self._tokens_for(s, W, f):
+            toks, unknown = self._tokens_for(s, W, f)
+            for tok in toks:
                 t = tok.lower()
                 core = t[1:-1] if len(t) >= 4 else t
                 n = self.reader.count(None, s.target, AND(W, {"wildcard": {f: {"value": "*" + core + "*",
                                                                                "case_insensitive": True}}}))
                 if n >= 1:
                     return "pass (text field: matches single tokens)"
+            self._known_token_read(unknown)
             return "fail: no known token found"
         if not s.aggregatable(f):
             return "fail: the field cannot be read for a known value"
@@ -349,20 +370,23 @@ class Orienter:
         b = ((r.get("aggregations") or {}).get("t") or {}).get("buckets") or []
         return b[0].get("key") if b else None
 
-    def _tokens_for(self, s: SourceInfo, W: dict, f: str) -> list[str]:
-        """Tokens known to be in a text field: the longest words of the most common value of its keyword twin when
-        it has one, then generic words."""
+    def _tokens_for(self, s: SourceInfo, W: dict, f: str) -> tuple[list[str], str | None]:
+        """(tokens known to be in a text field, why its known value could not be read or None). The tokens: the
+        longest words of the most common value of its keyword twin when it has one, then generic words."""
         toks: list[str] = []
+        unknown = None
         for twin in (f + ".keyword", f.removesuffix(".text")):
             if twin != f and s.aggregatable(twin):
                 try:
                     v = self._top_value(s, W, twin)
-                except (NotAskable, Unresolved):
+                except NotAskable:
                     v = None
+                except Unresolved as e:
+                    v, unknown = None, str(e)
                 if isinstance(v, str):
                     toks += sorted(_WORD.findall(v), key=len, reverse=True)[:2]
                 break
-        return toks + list(GENERIC_TOKENS)
+        return toks + list(GENERIC_TOKENS), unknown
 
     def ignored_canary(self, s: SourceInfo) -> str:
         if s.ignored is None:
@@ -370,12 +394,15 @@ class Orienter:
             try:
                 self.reader.count(None, s.target, AND(W, {"exists": {"field": "_ignored"}}))
                 s.ignored = "pass"
-            except (NotAskable, Unresolved, GuardError) as e:
+            except NotAskable as e:
                 s.ignored = f"fail: {e}"
+            except (Unresolved, GuardError) as e:
+                s.ignored = f"{UNREAD}{e}"
         return s.ignored
 
-    def form_problems(self, s: SourceInfo, v: Variant) -> list[str]:
-        bad = []
+    def form_problems(self, s: SourceInfo, v: Variant) -> tuple[list[str], list[str]]:
+        """(the variant's query forms that failed their canary on this source, those whose canary could not run)."""
+        bad, unread = [], []
         forms: set = set()
         for part in (v.cls, v.ask):
             if part is not None:
@@ -386,13 +413,19 @@ class Orienter:
                 res = self.canary(s, kind, f)
                 if res.startswith("fail"):
                     bad.append(f"{kind} canary on {f}: {res}")
+                elif res.startswith(UNREAD):
+                    unread.append(f"{kind} canary on {f} could not run: {res[len(UNREAD):]}")
         if form_phrase_pass(s) and bad:
             # a phrase canary is per source: when another text field of the source passes, a field whose own known
             # token could not be derived is unverified, not failed
             bad = [b for b in bad if not (b.startswith("match_phrase") and b.endswith("no known token found"))]
-        if v.required_fields and self.ignored_canary(s).startswith("fail"):
-            bad.append(f"_ignored canary: {s.ignored}")
-        return bad
+        if v.required_fields:
+            res = self.ignored_canary(s)
+            if res.startswith("fail"):
+                bad.append(f"_ignored canary: {res}")
+            elif res.startswith(UNREAD):
+                unread.append(f"_ignored canary could not run: {res[len(UNREAD):]}")
+        return bad, unread
 
     # ---- variants -> parts ---------------------------------------------------------------------------------------
     def plan(self, questions: list[Question]) -> None:
@@ -467,7 +500,10 @@ class Orienter:
         empty = sorted(f for f in must if not have.get(f))
         if empty:
             return "not_askable", f"field {empty[0]} has no values in the window", set()
-        bad = self.form_problems(s, v)
+        bad, unread = self.form_problems(s, v)
+        if unread:
+            # not asked either way; a canary that could not run leaves the variant unresolved, never a failed form
+            return "unresolved", "; ".join(unread + bad)[:500], set()
         if bad:
             return "not_askable", "; ".join(bad)[:500], set()
         no_values = {f for f in optional if not have.get(f) or not s.aggregatable(f)}

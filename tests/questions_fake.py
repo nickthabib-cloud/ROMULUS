@@ -11,6 +11,7 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import itertools
+import json
 import math
 import re
 from datetime import UTC, datetime
@@ -20,6 +21,25 @@ from romulus.questions import guard
 from romulus.sources.profile import FieldContract, FieldSpec
 
 WINDOW = (datetime(2024, 1, 1, 10, 0, tzinfo=UTC), datetime(2024, 1, 1, 16, 0, tzinfo=UTC))
+# a search the cluster gave up on: an HTTP 200 whose body says so
+TIMED_OUT = {"timed_out": True, "_shards": {"failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}}}
+
+
+def fault(text: str, outcome, part: str = "query"):
+    """A `fail` hook for FakeES: every search whose query (or other `part` of its body) holds `text`, as JSON, ends as
+    `outcome`: a response body, or the HTTP status the request fails with."""
+    def hook(kind, _target, body):
+        if kind != "search" or text not in json.dumps(body.get(part) or {}):
+            return None
+        if isinstance(outcome, int):
+            raise SourceError(f"HTTP {outcome}", status=outcome)
+        return outcome
+    return hook
+
+
+def sent(es, text: str, part: str = "query") -> int:
+    """How many searches whose query (or other `part`) holds `text` the fake cluster was sent."""
+    return sum(1 for kind, _target, body in es.log if kind == "search" and text in json.dumps(body.get(part) or {}))
 
 
 def T(minute: int, sec: int = 0, hour: int = 10, day: int = 1) -> str:

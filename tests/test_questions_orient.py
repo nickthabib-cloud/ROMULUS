@@ -1,9 +1,11 @@
 """Orient: sources, coverage and gaps, history, canaries, and which question variants are askable where."""
+import pytest
+
 from romulus.questions import budget
 from romulus.questions.catalog import load_catalog
 from romulus.questions.orient import Orienter
 from romulus.questions.reader import Reader
-from tests.questions_fake import WINDOW, FakeES, T, contract
+from tests.questions_fake import TIMED_OUT, WINDOW, FakeES, T, contract, fault, sent
 
 
 def flows(n, index_shape="typed", start=0, **extra):
@@ -136,3 +138,84 @@ def test_a_protected_source_without_a_contract_is_refused_and_counts_as_unread(m
     assert [p.parts for p in o.o.parts["net.horizontal_sweep/strong-tcp"]] == [3]
     star = [r for r in o.o.not_askable if r.target == "*" and r.question_id == "net.arkime_ssh_reverse_shell_tag/ask"]
     assert len(star) == 1 and star[0].state == "unresolved" and "2 source(s) could not be read" in star[0].reason
+
+
+# ---- a canary that could not run is not a failed form ----------------------------------------------------------------
+def dns_answers(n=5):
+    return [{"_id": f"d{i}", "@timestamp": T(i), "event.dataset": "suricata.eve", "suricata.eve.event_type": "dns",
+             "source.ip": "10.0.0.1", "dns.response_code": "NXDOMAIN", "dns.type": "answer"} for i in range(n)]
+
+
+WILDCARD_CANARY = '"wildcard": {"dns.response_code"'
+IGNORED_CANARY = '{"exists": {"field": "_ignored"}}'
+
+
+@pytest.mark.parametrize("outcome, state, said", [
+    (TIMED_OUT, "unresolved", "wildcard canary on dns.response_code could not run: timed out"),
+    (429, "unresolved", "wildcard canary on dns.response_code could not run: request failed (HTTP 429)"),
+    (400, "not_askable", "wildcard canary on dns.response_code: fail: the cluster refused the query form (400)"),
+])
+def test_a_field_canary_that_could_not_run_is_unresolved_and_a_refused_form_stays_not_askable(outcome, state, said):
+    o, es = orient({"net-a": dns_answers()}, fail=fault(WILDCARD_CANARY, outcome))
+    runs = [r for r in o.not_askable if r.question_id.startswith("net.dns_nxdomain_burst/view/")]
+    assert [(r.target, r.state, r.reason) for r in runs] == [("net-a", state, said)]
+    # not asked either way: its zero is never reported
+    assert not o.parts["net.dns_nxdomain_burst/view"]
+    canaries = o.summary()["canaries"]["net-a"]
+    could_not_run = state == "unresolved"
+    assert canaries["unread"] == (1 if could_not_run else 0) and canaries["fail_total"] == (0 if could_not_run else 1)
+    assert canaries["pass"] == 0 and canaries["ignored_field"] in (None, "pass")
+    # the result is kept for the source and form: the canary is sent once, not once per variant
+    assert sent(es, WILDCARD_CANARY) == 1
+    assert o.sources["net-a"].canaries[("wildcard", "dns.response_code")].startswith(
+        "unread: " if could_not_run else "fail: ")
+
+
+@pytest.mark.parametrize("outcome, state, said", [
+    (TIMED_OUT, "unresolved", "_ignored canary could not run: timed out"),
+    (400, "not_askable", "_ignored canary: fail: the cluster refused the query form (400)"),
+])
+def test_the_unindexed_values_canary_that_could_not_run_is_unresolved_for_every_variant_that_needs_it(outcome, state,
+                                                                                                      said):
+    o, es = orient({"net-a": flows(5)}, fail=fault(IGNORED_CANARY, outcome))
+    needing = [r for r in o.not_askable if r.target == "net-a" and "_ignored canary" in (r.reason or "")]
+    assert len(needing) > 3 and all((r.state, r.reason) == (state, said) for r in needing)
+    assert "net.horizontal_sweep/strong-tcp/eve-typed" in {r.question_id for r in needing}
+    assert not o.parts["net.horizontal_sweep/strong-tcp"]
+    canaries = o.summary()["canaries"]["net-a"]
+    assert canaries["unread"] == (1 if state == "unresolved" else 0)
+    assert canaries["ignored_field"] == ("unread: timed out" if state == "unresolved" else
+                                         "fail: the cluster refused the query form (400)")
+    assert canaries["fail_total"] == 0                # the field canaries' tally only, as before
+    assert sent(es, IGNORED_CANARY) == 1
+    # a variant that needs no such field is asked as before
+    plain, _es = orient({"net-a": flows(5)})
+    assert o.parts.keys() == plain.parts.keys()
+    assert sum(map(len, plain.parts.values())) - sum(map(len, o.parts.values())) == len(needing)
+
+
+def test_a_source_without_records_in_the_window_is_not_unresolved():
+    before = [dict(d, **{"@timestamp": T(5, hour=9)}) for d in flows(3)]
+    o, es = orient({"net-a": before}, fail=fault(IGNORED_CANARY, TIMED_OUT))
+    assert o.sources["net-a"].records == 0 and o.sources["net-a"].error is None
+    assert o.not_askable and all(r.state == "not_askable" and r.target == "*" for r in o.not_askable)
+    assert sent(es, IGNORED_CANARY) == 0 and o.summary()["canaries"]["net-a"]["unread"] == 0
+
+
+def test_a_text_field_whose_known_value_could_not_be_read_is_unread_only_when_no_token_is_found():
+    def source(message, fail=None):
+        docs = [{"_id": f"m{i}", "@timestamp": T(i), "message": message, "message.keyword": message}
+                for i in range(3)]
+        es = FakeES({"h": docs}, text_fields=("message",), fail=fail)
+        o = Orienter(Reader(es, budget.HuntBudget()), es, *WINDOW)
+        o.sources(["h"], {"h": contract("h", role="host", os_family="linux")})
+        return o, o.o.sources["h"]
+    twin_down = fault("message.keyword", TIMED_OUT, part="aggs")
+    o, s = source("alpha beta")
+    assert o.canary(s, "match_phrase", "message") == "pass"           # found by the words of its keyword twin
+    o, s = source("alpha beta", twin_down)
+    assert o.canary(s, "match_phrase", "message") == "unread: the field's known value could not be read (timed out)"
+    assert o.canary(s, "wildcard", "message").startswith("unread: ")
+    o, s = source("session alpha", twin_down)                         # a common word is found without the twin
+    assert o.canary(s, "match_phrase", "message") == "pass"
+    assert o.canary(s, "wildcard", "message").startswith("pass")

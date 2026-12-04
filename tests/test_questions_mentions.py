@@ -9,7 +9,7 @@ from romulus.questions import mentions as M
 from romulus.questions.engine import run_questions
 from romulus.questions.guard import validate_query
 from romulus.sources.models import Window
-from tests.questions_fake import WINDOW, FakeES, Sink, T, contract
+from tests.questions_fake import TIMED_OUT, WINDOW, FakeES, Sink, T, contract, fault
 
 
 def pattern(match, *, case_sensitive=False, strength="strong", telemetry=("any",), title="Example tool"):
@@ -144,11 +144,11 @@ def test_a_zero_mention_is_positive_only(tmp_path, monkeypatch):
 
 
 # ---- which pattern directory the engine reads, and a set that changed since the hunt pinned it ---------------------
-def linpeas_host(settings=None):
+def linpeas_host(settings=None, fail=None, message="GET /tools/linpeas.sh HTTP/1.1", **more):
     """A Linux host source with four records naming linpeas; `settings`: what its client carries, when given."""
-    docs = [{"_id": f"m{i}", "@timestamp": T(i), "host.name": "web-1",
-             "message": f"GET /tools/linpeas.sh HTTP/1.1 {i}"} for i in range(4)]
-    es = FakeES({"host-a": docs}, text_fields=("message",))
+    docs = [{"_id": f"m{i}", "@timestamp": T(i), "host.name": "web-1", "message": f"{message} {i}", **more}
+            for i in range(4)]
+    es = FakeES({"host-a": docs}, text_fields=("message",), fail=fail)
     if settings is not None:
         es.settings = settings
     return es
@@ -213,6 +213,44 @@ def test_pattern_files_changed_since_the_hunt_pinned_them_are_asked_and_leave_on
     # the set is asked as it is now
     assert sink.entries["mention.tool_linpeas/text|host-a|mention"].title == "LinPEAS script named in message text"
     assert sink.entries["mention.more_linpeas/text|host-a|mention"].n == 4
+
+
+# ---- a mention field whose canary could not run -----------------------------------------------------------------------
+def test_a_mention_field_whose_canary_could_not_run_is_unresolved_and_the_other_fields_are_still_asked(tmp_path,
+                                                                                                      monkeypatch):
+    (tmp_path / "p.yaml").write_text(PATTERNS, encoding="utf-8")
+    monkeypatch.setenv("ROMULUS_MENTION_DIR", str(tmp_path))
+    es = linpeas_host(fail=fault('"wildcard": {"process.command_line"', TIMED_OUT),
+                      **{"process.command_line": "sh -c id"})
+    summary, sink = ask_mentions(es)
+    unread = sink.run("mention/all", "host-a")
+    assert unread.state == "unresolved" and unread.family == "mention"
+    assert unread.reason == ("the mention patterns were not asked on fields of this source whose canary could not "
+                             "run: process.command_line")
+    asked = sink.run("mention.tool_linpeas/text", "host-a")
+    assert asked.n == 4 and sink.entries["mention.tool_linpeas/text|host-a|mention"].n == 4
+    assert any("fields not asked (their canary could not run): process.command_line" in str(s) for s in asked.steps)
+    assert summary["mentions"]["asked"] == 1 and summary["mentions"]["fields_unread"] == 1
+    # the same source when the cluster answers: nothing is left unresolved
+    summary, sink = ask_mentions(linpeas_host(**{"process.command_line": "sh -c id"}))
+    assert not [r for r in sink.runs if r.question_id == "mention/all"] and summary["mentions"]["fields_unread"] == 0
+
+
+def test_a_source_whose_every_mention_canary_could_not_run_is_unresolved_and_one_that_failed_stays_not_askable(
+        tmp_path, monkeypatch):
+    (tmp_path / "p.yaml").write_text(PATTERNS, encoding="utf-8")
+    monkeypatch.setenv("ROMULUS_MENTION_DIR", str(tmp_path))
+    summary, sink = ask_mentions(linpeas_host(fail=fault('{"exists": {"field": "message"}}', TIMED_OUT)))
+    unread = sink.run("mention/all", "host-a")
+    assert unread.state == "unresolved"
+    assert unread.reason == "no mention pattern was asked on this source: the canary could not run on message"
+    assert not [r for r in sink.runs if r.question_id.startswith("mention.")] and not sink.entries
+    assert summary["mentions"]["asked"] == 0 and summary["mentions"]["not_askable"] == 0
+    # the canary ran and its known token was not found: a failed form, not askable
+    summary, sink = ask_mentions(linpeas_host(message="zzz linpeas.sh"))
+    failed = sink.run("mention/all", "host-a")
+    assert failed.state == "not_askable" and failed.reason.endswith("(canary failed on message)")
+    assert summary["mentions"]["not_askable"] == 1 and summary["mentions"]["fields_unread"] == 0
 
 
 @pytest.mark.parametrize("role,os_family,expected", [("network", "unknown", ("network",)),
