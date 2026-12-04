@@ -548,14 +548,20 @@ def test_a_request_refused_after_records_matched_is_unresolved_not_not_askable()
     assert "secret-value" not in r.reason and not sink.entries
 
 
-def test_a_minimum_of_one_is_not_raised_so_rows_seen_once_are_not_dropped():
+def test_raising_a_minimum_of_one_leaves_the_entry_the_whole_question_and_not_complete():
+    # three hosts with six records each, six hosts seen once: the rows seen once are matches like the rest, so the
+    # entry counts all 24, cites the 18 of the rows it lists, and says it is not complete
     docs = []
     for s in range(3):
         docs += [flow(f"{s}-{i}", T(i), source__ip=f"10.0.0.{s}") for i in range(6)]
     docs += [flow(f"once-{s}", T(s), source__ip=f"10.0.1.{s}") for s in range(6)]
-    _o, sink, _es, _ = run(docs, question(min_count=1, judgment=True))
+    _o, sink, es, _ = run(docs, question(min_count=1, judgment=True))
     r = sink.runs[0]
-    assert r.state == "broad" and r.n == 24
-    assert {"step": "min_count", "skipped": "the question has no per-row minimum to raise"} in r.steps
+    assert r.state == "refined:min_count" and r.n == 24
     e = only_entry(sink)
-    assert e.kind == "broad" and e.n == 24 and not e.complete
+    reader = Reader(es, budget.HuntBudget())
+    assert e.kind == "answer" and not e.complete and e.n_cited == 18
+    assert e.n == 24 == reader.count(None, IDX, e.query)
+    assert {row.key["source.ip"] for row in e.rows} == {"10.0.0.0", "10.0.0.1", "10.0.0.2"}
+    assert all(row.query is None or reader.count(None, IDX, row.query) == row.count for row in e.rows)
+    assert any("rows seen fewer than 2 times are not listed" in note for note in e.notes)

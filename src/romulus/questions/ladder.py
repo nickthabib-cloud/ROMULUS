@@ -800,12 +800,8 @@ class Ladder:
 
         steps = [(f"coarser_keys[{i}]", "refined:coarser_keys", (lambda i=i, ck=ck: coarser(i, ck)))
                  for i, ck in enumerate(v.coarser_keys)]
-        if mc is not None and (p.question.min_count or 0) > 1:
+        if mc is not None:
             steps.append(("min_count", "refined:min_count", doubling))
-        elif mc is not None:
-            # a minimum of one is no volume threshold: raising it would drop the rows seen once (a tool named once
-            # on one host) and call the rest the answer
-            o.steps.append({"step": "min_count", "skipped": "the question has no per-row minimum to raise"})
         if v.history_key:
             if p.history is not None:
                 steps.append(("exclude_known", "refined:exclude_known", history))
@@ -825,6 +821,16 @@ class Ladder:
                 continue
             if st == "done":
                 finish(done_state, hits)
+                if name == "min_count" and (p.question.min_count or 0) <= 1 and o.kind == "answer":
+                    # a minimum of one is no volume threshold, so the rows left out by raising it (a tool named once
+                    # on one host) are matches like the rest: the entry is the whole question, with the records of
+                    # the rows it lists cited, and is not complete
+                    raised = next((x.get("min_count") for x in reversed(o.steps) if x.get("step") == "min_count"),
+                                  None)
+                    o.complete, o.answer_n, o.query = False, None, base
+                    o.notes[:] = [n for n in o.notes if n not in (NOTE_ROW_RECOUNT, NOTE_SELECTED_ONLY)]
+                    o.notes.append(f"rows seen fewer than {raised} times are not listed and their records are not "
+                                   f"cited; the entry's query is the whole question")
                 return
             if st == "budget":
                 stop = "refinement paging budget spent"
