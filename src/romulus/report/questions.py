@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 
-from romulus.questions.board import KIND_TIER, STRONG_TIER
 from romulus.questions.pin import (
     NOT_ASSESSED_YET,
     ORIENT_ACTION,
@@ -39,7 +38,10 @@ MANIFEST_VIEW_ROWS = 20
 # of strong questions and the mentions of offensive or dual-use tools. The top tier (indicator and alert entries)
 # grows with the hunt, one entry per signature and source, so a plain cut at the top of the board can leave every
 # strong answer and every mention out of a report. Each of these tiers is kept one slot in FLOOR_SHARE of a list.
-FLOOR_TIERS = {STRONG_TIER: "strong", KIND_TIER["mention"]: "mention"}
+# The numbers are the board's own (the tier its sort key leads with); a test holds the two together.
+STRONG_TIER = 1
+MENTION_TIER = 2
+FLOOR_TIERS = {STRONG_TIER: "strong", MENTION_TIER: "mention"}
 FLOOR_SHARE = 8
 
 LEAD_BOARD_LABEL = ("Lead board: every hit of the question engine as a list entry, ranked. An entry is a question's "

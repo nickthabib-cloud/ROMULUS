@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from xml.etree import ElementTree
 
+from romulus.questions import board as board_module
 from romulus.questions.board import LeadBoard
 from romulus.questions.entries import LeadEntry
 from romulus.report import executive
@@ -73,6 +74,18 @@ def _docx_text(m: dict) -> str:
 
 def _items(tiers: list[int | None]) -> list[dict]:
     return [{"key": f"e{i}", "tier": tier} for i, tier in enumerate(tiers)]
+
+
+def test_the_floored_tiers_are_the_boards_tiers_for_strong_answers_and_mentions():
+    from romulus.questions.board import KIND_TIER, sort_key, tier
+    assert report_questions.STRONG_TIER == board_module.STRONG_TIER == tier(_entry("s", "rows", strong=True))
+    assert report_questions.MENTION_TIER == KIND_TIER["mention"] == tier(_entry("m", "mention"))
+    assert report_questions.FLOOR_TIERS == {board_module.STRONG_TIER: "strong", KIND_TIER["mention"]: "mention"}
+    # the tier a report reads back from a stored sort key is the tier the board ranked the entry in
+    for entry in (_entry("a", "alert"), _entry("s", "stream", strong=True), _entry("m", "mention"),
+                  _entry("b", "broad")):
+        assert report_questions.sort_tier(sort_key(entry, None)) == tier(entry)
+    assert report_questions.sort_tier(None) is None and report_questions.sort_tier("xx|") is None
 
 
 def test_the_pick_keeps_a_floor_of_each_later_tier_in_board_order_within_the_limit():

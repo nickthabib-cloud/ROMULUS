@@ -11,7 +11,6 @@ import json
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from romulus.questions.board import KIND_TIER, STRONG_TIER
 from romulus.questions.pin import ORIENT_ACTION, UNDONE_REASON_PREFIXES, is_question_hunt
 from romulus.report import questions as report_questions
 from romulus.store.leads import LeadStore
@@ -37,7 +36,8 @@ TOP_LEADS = 10                  # board entries the overview of a question hunt 
 # stored entry has, so an entry of a board that was never ranked can still be opened)
 BY_ARRIVAL = "arrival"
 # the rank tiers the Leads page links to the start of
-JUMP_TIERS = ((STRONG_TIER, "first entry of a strong question"), (KIND_TIER["mention"], "first mention"))
+JUMP_TIERS = ((report_questions.STRONG_TIER, "first entry of a strong question"),
+              (report_questions.MENTION_TIER, "first mention"))
 
 
 def top_leads(repo, hunt: dict) -> list[dict] | None:
