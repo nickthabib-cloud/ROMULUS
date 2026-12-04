@@ -297,6 +297,20 @@ def test_every_page_of_a_board_with_long_keys_is_reachable(env):  # noqa: F811
     assert client.get("/hunts/q-long/leads?after=x").status_code == 422
 
 
+def test_a_page_cursor_no_store_column_can_hold_is_refused_as_invalid(env):  # noqa: F811
+    client, repo, _settings, password = env
+    hunt_id = _seed(repo, "q-cursor")
+    _login(client, "analyst1", password)
+    huge = 10 ** 30
+    for url in (f"/hunts/{hunt_id}/leads?after={huge}", f"/hunts/{hunt_id}/questions?after={huge}",
+                f"/hunts/{hunt_id}/questions?deferred_after={huge}", f"/hunts/{hunt_id}/views?after={huge}"):
+        assert client.get(url).status_code == 400, url
+    # a cursor past the last row, within what the store holds, is an empty page
+    for url in (f"/hunts/{hunt_id}/leads?after=999999", f"/hunts/{hunt_id}/questions?after=999999",
+                f"/hunts/{hunt_id}/views?after=999999"):
+        assert client.get(url).status_code == 200, url
+
+
 def test_every_tab_of_a_question_hunt_speaks_for_the_question_engine(env):  # noqa: F811
     client, repo, _settings, password = env
     hunt_id = _seed(repo, "q-tabs")

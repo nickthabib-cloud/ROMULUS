@@ -36,6 +36,7 @@ TOP_LEADS = 10                  # board entries the overview of a question hunt 
 # stored entry has, so an entry of a board that was never ranked can still be opened)
 BY_ARRIVAL = "arrival"
 MAX_LEAD_NUMBER = 10 ** 12      # far past any board; a larger number names no entry and is not handed to the store
+MAX_CURSOR = 2 ** 62            # a page cursor is a stored position: one past what the store can hold is invalid
 # the rank tiers the Leads page links to the start of
 JUMP_TIERS = ((report_questions.STRONG_TIER, "first entry of a strong question"),
               (report_questions.MENTION_TIER, "first mention"))
@@ -82,7 +83,7 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
         `after` is the last position of the previous page."""
         u = need(request)
         h = question_hunt(hunt_id)
-        if after < 0:
+        if not 0 <= after <= MAX_CURSOR:
             raise HTTPException(400, "Invalid page cursor")
         rows, ranked = store.entry_page(hunt_id, after=after, limit=LEAD_PAGE + 1)
         page = rows[:LEAD_PAGE]
@@ -156,7 +157,7 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
         questions not assessed in this engine yet, paged."""
         u = need(request)
         h = question_hunt(hunt_id)
-        if len(state) > 64 or after < -1 or deferred_after < -1:
+        if len(state) > 64 or not -1 <= after <= MAX_CURSOR or not -1 <= deferred_after <= MAX_CURSOR:
             raise HTTPException(400, "Invalid state filter or page")
         rows = store.question_runs(hunt_id, after_seq=after, limit=QUESTION_PAGE + 1,
                                    states=(state,) if state else ())
@@ -200,7 +201,7 @@ def register_lead_routes(app, repo, need, hunt_page, hunt_url):
         """The network views, a page at a time in the order the engine recorded them."""
         u = need(request)
         h = question_hunt(hunt_id)
-        if after < -1:
+        if not -1 <= after <= MAX_CURSOR:
             raise HTTPException(400, "Invalid page cursor")
         rows = store.views(hunt_id, after_seq=after, limit=VIEW_PAGE + 1)
         page = rows[:VIEW_PAGE]
