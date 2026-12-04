@@ -255,6 +255,40 @@ def state_counts(coverage: dict) -> list[tuple[str, int]]:
     return rows + ([(POSITIVE_ONLY_STATE, zeros)] if zeros else [])
 
 
+def non_answer_counts(coverage: dict) -> list[tuple[str, int, str]]:
+    """The question runs a reader must not take as negatives, counted from question coverage (the manifest's, or the
+    same counts read from the store): (label, runs, the run state the web lists them under or ''). The kinds do not
+    overlap. A `not_asked` run is counted as work left undone or as a question this engine does not ask yet, never
+    as both: the raw `not_asked` state holds the two together."""
+    states = coverage.get("states") or {}
+
+    def count(value) -> int:
+        return int(value or 0)
+
+    return [("unresolved", count(states.get("unresolved")), "unresolved"),
+            ("not askable on a source", count(states.get("not_askable")), "not_askable"),
+            ("broad (unresolved for negatives)", count(states.get("broad")), "broad"),
+            ("stream cut at its cap", count(states.get("stream_partial")), "stream_partial"),
+            ("not asked: a hunt cap or a stop left them unasked", count(coverage.get("not_asked_undone")), "not_asked"),
+            (NOT_ASSESSED_YET, count(coverage.get("not_assessed_yet_total")), ""),
+            ("positive-only zeros (not negatives)", count(coverage.get("positive_only_zeros")), "")]
+
+
+def non_answer_total(coverage: dict) -> int:
+    return sum(count for _label, count, _state in non_answer_counts(coverage))
+
+
+def non_answer_text(coverage: dict) -> str:
+    """The runs that are not negatives as one clause for a report: how many of the hunt's question runs, by kind."""
+    total = int(coverage.get("total") or 0)
+    counts = [(label, count) for label, count, _state in non_answer_counts(coverage) if count]
+    if not counts:
+        return (f"none of the {total} question run(s) ended unresolved, not askable, broad, cut at a cap, not asked "
+                "or not assessed")
+    return (f"{sum(count for _label, count in counts)} of {total} question run(s) are not negatives: "
+            + ", ".join(f"{label} {count}" for label, count in counts))
+
+
 def more_text(total: int, shown: int, where: str) -> str:
     """'' when everything is shown, else how many more there are and where."""
     return f"{total - shown} more {where}" if total > shown else ""

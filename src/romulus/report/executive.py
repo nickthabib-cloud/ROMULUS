@@ -54,6 +54,8 @@ from romulus.report.markdown import (
 )
 from romulus.report.mentions import coverage_lines, snippet
 from romulus.report.ooxml import LANE_COLORS, MUTED_COLOR, cell, paragraph, run
+from romulus.report.questions import non_answer_text as question_non_answer_text
+from romulus.report.questions import non_answer_total as question_non_answer_total
 from romulus.report.questions import state_counts as question_state_counts
 
 _WORD = ooxml.W_NS
@@ -247,10 +249,16 @@ def _bottom_line(body: _Body, m: dict, technical_name: str, sections, plan: dict
               f"{counts['incidents']} ({multi_step} with more than one finding)"],
              ["Mentions kept (text records contain, not findings)",
               f"{mentions['total']} ({mentions.get('status_text') or mentions.get('status')})" if mentions
-              else "not part of this report"],
-             ["Coverage gaps (partitions not fully searched)", str(len(coverage.get("gaps") or []))],
-             ["Data not assessed (rows)", str(len(coverage.get("not_assessed") or []))],
-             ["AI assessment status", "AI-generated, unconfirmed" if assessment.get("source") == "agent" else
+              else "not part of this report"]]
+    if (questions := m.get("question_coverage")) is not None:
+        # a question hunt records no rule cells, so partitions searched in part and rows no rule read are not
+        # what it left unexamined: the question runs that are not negatives are
+        rows += [["Question runs that are not negatives (see Question coverage)",
+                  f"{question_non_answer_total(questions)} of {questions.get('total', 0)}"]]
+    else:
+        rows += [["Coverage gaps (partitions not fully searched)", str(len(coverage.get("gaps") or []))],
+                 ["Data not assessed (rows)", str(len(coverage.get("not_assessed") or []))]]
+    rows += [["AI assessment status", "AI-generated, unconfirmed" if assessment.get("source") == "agent" else
               "template narrative" if assessment else "none"],
              ["Report integrity", "complete" if m["integrity"]["finalizable"] else "degraded"]]
     if (board := m.get("lead_board")) is not None:
@@ -270,7 +278,11 @@ def _bottom_line(body: _Body, m: dict, technical_name: str, sections, plan: dict
     elif first:
         body.p("Review the findings under Key findings in the order shown; each lists the checks its rule "
                "recommends.")
-    body.p(f"Technical report: {technical_name}. This contains the full findings, citations and coverage gaps.")
+    if m.get("question_coverage") is not None:
+        body.p(f"Technical report: {technical_name}. This contains the lead entries the report carries, with their "
+               "rows and reproducing queries, and the question runs with their states.")
+    else:
+        body.p(f"Technical report: {technical_name}. This contains the full findings, citations and coverage gaps.")
 
 
 def _scope(body: _Body, m: dict, technical_name: str) -> None:
@@ -281,10 +293,12 @@ def _scope(body: _Body, m: dict, technical_name: str) -> None:
            f"from {_time(window.get('start'))} to {_time(window.get('end'))} (half-open window).")
     if hunt.get("hypothesis"):
         body.p(f"Hunt hypothesis: {hunt['hypothesis']}")
+    questions = m.get("question_coverage")
     if m.get("stop_reason") or m.get("execution_state") != "completed_within_scope":
         # the summary in classes with counts; the technical report lists every recorded reason in full
-        body.p(partial_summary(m) + f" {technical_name} lists every recorded reason under Outcome and every gap "
-               "under Coverage.")
+        body.p(partial_summary(m) + f" {technical_name} lists every recorded reason under Outcome and "
+               + ("the question runs by state under Question coverage." if questions is not None
+                  else "every gap under Coverage."))
     for egress in m.get("banners") or []:
         body.p(f"Model egress: {egress}", style="Muted")
     network = (m.get("internal_networks") or {})
@@ -294,6 +308,12 @@ def _scope(body: _Body, m: dict, technical_name: str) -> None:
     if coverage_shown(network_coverage):
         body.heading("Internal-network coverage", 2)
         body.p(network_coverage["summary"])
+    if questions is not None:
+        # a question hunt's coverage is by question and source: what it did not answer is counted by run state
+        body.p(f"Not asked, or asked and not answered: {question_non_answer_text(questions)}. Question coverage, "
+               f"under Lead board, counts them by state and {technical_name} lists the runs; what a question did "
+               "not answer is unknown, not absent.")
+        return
     coverage = m.get("coverage") or {}
     body.p(f"Not examined, or examined only in part: {plural(len(coverage.get('gaps') or []), 'coverage gap')} and "
            f"{plural(len(coverage.get('not_assessed') or []), 'row')} of data not assessed. Coverage limitations "
@@ -970,9 +990,14 @@ def _not_assessed_classes(body: _Body, rows: list[dict]) -> None:
 
 def _coverage(body: _Body, m: dict, technical_name: str) -> None:
     coverage = m.get("coverage") or {}
+    questions = m.get("question_coverage")
     body.heading("Coverage limitations")
-    body.p("ROMULUS reports what it finds and never claims that nothing is there. Partitions it searched only in "
-           "part, and data no rule read, are its blind spots: what they hold is unknown, not absent.")
+    if questions is not None:
+        body.p("ROMULUS reports what it finds and never claims that nothing is there. A question it did not ask, or "
+               "asked and could not answer, is a blind spot: what it would have found is unknown, not absent.")
+    else:
+        body.p("ROMULUS reports what it finds and never claims that nothing is there. Partitions it searched only in "
+               "part, and data no rule read, are its blind spots: what they hold is unknown, not absent.")
     if m.get("execution_state") != "completed_within_scope":
         body.p(f"The hunt is {m.get('execution_state')}: some sources, windows or tasks were not fully searched.",
                style="Callout")
@@ -983,19 +1008,28 @@ def _coverage(body: _Body, m: dict, technical_name: str) -> None:
         body.p("Report integrity: " + ", ".join(f"{key.replace('_', ' ')} {value}" for key, value in integrity.items()
                                                 if isinstance(value, int) and not isinstance(value, bool) and value),
                style="Callout")
-    results = Counter(search_result_class(row.get("search_result")) for row in coverage.get("rules") or [])
-    body.heading("Rules by search result", 2)
-    body.p(f"Rules counted by the kind of result they had; {technical_name} gives each rule's full result under "
-           "Coverage.", style="Muted")
-    body.table(["Search result", "Rules"], [7360, 2000], ([result, str(count)] for result, count in
-                                                         sorted(results.items())))
-    _coverage_gaps(body, coverage.get("gaps") or [], technical_name)
-    _not_assessed(body, coverage.get("not_assessed") or [], technical_name)
-    if notes := coverage.get("notes"):
-        body.heading("Coverage notes", 2)
-        body.p("About records that were retrieved and evaluated. These are not gaps.", style="Muted")
-        for item in notes:
-            body.p(f"{item.get('target')}: {item.get('note')}", style="ListLine")
+    if questions is not None:
+        # no rule table, partition gaps or unread-data rows exist for a question hunt, and an empty one of each
+        # would read as a search with no blind spot: its coverage is the question runs, counted here
+        for item in coverage.get("notes") or []:
+            body.p(f"{item.get('note')}.")
+        body.p(f"{question_non_answer_text(questions)}. Question coverage, under Lead board, counts every run by "
+               f"state, and {technical_name} lists the runs with their source, N, U and reason under Question "
+               "coverage.")
+    else:
+        results = Counter(search_result_class(row.get("search_result")) for row in coverage.get("rules") or [])
+        body.heading("Rules by search result", 2)
+        body.p(f"Rules counted by the kind of result they had; {technical_name} gives each rule's full result under "
+               "Coverage.", style="Muted")
+        body.table(["Search result", "Rules"], [7360, 2000], ([result, str(count)] for result, count in
+                                                             sorted(results.items())))
+        _coverage_gaps(body, coverage.get("gaps") or [], technical_name)
+        _not_assessed(body, coverage.get("not_assessed") or [], technical_name)
+        if notes := coverage.get("notes"):
+            body.heading("Coverage notes", 2)
+            body.p("About records that were retrieved and evaluated. These are not gaps.", style="Muted")
+            for item in notes:
+                body.p(f"{item.get('target')}: {item.get('note')}", style="ListLine")
     baseline = (coverage.get("baseline") or {}).get("specs") or []
     if baseline:
         body.heading("Baseline snapshot", 2)

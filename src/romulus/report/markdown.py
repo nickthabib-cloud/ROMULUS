@@ -10,6 +10,7 @@ from romulus.evidence.mentions import MENTION_LABEL_SHORT
 from romulus.report import ai_refs
 from romulus.report.mentions import coverage_lines, snippet
 from romulus.report.questions import more_text as question_more
+from romulus.report.questions import non_answer_text as question_non_answer_text
 from romulus.report.questions import outcome_text as question_outcome_text
 from romulus.report.questions import partial_text as question_partial_text
 from romulus.report.questions import state_counts as question_state_counts
@@ -1848,19 +1849,31 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
 
     out += _recommendations_section(m)
     out += _indicators_section(m)
-    out += ["## Coverage", "",
-            ("What each rule searched. ROMULUS reports what it finds and never claims that nothing is there. "
-             "`searched in full` says every partition in scope was evaluated and none matched; it is a statement "
-             "about the search, not about the network, and data no rule could read is listed under Data not "
-             "assessed. `searched in part` means at least one partition was partial, "
-             "failed, or had records missing required fields: those blind spots are listed under Coverage gaps. "
-             "`not assessable by design` marks rules that identify behaviour from text (argv, script content, log "
-             "messages, self-reported user agents): they flag what they find and cannot show absence. Each rule row "
-             "states what, if any, complementary assurance exists."), "",
-            "| Rule | Records evaluated | Search result | Cell states |", "|---|---|---|---|"]
-    for r in m["coverage"]["rules"]:
-        out.append(f"| {esc(r['rule_id'])} | {r['records_evaluated']} | {esc(r['search_result'])} | "
-                   f"{esc(counts_text(r['states']))} |")
+    questions = m.get("question_coverage")
+    if questions is not None:
+        # a question hunt records no rule cells: an empty rule table, an empty gap table and an empty table of
+        # data not assessed would read as a search with no blind spot. Its coverage is its question runs,
+        # counted here; the internal-network and baseline blocks below are printed as for any hunt
+        out += ["## Coverage", "",
+                *[line for item in m["coverage"].get("notes") or [] for line in (esc(item["note"]) + ".", "")],
+                (f"{cell(question_non_answer_text(questions))}. Question coverage lists the runs with their "
+                 "source, state, N, U and reason. ROMULUS reports what it finds and never claims that nothing "
+                 "is there: a question it did not ask, or asked and could not answer, is a blind spot, and what "
+                 "it would have found is unknown, not absent.")]
+    else:
+        out += ["## Coverage", "",
+                ("What each rule searched. ROMULUS reports what it finds and never claims that nothing is there. "
+                 "`searched in full` says every partition in scope was evaluated and none matched; it is a statement "
+                 "about the search, not about the network, and data no rule could read is listed under Data not "
+                 "assessed. `searched in part` means at least one partition was partial, "
+                 "failed, or had records missing required fields: those blind spots are listed under Coverage gaps. "
+                 "`not assessable by design` marks rules that identify behaviour from text (argv, script content, log "
+                 "messages, self-reported user agents): they flag what they find and cannot show absence. Each rule row "
+                 "states what, if any, complementary assurance exists."), "",
+                "| Rule | Records evaluated | Search result | Cell states |", "|---|---|---|---|"]
+        for r in m["coverage"]["rules"]:
+            out.append(f"| {esc(r['rule_id'])} | {r['records_evaluated']} | {esc(r['search_result'])} | "
+                       f"{esc(counts_text(r['states']))} |")
     network_coverage = m["coverage"].get("internal_networks") or {}
     if coverage_shown(network_coverage):
         out +=["", "### Internal-network coverage", "", esc(network_coverage["summary"])]
@@ -1880,33 +1893,34 @@ def _render_body(m: dict, banner: str = BANNER) -> str:
             )
     if baseline.get("history_held"):
         out += ["", f"**Baseline history held back:** {esc(baseline['history_held'])}"]
-    gaps = m["coverage"].get("gaps") or []
-    out += ["", "### Coverage gaps", "",
-            ("Every source partition or link where at least one rule was not fully searched, and why. These are the "
-             "hunt's blind spots."), "",
-            "| Target | Partition | Rules searched in part | Reasons |", "|---|---|---|---|"]
-    for gap in gaps:
-        rules = gap["rules"]
-        named = (f"every rule evaluated there ({len(rules)})" if gap.get("every_rule_there")
-                 else ", ".join(f"{rule} ({state})" for rule, state in rules.items()))
-        out.append(f"| {cell(gap['target'])} | {cell(gap['partition'])} | {cell(named)} | "
-                   f"{cell('; '.join(gap['reasons']))} |")
-    if not gaps:
-        out.append("| none | none | none | none |")
-    unassessed = m["coverage"].get("not_assessed") or []
-    out += ["", "### Data not assessed", "",
-            "Data in scope that no rule evaluated. It was not searched and is not counted as evaluated.", "",
-            "| Target | Dataset | Records | Count scope | Reason |", "|---|---|---|---|---|"]
-    for item in unassessed:
-        records = "unknown" if item.get("records") is None else item["records"]
-        out.append(f"| {cell(item['target'])} | {cell(item.get('dataset') or 'any')} | {cell(records)} | "
-                   f"{cell(item['count_scope'])} | {cell(item['reason'])} |")
-    if not unassessed:
-        out.append("| none | none | 0 | none | none |")
-    if notes := m["coverage"].get("notes"):
-        out += ["", "### Coverage notes", "",
-                "About records that were retrieved and evaluated. These are not gaps.", ""]
-        out += [f"- {esc(item['target'])}: {esc(item['note'])}" for item in notes]
+    if questions is None:
+        gaps = m["coverage"].get("gaps") or []
+        out += ["", "### Coverage gaps", "",
+                ("Every source partition or link where at least one rule was not fully searched, and why. These are the "
+                 "hunt's blind spots."), "",
+                "| Target | Partition | Rules searched in part | Reasons |", "|---|---|---|---|"]
+        for gap in gaps:
+            rules = gap["rules"]
+            named = (f"every rule evaluated there ({len(rules)})" if gap.get("every_rule_there")
+                     else ", ".join(f"{rule} ({state})" for rule, state in rules.items()))
+            out.append(f"| {cell(gap['target'])} | {cell(gap['partition'])} | {cell(named)} | "
+                       f"{cell('; '.join(gap['reasons']))} |")
+        if not gaps:
+            out.append("| none | none | none | none |")
+        unassessed = m["coverage"].get("not_assessed") or []
+        out += ["", "### Data not assessed", "",
+                "Data in scope that no rule evaluated. It was not searched and is not counted as evaluated.", "",
+                "| Target | Dataset | Records | Count scope | Reason |", "|---|---|---|---|---|"]
+        for item in unassessed:
+            records = "unknown" if item.get("records") is None else item["records"]
+            out.append(f"| {cell(item['target'])} | {cell(item.get('dataset') or 'any')} | {cell(records)} | "
+                       f"{cell(item['count_scope'])} | {cell(item['reason'])} |")
+        if not unassessed:
+            out.append("| none | none | 0 | none | none |")
+        if notes := m["coverage"].get("notes"):
+            out += ["", "### Coverage notes", "",
+                    "About records that were retrieved and evaluated. These are not gaps.", ""]
+            out += [f"- {esc(item['target'])}: {esc(item['note'])}" for item in notes]
     out += ["", (f"Context-only items (not listed above): {m['context_items']}. They remain in the JSON manifest "
                  "and the database."), "",
             "## Versions", "", fence(json.dumps(m["versions"], indent=2, sort_keys=True), "json"), ""]

@@ -53,18 +53,13 @@ def question_coverage_counts(repo, hunt: dict) -> dict | None:
         return None
     store = LeadStore(repo.engine)
     totals = store.question_totals(hunt["id"])
-    states = totals["states"]
     undone, deferred = store.not_asked_split(hunt["id"], UNDONE_REASON_PREFIXES)
+    # the same counts, from the same helper, as the reports print: the web and the reports cannot disagree
     return {"note": report_questions.QUESTION_COVERAGE_NOTE, "meaning": report_questions.COVERAGE_MEANING,
-            "total": totals["questions"], "counts": [
-                ("unresolved", states.get("unresolved", 0), "unresolved"),
-                ("not askable on a source", states.get("not_askable", 0), "not_askable"),
-                ("broad (unresolved for negatives)", states.get("broad", 0), "broad"),
-                ("stream cut at its cap", states.get("stream_partial", 0), "stream_partial"),
-                ("not asked: a hunt cap or a stop left them unasked", undone, "not_asked"),
-                ("not assessed in this engine yet", deferred, ""),
-                ("positive-only zeros (not negatives)",
-                 store.reason_count(hunt["id"], "small", report_questions.POSITIVE_ONLY_PREFIX), "")]}
+            "total": totals["questions"], "counts": report_questions.non_answer_counts({
+                "states": totals["states"], "not_asked_undone": undone, "not_assessed_yet_total": deferred,
+                "positive_only_zeros": store.reason_count(hunt["id"], "small",
+                                                          report_questions.POSITIVE_ONLY_PREFIX)})}
 
 
 def register_lead_routes(app, repo, need, hunt_page, hunt_url):
