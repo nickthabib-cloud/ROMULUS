@@ -258,7 +258,12 @@ class Ladder:
         try:
             self._ladder(part, o)
         except NotAskable as e:
-            self._fail(o, "not_askable", str(e))
+            if o.n:
+                # records matched and a later request was refused: the matches are not listed, which is not an answer
+                self._fail(o, "unresolved", f"{o.n} records matched, but a later request could not be asked on this "
+                                            f"source: {e}"[:300])
+            else:
+                self._fail(o, "not_askable", str(e))
         except Unresolved as e:
             self._fail(o, "unresolved", str(e))
         except GuardError as e:
@@ -553,7 +558,14 @@ class Ladder:
 
         N = self.reader.count(o.acct, p.target, base)
         o.n = N
-        o.u = self._unjudgeable(p, o) if p.count_u else None
+        o.u = None
+        if p.count_u:
+            try:
+                o.u = self._unjudgeable(p, o)
+            except (Unresolved, GuardError) as e:
+                if N == 0:
+                    raise           # a zero needs U: without it the question has no answer
+                o.notes.append(f"the records the ask cannot judge were not counted ({e}); the matches are listed")
         if p.positive_only:
             o.steps.append({"step": "positive_only", "note": POSITIVE_ONLY_REASON})
             if N == 0:
@@ -788,8 +800,12 @@ class Ladder:
 
         steps = [(f"coarser_keys[{i}]", "refined:coarser_keys", (lambda i=i, ck=ck: coarser(i, ck)))
                  for i, ck in enumerate(v.coarser_keys)]
-        if mc is not None:
+        if mc is not None and (p.question.min_count or 0) > 1:
             steps.append(("min_count", "refined:min_count", doubling))
+        elif mc is not None:
+            # a minimum of one is no volume threshold: raising it would drop the rows seen once (a tool named once
+            # on one host) and call the rest the answer
+            o.steps.append({"step": "min_count", "skipped": "the question has no per-row minimum to raise"})
         if v.history_key:
             if p.history is not None:
                 steps.append(("exclude_known", "refined:exclude_known", history))

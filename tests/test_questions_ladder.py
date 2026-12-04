@@ -521,3 +521,41 @@ def test_an_answer_made_the_whole_question_again_drops_what_it_said_about_its_ro
     assert by_ip["10.0.0.6"].query is None and reader.count(None, "net-b", by_ip["10.0.0.5"].query) == 5
     assert L.NOTE_ROW_RECOUNT not in e.notes and L.NOTE_SELECTED_ONLY not in e.notes
     assert L.NOTE_WHOLE_AGAIN in e.notes
+
+
+def test_matches_are_listed_when_the_unjudgeable_count_cannot_be_read():
+    def fail(kind, target, body):
+        if kind == "search" and "_ignored" in json.dumps(body, default=str):
+            return {"timed_out": True, "_shards": {"failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}}}
+    docs = [flow(i, T(i), source__ip="10.0.0.1") for i in range(3)]
+    _o, sink, _es, _ = run(docs, question(kind="ask"), fail=fail)
+    r = sink.runs[0]
+    assert r.state == "small" and r.n == 3 and r.u is None
+    e = only_entry(sink)
+    assert e.n == e.n_cited == 3 and any("were not counted" in note for note in e.notes)
+    # with no match, the same failure leaves the question without an answer
+    _o, sink, _es, _ = run([flow(9, T(1))], question(kind="ask"), fail=fail)
+    assert sink.runs[0].state == "unresolved" and sink.runs[0].reason == "timed out" and not sink.entries
+
+
+def test_a_request_refused_after_records_matched_is_unresolved_not_not_askable():
+    def fail(kind, target, body):
+        return SourceError("HTTP 400 secret-value", status=400) if kind == "fetch" else None
+    docs = [flow(i, T(i), source__ip="10.0.0.1") for i in range(3)]
+    _o, sink, _es, _ = run(docs, question(kind="ask"), fail=fail)
+    r = sink.runs[0]
+    assert r.state == "unresolved" and r.n == 3 and r.reason.startswith("3 records matched")
+    assert "secret-value" not in r.reason and not sink.entries
+
+
+def test_a_minimum_of_one_is_not_raised_so_rows_seen_once_are_not_dropped():
+    docs = []
+    for s in range(3):
+        docs += [flow(f"{s}-{i}", T(i), source__ip=f"10.0.0.{s}") for i in range(6)]
+    docs += [flow(f"once-{s}", T(s), source__ip=f"10.0.1.{s}") for s in range(6)]
+    _o, sink, _es, _ = run(docs, question(min_count=1, judgment=True))
+    r = sink.runs[0]
+    assert r.state == "broad" and r.n == 24
+    assert {"step": "min_count", "skipped": "the question has no per-row minimum to raise"} in r.steps
+    e = only_entry(sink)
+    assert e.kind == "broad" and e.n == 24 and not e.complete
